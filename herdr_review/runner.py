@@ -713,10 +713,23 @@ class Runner:
             current = self._generation_current(name, generation)
             yield acquired and current
 
+    def _held_by_dialog(self, name: str) -> bool:
+        """Whether <name> waits for a confirmation that herdr may not see: a message typed into agy's dialog could
+        approve it, so nothing is sent and the agent is blocked."""
+        if not self._agy_confirms(name):
+            return False
+        self.log(f"{name}: {AGY_CONFIRM_REASON}; nothing sent")
+        state = self.status.agent(name)["state"]
+        if state not in TERMINAL_STATES and state not in ("blocked", "blocked-start"):
+            self._set_state(name, "blocked", reason=AGY_CONFIRM_REASON)
+        return True
+
     def _send_review_prompt(self, name: str, *, generation: int | None = None) -> None:
         generation = self._codex_generation(name) if generation is None else generation
         with self._prompt_transaction(name, generation) as current:
             if not current or not self._start_current(name, generation):
+                return
+            if self._held_by_dialog(name):
                 return
             a = self.status.agent(name)
             if a.get("codex_update_pending"):
@@ -1021,6 +1034,8 @@ class Runner:
             )
         if self._restart_busy(name):
             return {"name": name, **self._summary(name), "codex_restart_pending": True}
+        if self._held_by_dialog(name):
+            return {"name": name, **self._summary(name)}
         if state in TERMINAL_STATES:
             self.log(f"{name}: prompted while {state} (manual revival)")
         if file:
@@ -1140,7 +1155,12 @@ class Runner:
         self.status.set("waiting_for_user", False)
         self._relabel_orch("")
         self.status.save()
-        return {"autodecide": True, "was": was, "switched_at": data.get("autodecide_switched_at")}
+        out = {"autodecide": True, "was": was, "switched_at": data.get("autodecide_switched_at")}
+        orch = data.get("orchestrator") or {}
+        if orch.get("kind") == "agy" and (agy.read_state(self.run_dir, orch.get("name") or "") or {}).get("confirm") is True:
+            # The auto-decide skill then types nothing into the orchestrator's dialog; the mode is recorded.
+            out["orchestrator_confirm"] = True
+        return out
 
     # ----- collect
     def _drift_status(self) -> str:
@@ -1243,6 +1263,9 @@ class Runner:
                         a = self.status.agent(n)
                         if (a["state"] not in ("idle", "done") or a.get("codex_update_pending")
                                 or int(a.get("collect_retries", 0)) != 0):
+                            pending.append(n)
+                            continue
+                        if self._held_by_dialog(n):
                             pending.append(n)
                             continue
                         a["collect_retries"] = 1
