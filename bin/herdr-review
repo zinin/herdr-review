@@ -24,6 +24,10 @@ def check_requirements(version_info=None):
 
 
 def run():
+    if sys.argv[1:2] == ["sensor"]:      # agy's status line (herdr_review/sensor.py): quick, and without PyYAML
+        sys.path.insert(0, ROOT)
+        from herdr_review.sensor import main as sensor
+        return sensor(sys.argv[2:])
     problem = check_requirements()
     if problem is not None:
         sys.stderr.write(problem + "\n")

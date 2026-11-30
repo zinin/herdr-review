@@ -1,0 +1,75 @@
+import io
+import json
+import stat
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from herdr_review import sensor
+
+PAYLOAD = {"agent_state": "tool_use", "tool_confirmation_pending": True, "task_count": 2, "pending_input_count": 1,
+           "subagents": [{"status": "running"}, {"status": "done"}], "email": "someone@example.com",
+           "plan_tier": "Pro", "quota": {"gemini-5h": {"remaining_fraction": 0.1}}}
+IDLE = {"agent_state": "idle", "confirm": False, "tasks": 0, "pending_input": 0, "subagents": 0}
+
+
+class SensorTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state = Path(self.tmp.name) / "agy" / "hr-rv.state.json"
+
+    def run_sensor(self, payload, *extra, **kw):
+        out = io.StringIO()
+        text = payload if isinstance(payload, str) else json.dumps(payload)
+        code = sensor.main([str(self.state), *extra], stdin=io.StringIO(text), stdout=out, **kw)
+        return code, out.getvalue()
+
+    def stored(self) -> dict:
+        return json.loads(self.state.read_text())
+
+    def test_only_the_state_fields_are_stored(self):
+        self.assertEqual(self.run_sensor(PAYLOAD), (0, ""))
+        data = self.stored()
+        self.assertEqual(set(data), {"agent_state", "confirm", "tasks", "pending_input", "subagents", "at", "seq"})
+        self.assertEqual({k: data[k] for k in IDLE},
+                         {"agent_state": "tool_use", "confirm": True, "tasks": 2, "pending_input": 1, "subagents": 1})
+        self.assertNotIn("someone@example.com", self.state.read_text())
+        self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.state.parent.stat().st_mode), 0o700)
+
+    def test_absent_and_odd_fields_count_as_nothing(self):
+        self.run_sensor({"agent_state": 5, "tool_confirmation_pending": "yes", "task_count": "3",
+                         "pending_input_count": -1, "subagents": {"status": "running"}})
+        data = self.stored()
+        self.assertEqual([data[k] for k in IDLE], [None, False, 0, 0, 0])
+
+    def test_input_that_is_not_a_json_object_changes_nothing(self):
+        self.run_sensor(PAYLOAD)
+        before = self.state.read_text()
+        for junk in ("", "not json", "[1, 2]", '"s"'):
+            self.assertEqual(self.run_sensor(junk)[0], 0)
+        self.assertEqual(self.state.read_text(), before)
+
+    def test_an_older_run_never_overwrites_a_newer_state(self):
+        sensor.write_state(self.state, IDLE, seq=200)
+        sensor.write_state(self.state, {**IDLE, "agent_state": "working"}, seq=100)
+        self.assertEqual(self.stored()["agent_state"], "idle")
+
+    def test_the_chained_status_line_gets_the_payload_and_only_its_first_line_shows(self):
+        self.assertEqual(self.run_sensor(PAYLOAD, "--chain", "cat")[1], json.dumps(PAYLOAD) + "\n")
+        self.assertEqual(self.run_sensor(PAYLOAD, "--chain", "cat >/dev/null; echo; echo first; echo second")[1], "first\n")
+
+    def test_a_chain_that_hangs_or_fails_prints_nothing_and_the_state_is_written(self):
+        start = time.monotonic()
+        # `; true` keeps sleep a child of the shell, holding the pipe after the shell is gone
+        self.assertEqual(self.run_sensor(PAYLOAD, "--chain", "sleep 30; true", chain_timeout=0.2), (0, ""))
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertEqual(self.run_sensor(PAYLOAD, "--chain", "echo x; exit 3"), (0, ""))
+        self.assertEqual(self.run_sensor(PAYLOAD, "--chain", "printf '\\377\\n'")[0], 0)
+        self.assertTrue(self.stored()["confirm"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,124 @@
+"""The status line of a run's agy agents (`herdr-review sensor`): keep agy's state for the runner, and show the user's
+own status line.
+
+agy runs it on every change of its state, several times a second while it works: it uses nothing beyond the standard
+library, writes the state before anything else, and never fails."""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+CHAIN_TIMEOUT_SEC = 2.0
+
+
+def _count(value: object) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def state_from_payload(text: str) -> dict | None:
+    """The fields of agy's status line payload that the runner reads; None for input that is not a JSON object.
+    Nothing else of the payload is kept: it also holds the account email and quota."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    agent_state = data.get("agent_state")
+    subagents = data.get("subagents")
+    return {
+        "agent_state": agent_state if isinstance(agent_state, str) else None,
+        "confirm": data.get("tool_confirmation_pending") is True,
+        "tasks": _count(data.get("task_count")),
+        "pending_input": _count(data.get("pending_input_count")),
+        "subagents": sum(1 for s in subagents if isinstance(s, dict) and s.get("status") == "running")
+        if isinstance(subagents, list) else 0,
+    }
+
+
+def _stored_seq(path: Path) -> int | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    seq = data.get("seq") if isinstance(data, dict) else None
+    return seq if isinstance(seq, int) else None
+
+
+def write_state(path: Path, state: dict, seq: int) -> None:
+    """Write <state> to <path> atomically, readable by its owner only, unless a run of the sensor that started later
+    wrote it already: runs overlap, and <seq> is when this one started (time.monotonic_ns, one clock for all)."""
+    path = Path(path)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = os.open(path.with_name(path.name + ".lock"), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        stored = _stored_seq(path)
+        if stored is not None and stored > seq:
+            return
+        document = {**state, "at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "seq": seq}
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json.dumps(document))
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+    finally:
+        os.close(lock)
+
+
+def chained_line(command: str, payload: str, timeout: float) -> str:
+    """The first line that the user's own status line, <command>, prints for <payload>; "" when it fails, takes longer
+    than <timeout> or prints nothing."""
+    try:
+        proc = subprocess.Popen(["sh", "-c", command], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        return ""
+    try:
+        out, _ = proc.communicate(payload.encode("utf-8", "replace"), timeout=timeout)
+    except subprocess.TimeoutExpired:
+        # A child of the shell can hold the pipe after the shell is gone: the whole group goes.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.communicate(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
+        return ""
+    if proc.returncode != 0:
+        return ""
+    return next((line for line in out.decode("utf-8", "replace").splitlines() if line.strip()), "")
+
+
+def main(argv: list[str], stdin=None, stdout=None, chain_timeout: float = CHAIN_TIMEOUT_SEC) -> int:
+    """`herdr-review sensor STATE_PATH [--chain COMMAND]`. Always 0: agy would only show an error."""
+    started = time.monotonic_ns()
+    stdin = sys.stdin if stdin is None else stdin
+    stdout = sys.stdout if stdout is None else stdout
+    try:
+        payload = stdin.read()
+        state = state_from_payload(payload)
+        if argv and state is not None:
+            try:
+                write_state(Path(argv[0]), state, started)
+            except OSError:
+                pass
+        if len(argv) > 2 and argv[1] == "--chain":
+            line = chained_line(argv[2], payload, chain_timeout)
+            if line:
+                stdout.write(line + "\n")
+    except Exception:       # a status line must never fail
+        pass
+    return 0
