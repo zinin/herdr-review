@@ -131,5 +131,24 @@ class SkillAgyContractTest(unittest.TestCase):
             self.assertIn("$(", text)
 
 
+class DocsAgyContractTest(unittest.TestCase):
+    def test_readme_documents_agy_host_install_usage_and_cli_boundary(self):
+        text = (PACKAGE_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("agy plugin install https://github.com/zinin/herdr-review", text)
+        self.assertIn("Antigravity CLI", text)
+        self.assertRegex(text, r"(?i)Antigravity App.*not|not.*Antigravity App|outside herdr")
+        self.assertIn("~/.gemini/config/plugins/herdr-review", text)
+        self.assertIn("~/.gemini/antigravity-cli/brain/", text)
+        self.assertIn("/herdr-review:review", text)
+        self.assertIn("/herdr-review:auto-decide", text)
+
+    def test_smoke_checklist_covers_agy_host_launch(self):
+        text = (PACKAGE_ROOT / "tests" / "SMOKE.md").read_text(encoding="utf-8")
+        self.assertRegex(text, r"(?m)^16\.")
+        self.assertIn("agy plugin install", text)
+        self.assertIn("/herdr-review:review", text)
+        self.assertIn("/herdr-review:auto-decide", text)
+
+
 if __name__ == "__main__":
     unittest.main()
