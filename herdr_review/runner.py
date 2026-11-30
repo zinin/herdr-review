@@ -340,6 +340,8 @@ class Runner:
             # `background` names what keeps an agent working: any other state has none. When that work was last seen,
             # and the stretch of grok's status line, stay for the next look.
             a["background"] = None
+        if reason is None and state not in ("blocked", "blocked-start") and a.get("reason") == AGY_CONFIRM_REASON:
+            a["reason"] = None      # set_agent_state keeps a reason it is not given, and agy's dialog is gone
         accepted = self.status.set_agent_state(name, state, reason=reason, last_screen=last_screen, generation=generation)
         if not accepted:
             self._observe(name)
@@ -1035,7 +1037,8 @@ class Runner:
         if self._restart_busy(name):
             return {"name": name, **self._summary(name), "codex_restart_pending": True}
         if self._held_by_dialog(name):
-            return {"name": name, **self._summary(name)}
+            # `held` says nothing was sent also for a finished agent, whose state and reason stay as they were.
+            return {"name": name, **self._summary(name), "held": AGY_CONFIRM_REASON}
         if state in TERMINAL_STATES:
             self.log(f"{name}: prompted while {state} (manual revival)")
         if file:

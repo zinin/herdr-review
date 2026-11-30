@@ -136,13 +136,17 @@ def _profile_spec(cfg: Config, profile: str, name: str) -> dict:
     return {"name": name, "profile": profile, "kind": p.kind, "args": startup_args(p.kind, p.args), "env_keys": sorted(p.env)}
 
 
-def _refuse_into_dialog(orch: dict, profile: str, tab_id: str, run_dir: Path) -> None:
-    """herdr does not recognise agy's file dialog and would type the prompt into it: the sensor's state tells."""
-    if orch["kind"] == "agy" and (agy.read_state(run_dir, orch["name"]) or {}).get("confirm") is True:
-        raise LaunchError(
-            f"orchestrator '{profile}' waits for a confirmation in tab {tab_id}; no prompt was sent. "
-            f"Answer it there or close the tab, then launch again.\nRun directory: {run_dir}"
-        )
+def _refuse_into_dialog(orch: dict, profile: str, tab_id: str, run_dir: Path, retry: bool = False) -> None:
+    """herdr does not recognise agy's file dialog and would type the prompt into it: the sensor's state tells. Before
+    the <retry> of a stalled prompt, the first one reached agy, which may be at work on it."""
+    if orch["kind"] != "agy" or (agy.read_state(run_dir, orch["name"]) or {}).get("confirm") is not True:
+        return
+    if retry:
+        what = (f"the first prompt stalled and agy now waits for a confirmation in tab {tab_id}; no second prompt was "
+                f"sent. Check the tab, close it with `herdr-review close {run_dir}`, then launch again.")
+    else:
+        what = f"it waits for a confirmation in tab {tab_id}; no prompt was sent. Answer it there or close the tab, then launch again."
+    raise LaunchError(f"orchestrator '{profile}': {what}\nRun directory: {run_dir}")
 
 
 def launch(
@@ -398,7 +402,7 @@ def launch(
         r = herdr.agent_prompt(orch["name"], text, until="working", timeout_ms=ORCH_PROMPT_TIMEOUT_MS)
         if not r.ok and r.error_code in ("agent_prompt_stalled", "timeout"):
             log("orchestrator prompt stalled, retrying once")
-            _refuse_into_dialog(orch, orch_profile, tab_id, run_dir)
+            _refuse_into_dialog(orch, orch_profile, tab_id, run_dir, retry=True)
             r = herdr.agent_prompt(orch["name"], text, until="working", timeout_ms=ORCH_PROMPT_TIMEOUT_MS)
         if not r.ok:
             raise LaunchError(

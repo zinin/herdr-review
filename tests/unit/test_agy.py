@@ -77,6 +77,12 @@ class SettingsTest(unittest.TestCase):
                 self.assertEqual(settings["trustedWorkspaces"], ["/other", str(self.repo)])
                 self.assertEqual(self.command_words(settings)[-2:], ["--chain", "mine.sh"])
 
+    def test_a_tilde_is_expanded_in_both_forms(self):
+        (self.home / "mine.json").write_text('{"a": 1}')
+        args, settings = self.prepare(["--add-dir=~/x", "--settings", "~/mine.json"])
+        self.assertEqual(args[4:], [f"--add-dir={self.home / 'x'}"])
+        self.assertEqual(settings["a"], 1)
+
     def test_the_last_settings_wins(self):
         settings = self.prepare(["--settings", '{"a": 1}', "--settings", '{"b": 2}'])[1]
         self.assertEqual((settings.get("a"), settings.get("b")), (None, 2))

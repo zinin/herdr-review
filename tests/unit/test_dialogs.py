@@ -1,6 +1,6 @@
 import unittest
 
-from herdr_review.dialogs import AGY_TRUST_REFUSAL, MCP_REFUSAL, DialogOutcome, codex_session_ready, codex_update_complete, codex_update_running, codex_update_started, grok_background, mcp_check, recognize, resolve_startup_dialog
+from herdr_review.dialogs import AGY_TRUST_REFUSAL, MCP_REFUSAL, MCP_UNCHECKED, DialogOutcome, codex_session_ready, codex_update_complete, codex_update_running, codex_update_started, grok_background, mcp_check, recognize, resolve_startup_dialog
 from tests.unit.fakeherdr import FakeHerdr
 
 CLAUDE_TRUST_ON_NO = "Quick safety check … ❯ No, exit\n  Yes, I trust this folder\nEnter to confirm · Esc to cancel\n"
@@ -411,6 +411,12 @@ class AgyTrustTest(unittest.TestCase):
         out = resolve_startup_dialog(herdr, "a")
         self.assertEqual((out.resolved, out.refusal), (False, AGY_TRUST_REFUSAL))
         self.assertEqual(herdr.calls_named("agent_send_keys"), [])
+
+    def test_the_unchecked_screen_reason_covers_agy_too(self):
+        herdr = FakeHerdr()
+        herdr.reads["a"] = [None, None]
+        self.assertFalse(mcp_check(herdr, "a").resolved)
+        self.assertIn("agy", MCP_UNCHECKED)
 
     def test_agys_trust_dialog_after_a_start_herdr_called_ready_is_refused_too(self):
         herdr = FakeHerdr()

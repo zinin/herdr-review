@@ -1,12 +1,13 @@
 import io
 import json
 import stat
+import subprocess
 import tempfile
 import time
 import unittest
 from pathlib import Path
 
-from herdr_review import sensor
+from herdr_review import RUNNER_PATH, sensor
 
 PAYLOAD = {"agent_state": "tool_use", "tool_confirmation_pending": True, "task_count": 2, "pending_input_count": 1,
            "subagents": [{"status": "running"}, {"status": "done"}], "email": "someone@example.com",
@@ -69,6 +70,21 @@ class SensorTest(unittest.TestCase):
         self.assertEqual(self.run_sensor(PAYLOAD, "--chain", "echo x; exit 3"), (0, ""))
         self.assertEqual(self.run_sensor(PAYLOAD, "--chain", "printf '\\377\\n'")[0], 0)
         self.assertTrue(self.stored()["confirm"])
+
+    @unittest.skipUnless(Path("/proc/self/stat").exists(), "orders runs by the kernel's start time")
+    def test_a_run_slow_to_start_does_not_overwrite_a_later_one(self):
+        # agy starts a run, then another 50 ms later; the first reaches its code last: the second's state stands.
+        slow = subprocess.Popen(["sh", "-c", f'sleep 0.4; exec "{RUNNER_PATH}" sensor "{self.state}"'],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        time.sleep(0.05)
+        subprocess.run([str(RUNNER_PATH), "sensor", str(self.state)], input=b'{"agent_state": "idle"}', check=True)
+        slow.communicate(b'{"agent_state": "working"}', timeout=30)
+        self.assertEqual(self.stored()["agent_state"], "idle")
+
+    def test_a_removed_run_directory_is_not_made_again(self):
+        self.state = Path(self.tmp.name) / "gone-run" / "agy" / "x.state.json"
+        self.assertEqual(self.run_sensor(PAYLOAD)[0], 0)
+        self.assertFalse(self.state.parent.parent.exists())
 
 
 if __name__ == "__main__":

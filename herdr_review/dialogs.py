@@ -16,8 +16,9 @@ MCP_REFUSAL = (
     'add "enableAllProjectMcpServers": true there.'
 )
 # After a successful start nobody has seen a screen herdr could not read: a prompt typed there could answer
-# that dialog, so none is sent.
-MCP_UNCHECKED = "herdr could not read the screen to check for Claude Code's MCP approval dialog; no prompt was sent"
+# a dialog the runner never answers (REFUSALS), so none is sent.
+MCP_UNCHECKED = ("herdr could not read the screen to check for a dialog that is never answered (Claude Code's MCP "
+                 "approval, agy's trust); no prompt was sent")
 # agy: "Do you trust the contents of this project?" — the run's session settings trust the repository (agy.py), so
 # the dialog means they did not apply. agy saves the answer into the user's settings.json: the runner never gives it.
 AGY_TRUST = re.compile(r"do you trust the contents of this project", re.IGNORECASE)

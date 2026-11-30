@@ -43,6 +43,18 @@ def state_from_payload(text: str) -> dict | None:
     }
 
 
+def _started() -> int:
+    """When this run of the sensor started, the order of overlapping runs: on Linux the kernel's start time of the
+    process, with the pid for runs of one clock tick, so a run slow to reach its code keeps its place; elsewhere
+    time.monotonic_ns."""
+    try:
+        with open("/proc/self/stat", encoding="ascii", errors="replace") as f:
+            ticks = int(f.read().rsplit(")", 1)[1].split()[19])      # field 22, after the command's name
+    except (OSError, IndexError, ValueError):
+        return time.monotonic_ns()
+    return ticks << 32 | os.getpid()
+
+
 def _stored_seq(path: Path) -> int | None:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -54,9 +66,10 @@ def _stored_seq(path: Path) -> int | None:
 
 def write_state(path: Path, state: dict, seq: int) -> None:
     """Write <state> to <path> atomically, readable by its owner only, unless a run of the sensor that started later
-    wrote it already: runs overlap, and <seq> is when this one started (time.monotonic_ns, one clock for all)."""
+    wrote it already: runs overlap, and <seq> is when this one started (_started). Only the file's own directory is
+    made: a run directory removed meanwhile stays removed."""
     path = Path(path)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.parent.mkdir(mode=0o700, exist_ok=True)
     lock = os.open(path.with_name(path.name + ".lock"), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -104,7 +117,7 @@ def chained_line(command: str, payload: str, timeout: float) -> str:
 
 def main(argv: list[str], stdin=None, stdout=None, chain_timeout: float = CHAIN_TIMEOUT_SEC) -> int:
     """`herdr-review sensor STATE_PATH [--chain COMMAND]`. Always 0: agy would only show an error."""
-    started = time.monotonic_ns()
+    started = _started()
     stdin = sys.stdin if stdin is None else stdin
     stdout = sys.stdout if stdout is None else stdout
     try:

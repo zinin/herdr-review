@@ -659,6 +659,21 @@ class AgyPromptTest(RunnerBase):
         self.assertEqual(self.prompts(), before)
         self.assertEqual(int(self.r.status.agent(self.n).get("retries", 0)), 0)
 
+    def test_an_answered_dialog_leaves_no_reason_after_a_prompt(self):
+        write_agy_state(self.run_dir, self.n, confirm=True)
+        self.r.prompt(self.n)                                    # held: blocked, with the reason
+        write_agy_state(self.run_dir, self.n)                    # the orchestrator answered the dialog
+        out = self.r.prompt(self.n)
+        self.assertEqual((out["state"], out["reason"]), ("working", None))
+
+    def test_a_held_revival_of_a_finished_agent_says_so(self):
+        self.r.fail(self.n, "stuck")
+        write_agy_state(self.run_dir, self.n, confirm=True)
+        before = self.prompts()
+        out = self.r.prompt(self.n)
+        self.assertEqual((out["state"], out.get("held"), self.prompts()),
+                         ("failed", "agy waits for a confirmation", before))
+
     def test_the_fixers_task_waits_while_a_dialog_is_up(self):
         self.r.start_fixer()
         task = self.run_dir / "fix-auto.md"

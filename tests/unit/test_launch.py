@@ -758,8 +758,9 @@ class LaunchTest(unittest.TestCase):
     def test_a_confirmation_after_a_stalled_prompt_stops_the_retry(self):
         self.use_agy(reviewers=("codex",), orchestrator="agy-orch", fixer="codex")
         self.confirm_when("agent_prompt")
-        with self.assertRaisesRegex(LaunchError, "no prompt was sent"):
+        with self.assertRaisesRegex(LaunchError, "no second prompt was sent") as ctx:
             self.launch_agy()
+        self.assertNotIn("no prompt was sent", str(ctx.exception))      # the first one was: agy may be at work on it
         self.assertEqual(len(self.herdr.calls_named("agent_prompt")), 1)
 
     def test_only_agy_agents_get_agys_rules(self):
