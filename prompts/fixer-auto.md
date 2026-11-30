@@ -26,7 +26,7 @@ Repository: the current working directory. Run directory: {RUN_DIR}
 
 {EXCLUSIVE_RULES}
 
-While you wait for your turn, apply your next fix, or wait a minute and run the call again. Never skip the tests because the queue is busy; if the wrapper failed, say in your report that the tests did not run, and why.
+While you wait for your turn, apply your next fix, or wait a minute and run the call again. Never skip the tests because the queue is busy; if the wrapper failed, say in your report that the tests did not run, and why.{KIND_RULES}
 
 ## Committing
 

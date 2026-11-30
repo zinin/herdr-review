@@ -95,16 +95,27 @@ def exclusive_rules(runner: Path | str) -> str:
     return render_file(PROMPTS_DIR / "exclusive.md", {"RUNNER": str(runner)}).strip()
 
 
-def fixer_skeleton(kind: str, scope: str, run_dir: Path | str, runner: Path | str = RUNNER_PATH) -> str:
+def kind_rules(kind: str, role: str, runner: Path | str) -> str:
+    """What an agent of <kind> reads in its prompt beyond the rules every agent reads: for agy, its sandbox, its
+    background tasks and CLAUDE.md. <role> is "worker" (a reviewer or the fixer) or "orchestrator". "" for other kinds;
+    otherwise the block after a blank line, so a template ends a paragraph with it."""
+    if kind != "agy":
+        return ""
+    name = "agy-orchestrator.md" if role == "orchestrator" else "agy.md"
+    return "\n\n" + render_file(PROMPTS_DIR / name, {"RUNNER": str(runner)}).strip()
+
+
+def fixer_skeleton(kind: str, scope: str, run_dir: Path | str, runner: Path | str = RUNNER_PATH, agent_kind: str = "") -> str:
     """The fixer's task skeleton, `auto` or `decision`, with the commit rules of <scope> and the heavy-command
     rules of <runner>; the commit, whose hooks may build or test, goes through <runner>'s build queue too. In scope
     `worktree` the change is uncommitted work and the fixer commits nothing: the rule reaches it in the skeleton
-    itself, not through the orchestrator's memory."""
+    itself, not through the orchestrator's memory. A fixer of <agent_kind> agy reads its rules there too."""
     values = {"RUN_DIR": str(run_dir)}
     rules = f"fixer-commit-{kind}.md" if scope == "commits" else "fixer-commit-none.md"
     return render_file(PROMPTS_DIR / f"fixer-{kind}.md", {
         **values, "COMMIT_RULES": render_file(PROMPTS_DIR / rules, {**values, "RUNNER": str(runner)}).strip(),
         "EXCLUSIVE_RULES": exclusive_rules(runner),
+        "KIND_RULES": kind_rules(agent_kind, "worker", runner),
     })
 
 

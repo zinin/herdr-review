@@ -762,5 +762,18 @@ class LaunchTest(unittest.TestCase):
             self.launch_agy()
         self.assertEqual(len(self.herdr.calls_named("agent_prompt")), 1)
 
+    def test_only_agy_agents_get_agys_rules(self):
+        self.use_agy(fixer="agy-rv")
+        run_dir = Path(self.launch_agy()["run_dir"])
+        self.assertIn("## Antigravity CLI", (run_dir / "prompts" / "agy-rv.md").read_text())
+        self.assertNotIn("Antigravity CLI", (run_dir / "prompts" / "codex.md").read_text())
+        orch = (run_dir / "orchestrator.md").read_text()
+        self.assertIn("keeps `.git` read-only", orch)               # in the fixer's task skeletons
+        self.assertNotIn("start no second `run wait`", orch)        # a claude orchestrator
+        self.use_agy(reviewers=("codex",), orchestrator="agy-orch", fixer="codex")
+        orch = (Path(self.launch_agy(run_id="hragyo")["run_dir"]) / "orchestrator.md").read_text()
+        self.assertIn("start no second `run wait`", orch)
+        self.assertNotIn("keeps `.git` read-only", orch)
+
 if __name__ == "__main__":
     unittest.main()

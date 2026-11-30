@@ -12,14 +12,16 @@ from herdr_review import PROMPTS_DIR
 from herdr_review.gitutil import UntrackedFile
 from herdr_review.render import placeholders, render_file
 from herdr_review.runner import DRIFT_GONE
-from herdr_review.scope import exclusive_rules, fixer_skeleton, reviewer_steps
+from herdr_review.scope import exclusive_rules, fixer_skeleton, kind_rules, reviewer_steps
 
 NO_COMMIT = "Commit nothing. The change under review is uncommitted work"
 EXPECTED = {
     "terminal.md": {"FILE"},
-    "reviewer.md": {"DESCRIPTION", "PLAN_REFERENCE", "REPO", "BASE_REF", "MERGE_BASE", "RESULT_PATH", "REVIEWER", "SCOPE_STEPS", "SCRATCH_DIR", "EXCLUSIVE_RULES"},
-    "fixer-auto.md": {"RUN_DIR", "COMMIT_RULES", "EXCLUSIVE_RULES"},
-    "fixer-decision.md": {"RUN_DIR", "COMMIT_RULES", "EXCLUSIVE_RULES"},
+    "reviewer.md": {"DESCRIPTION", "PLAN_REFERENCE", "REPO", "BASE_REF", "MERGE_BASE", "RESULT_PATH", "REVIEWER", "SCOPE_STEPS", "SCRATCH_DIR", "EXCLUSIVE_RULES", "KIND_RULES"},
+    "fixer-auto.md": {"RUN_DIR", "COMMIT_RULES", "EXCLUSIVE_RULES", "KIND_RULES"},
+    "fixer-decision.md": {"RUN_DIR", "COMMIT_RULES", "EXCLUSIVE_RULES", "KIND_RULES"},
+    "agy.md": {"RUNNER"},
+    "agy-orchestrator.md": {"RUNNER"},
     "exclusive.md": {"RUNNER"},
     "fixer-commit-auto.md": {"RUN_DIR", "RUNNER"},
     "fixer-commit-decision.md": {"RUN_DIR", "RUNNER"},
@@ -29,7 +31,7 @@ EXPECTED = {
     "orchestrator.md": {
         "RUN_DIR", "RUNNER", "RUN_ID", "REPO", "BRANCH", "BASE_REF", "MERGE_BASE", "REVIEWERS", "ORCH_NAME",
         "FIXER_NAME", "FIXER_PROFILE", "AUTODECIDE", "LAYOUT", "CHECKIN_SEC", "DESCRIPTION", "PLAN_REFERENCE",
-        "FIXER_AUTO_SKELETON", "FIXER_DECISION_SKELETON", "START_HEAD", "SCOPE", "UNCOMMITTED_COUNT",
+        "FIXER_AUTO_SKELETON", "FIXER_DECISION_SKELETON", "START_HEAD", "SCOPE", "UNCOMMITTED_COUNT", "KIND_RULES",
     },
 }
 
@@ -497,6 +499,46 @@ HOSTILE_GIT_CONFIG = (
     "[diff]\n\texternal = echo external diff\n\tnoprefix = true\n"
     "[apply]\n\twhitespace = error\n"
 )
+
+
+class AgyRulesTest(unittest.TestCase):
+    def test_other_kinds_get_no_block(self):
+        for kind in ("claude", "codex", "grok", "gemini", "opencode"):
+            self.assertEqual(kind_rules(kind, "worker", "/r/herdr-review"), "")
+            self.assertEqual(kind_rules(kind, "orchestrator", "/r/herdr-review"), "")
+
+    def test_the_workers_block(self):
+        text = kind_rules("agy", "worker", "/opt/hr/bin/herdr-review")
+        self.assertTrue(text.startswith("\n\n## Antigravity CLI\n"))
+        for phrase in ('set `BypassSandbox` to true for `"/opt/hr/bin/herdr-review" exclusive …`, `git add`, `git commit`',
+                       "Set no timer to poll it.", "reply DONE only after every command you started has ended",
+                       "read the repository's `CLAUDE.md` files", "`.claude/rules/`"):
+            self.assertIn(phrase, text)
+
+    def test_the_orchestrators_block(self):
+        text = kind_rules("agy", "orchestrator", "/opt/hr/bin/herdr-review")
+        for phrase in ('Run every `"/opt/hr/bin/herdr-review" …` and `herdr …` command with `BypassSandbox` set to true.',
+                       "`run wait` moves to the background: end your turn", "start no second `run wait`"):
+            self.assertIn(phrase, text)
+
+    def test_only_an_agy_fixers_skeleton_carries_the_block(self):
+        args = ("auto", "commits", "/run", "/opt/hr/bin/herdr-review")
+        self.assertIn("## Antigravity CLI", fixer_skeleton(*args, agent_kind="agy"))
+        self.assertEqual(fixer_skeleton(*args), fixer_skeleton(*args, agent_kind="codex"))
+        self.assertNotIn("Antigravity", fixer_skeleton(*args))
+
+    def test_the_orchestrator_knows_agys_dialogs(self):
+        values = {k: "v" for k in EXPECTED["orchestrator.md"]}
+        values.update(KIND_RULES="", RUNNER="/opt/hr/bin/herdr-review", RUN_DIR="/run")
+        text = render_file(PROMPTS_DIR / "orchestrator.md", values)
+        for phrase in (
+            "Antigravity's (agy) dialogs are known by their question and by the key hint that starts `↑/↓ Navigate`",
+            "`Allow creation of this file?`", 'Never choose an "always allow" option',
+            '`"/opt/hr/bin/herdr-review" run fail <name> --reason "agy trust dialog" --run "/run"`',
+            "or agy's own background task",
+            "| Choosing an \"always allow\" option in agy's dialog | `enter` on the first option, or move to `No` first. |",
+        ):
+            self.assertIn(phrase, text)
 
 
 def tree_files(top: Path) -> dict[str, tuple[bool, bytes]]:

@@ -18,7 +18,7 @@ from .dialogs import MCP_UNCHECKED, mcp_check, resolve_startup_dialog
 from .kinds import OPENCODE_CONFIG_NAME, opencode_config, startup_args, startup_env
 from .herdr import Herdr, HerdrResult
 from .render import render_file
-from .scope import ScopeError, exclusive_rules, fixer_skeleton, orchestrator_scope, resolve_scope, reviewer_steps, untracked_line
+from .scope import ScopeError, exclusive_rules, fixer_skeleton, kind_rules, orchestrator_scope, resolve_scope, reviewer_steps, untracked_line
 from .status import RunStatus
 
 RUN_ID_ALPHABET = string.ascii_lowercase + string.digits
@@ -288,6 +288,7 @@ def launch(
                 "SCOPE_STEPS": steps,
                 "SCRATCH_DIR": str(run_dir / "scratch" / rv["profile"]),
                 "EXCLUSIVE_RULES": heavy,
+                "KIND_RULES": kind_rules(rv["kind"], "worker", runner_path),
             })
             (run_dir / "prompts" / f"{rv['profile']}.md").write_text(text, encoding="utf-8")
         orch_text = render_file(PROMPTS_DIR / "orchestrator.md", {
@@ -310,8 +311,9 @@ def launch(
             "CHECKIN_SEC": cfg.settings.checkin_sec,
             "DESCRIPTION": description,
             "PLAN_REFERENCE": plan_ref,
-            "FIXER_AUTO_SKELETON": fixer_skeleton("auto", scope, run_dir, runner_path),
-            "FIXER_DECISION_SKELETON": fixer_skeleton("decision", scope, run_dir, runner_path),
+            "FIXER_AUTO_SKELETON": fixer_skeleton("auto", scope, run_dir, runner_path, agent_kind=fixer["kind"]),
+            "FIXER_DECISION_SKELETON": fixer_skeleton("decision", scope, run_dir, runner_path, agent_kind=fixer["kind"]),
+            "KIND_RULES": kind_rules(orch["kind"], "orchestrator", runner_path),
         })
         (run_dir / "orchestrator.md").write_text(orch_text, encoding="utf-8")
         status = RunStatus.create(run_dir, run_id=run_id, repo=str(repo), branch=branch, base=base, merge_base=mb, autodecide=autodecide, layout=layout)
