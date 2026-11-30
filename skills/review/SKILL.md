@@ -15,12 +15,14 @@ test "${HERDR_ENV:-}" = 1 && echo inside-herdr
 
 If this prints nothing, tell the user «сессия не внутри herdr — запустите её в панели herdr» and stop.
 
-Find the runner: `HR="$(realpath "<this skill's base directory>/../../bin/herdr-review")"`. If that file does not exist, `HR="$(command -v herdr-review)"`. If neither exists, say so and stop.
+Find the runner `<runner>` as a literal absolute path: `<plugin_root>/bin/herdr-review`, two levels up from this skill's `SKILL.md` directory (shown under `<skills>` in Antigravity, or the skill base directory in Claude Code). If that file does not exist, resolve `command -v herdr-review`. If neither exists, say so and stop. Substitute that literal path directly into every command below — never rely on a shell variable persisting across tool calls.
+
+When `BypassSandbox` is available on the shell tool (Antigravity's terminal sandbox), pass `BypassSandbox: true` from the first call for every `<runner>` and `herdr` command, and run each command directly without `$(...)`, backticks, or redirections so `agy` prefix permission rules apply.
 
 ## 2. Read the config
 
 ```bash
-"$HR" profiles --json
+"<runner>" profiles --json
 ```
 
 Exit 1 → print its stderr to the user verbatim and stop. Never edit the config file: it is the user's.
@@ -33,9 +35,9 @@ With a preset or an explicit `reviewers=` there are no questions.
 
 ## 4. Without a preset — ask
 
-Use the host's question tool: `AskUserQuestion` (Claude Code), `ask_user_question` (Grok); on a host without one, ask in plain text and take the next message as the answer. Four questions, one at a time:
+Use the host's question tool for all four questions: `AskUserQuestion` (Claude Code), `ask_user_question` (Grok), `ask_question` (Antigravity); on a host without one, ask in plain text and take the next message as the answer. Four questions, one at a time:
 
-1. Reviewers — multi-select over the profile names from `profiles --json`; at most 4 options per page (paginate; mark members of `presets.default.reviewers` with ★). «Other» is not a profile: re-ask.
+1. Reviewers — multi-select over the profile names from `profiles --json` (mark members of `presets.default.reviewers` with ★); paginate at most 4 options per page when the question tool caps options (such as Claude Code), or show all profiles in one list on hosts without a 4-option limit (such as Antigravity's `ask_question`). «Other» is not a profile: re-ask.
 2. Orchestrator — single choice (★ = `presets.default.orchestrator`).
 3. Fixer — single choice (★ = `presets.default.fixer`).
 4. Autodecide — «да / нет» (default from `settings.autodecide`).
@@ -49,10 +51,12 @@ Never ask the user about untracked or uncommitted files, and never hide them (no
 ## 6. Launch
 
 ```bash
-"$HR" launch --preset default --description "…"
+"<runner>" launch --preset default --description "…"
 ```
 
 Compose the flags from the answers: `--preset <name>`, or `--reviewers a,b,c --orchestrator x --fixer y`; `--base` only when `BASE_BRANCH=` was given; `--scope` only when `scope=` was given or the user asked to review uncommitted work; `--autodecide` only when chosen, `--no-autodecide` when the user said no; `--layout` when given; `--plan` when a plan is known.
+
+`launch` typically takes 15–60 s: if the shell tool moves it to the background (e.g., after 10 s in Antigravity), wait for its completion notification without polling, timers, or reporting early, then handle the exit code below.
 
 Exit 0 → show the summary as printed (run dir, orchestrator agent, scope, `herdr agent focus <name>`, `herdr-review status latest`) and end your turn.
 
@@ -63,6 +67,6 @@ Exit 1 → show stderr verbatim. Two cases you can help with:
 
 ## 7. Later
 
-«Как там ревью?» → `"$HR" status --run latest`, relay the output. `latest` is resolved per repository: run it from the repository under review, or pass that run's directory as `--run`. The orchestrator's tab is `rv-<run_id>: orch`; disputed issues are answered there.
+«Как там ревью?» → `"<runner>" status --run latest`, relay the output. `latest` is resolved per repository: run it from the repository under review, or pass that run's directory as `--run`. The orchestrator's tab is `rv-<run_id>: orch`; disputed issues are answered there.
 
-«Закрой вкладки ревью» → `"$HR" close --run latest`, relay the output. It refuses a run that is still in progress; pass `--force` only when the user asks for it. It also refuses outside the herdr session the run was launched in; your own pane, where you launched it, is in that session. After a failed launch `latest` still points at the previous run: pass the `Run directory:` from the launch error instead.
+«Закрой вкладки ревью» → `"<runner>" close --run latest`, relay the output. It refuses a run that is still in progress; pass `--force` only when the user asks for it. It also refuses outside the herdr session the run was launched in; your own pane, where you launched it, is in that session. After a failed launch `latest` still points at the previous run: pass the `Run directory:` from the launch error instead.

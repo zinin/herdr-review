@@ -97,5 +97,39 @@ class AgyValidateTest(unittest.TestCase):
         self.assertEqual(bad, [])
 
 
+class SkillAgyContractTest(unittest.TestCase):
+    def _read(self, skill: str) -> str:
+        return (PACKAGE_ROOT / "skills" / skill / "SKILL.md").read_text(encoding="utf-8")
+
+    def test_review_skill_supports_agy_host(self):
+        text = self._read("review")
+        self.assertIn("ask_question", text)
+        self.assertIn("BypassSandbox", text)
+        self.assertIn("<skills>", text)
+        self.assertNotIn("$HR", text)
+        self.assertRegex(text, r"(?i)background.*wait|wait.*background|completion notification")
+        # Keep existing agy orchestrator safety guard intact.
+        self.assertIn("never send an agy orchestrator a prompt with `herdr agent prompt`", text)
+        # Use the question tool for all four questions and scope 4-option pagination to capped hosts.
+        self.assertRegex(text, r"(?i)all four questions")
+        self.assertRegex(text, r"(?i)caps?\s+options|limits?\s+options|4-option limit")
+
+    def test_auto_decide_skill_supports_agy_host(self):
+        text = self._read("auto-decide")
+        self.assertIn("BypassSandbox", text)
+        self.assertIn("<skills>", text)
+        self.assertNotIn("$HR", text)
+        self.assertNotIn("${HERDR_REVIEW_RUN:-latest}", text)
+        self.assertRegex(text, r"(?i)background.*wait|wait.*background|completion notification")
+        # Keep existing v0.7.0 agy dialog guard intact (also asserted by test_runner_collect.py).
+        self.assertIn('`"orchestrator_confirm": true`', text)
+
+    def test_sandbox_guidance_is_qualified_for_non_sandboxed_sessions(self):
+        for skill in EXPECTED_SKILLS:
+            text = self._read(skill)
+            self.assertRegex(text, r"(?i)when\s+`?BypassSandbox`?\s+is\s+available|if\s+`?BypassSandbox`?\s+is\s+available")
+            self.assertIn("$(", text)
+
+
 if __name__ == "__main__":
     unittest.main()
