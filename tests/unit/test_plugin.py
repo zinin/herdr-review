@@ -119,6 +119,8 @@ class SkillAgyContractTest(unittest.TestCase):
         # Use the question tool for all four questions and scope 4-option pagination to capped hosts.
         self.assertRegex(text, r"(?i)all four questions")
         self.assertRegex(text, r"(?i)caps?\s+options|limits?\s+options|4-option limit")
+        # A single profile leaves nothing to choose; question tools need at least two options.
+        self.assertRegex(text, r"(?i)single profile")
 
     def test_auto_decide_skill_supports_agy_host(self):
         text = self._read("auto-decide")

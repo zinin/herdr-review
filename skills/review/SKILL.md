@@ -42,6 +42,8 @@ Use the host's question tool for all four questions: `AskUserQuestion` (Claude C
 3. Fixer — single choice (★ = `presets.default.fixer`).
 4. Autodecide — «да / нет» (default from `settings.autodecide`).
 
+With a single profile in `profiles --json` there is nothing to choose, and the question tools need at least two options: skip questions 1–3, use that profile as reviewer, orchestrator and fixer, say so, and ask only question 4.
+
 ## 5. Description, plan and the working tree
 
 If you know from this session what was implemented, pass `--description "<one or two sentences>"`. If a plan or spec exists for this work, pass it with `--plan`: a file path, or free text — `git show <sha>:<path>` when the plan lives only in git history, and the user's rulings from earlier review rounds (decisions not to re-raise). Do not invent either; omit what you do not know.
