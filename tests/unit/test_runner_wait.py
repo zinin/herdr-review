@@ -531,6 +531,14 @@ class AgyWaitTest(RunnerBase):
         self.assertEqual((out["reason"], self.agent(out)["state"], self.agent(out)["background"]),
                          ("state_change", "done", None))
 
+    def test_an_agy_agent_in_error_goes_by_herdr(self):
+        # a quota or API failure is no work: the failed agent must not hold the run as `working`
+        write_agy_state(self.run_dir, self.n, agent_state="error")
+        self.herdr.agent_status[self.n] = ["done"]
+        out = self.r.wait(agent=self.n)
+        self.assertEqual((out["reason"], self.agent(out)["state"], self.agent(out)["background"]),
+                         ("state_change", "done", None))
+
     def test_without_a_state_file_herdr_judges_and_the_log_says_so_once(self):
         self.herdr.agent_status[self.n] = ["done"]
         self.assertEqual(self.agent(self.r.wait(agent=self.n))["state"], "done")

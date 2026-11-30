@@ -204,13 +204,15 @@ def confirms(state: dict | None) -> bool:
 
 
 def busy_line(state: dict) -> str | None:
-    """What agy still waits for or works at, as `background` names it; None when it is idle with nothing pending."""
+    """What agy still waits for or works at, as `background` names it; None when it is idle with nothing pending. Its
+    `error` state (a quota or API failure) counts as no work, like `idle`; any other state, an unknown one too, is
+    work."""
     parts = [f"{n} {what}{'' if n == 1 else 's'}" for n, what in (
         (state.get("tasks"), "background task"), (state.get("subagents"), "subagent"),
         (state.get("pending_input"), "queued prompt")) if isinstance(n, int) and n > 0]
     if parts:
         return "agy: " + ", ".join(parts)
     agent_state = state.get("agent_state")
-    if isinstance(agent_state, str) and agent_state not in ("", "idle"):
+    if isinstance(agent_state, str) and agent_state not in ("", "idle", "error"):
         return f"agy: {agent_state}"
     return None

@@ -176,7 +176,12 @@ class StateTest(unittest.TestCase):
             ({"tasks": 1, "subagents": 1}, "agy: 1 background task, 1 subagent"),
             ({"pending_input": 2}, "agy: 2 queued prompts"),
             ({"agent_state": "tool_use"}, "agy: tool_use"),
+            ({"agent_state": "authenticating"}, "agy: authenticating"),
+            ({"agent_state": "reviewing"}, "agy: reviewing"),
+            ({"agent_state": "initializing"}, "agy: initializing"),
             ({"agent_state": "idle"}, None),
+            ({"agent_state": "error"}, None),                        # a quota or API failure is no work
+            ({"tasks": 1, "agent_state": "error"}, "agy: 1 background task"),
             ({}, None),
         )
         for state, line in cases:
