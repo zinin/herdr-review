@@ -101,13 +101,42 @@ def _status_line_command(settings: object) -> str | None:
     return command if isinstance(command, str) and command else None
 
 
-def user_status_line(home: Path) -> str | None:
-    """The command of the user's own status line in agy's settings; None without one."""
+def _user_settings(home: Path) -> dict:
+    """The user's agy settings, read only; {} without a usable file."""
     try:
         data = json.loads((Path(home) / USER_SETTINGS).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return None
-    return _status_line_command(data)
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def user_status_line(home: Path) -> str | None:
+    """The command of the user's own status line in agy's settings; None without one."""
+    return _status_line_command(_user_settings(home))
+
+
+def orchestrator_rules(runner: Path | str) -> list[str]:
+    """Allow rules for an agy orchestrator's own commands, which auto mode otherwise judges and may ask about with
+    nobody there to answer: herdr's agent commands, and the runner's run and status, quoted as the prompts write them
+    and unquoted. Never `exclusive`, which runs any command."""
+    return ["command(herdr agent)",
+            *(f"command({r} {sub})" for r in (f'"{runner}"', str(runner)) for sub in ("run", "status"))]
+
+
+def _permissions(user: object, own: object, allow: list[str]) -> dict:
+    """The permissions of a session that adds <allow>: the rules of the user's settings (<user>) and of the profile's
+    (<own>) stay, whether agy merges a session's permissions with the user's or puts them in their place."""
+    merged = dict(own) if isinstance(own, dict) else {}
+    for key in ("allow", "ask", "deny"):
+        rules: list = []
+        for source in (user, own, {"allow": allow}):
+            values = source.get(key) if isinstance(source, dict) else None
+            for rule in values if isinstance(values, list) else []:
+                if rule not in rules:
+                    rules.append(rule)
+        if rules:
+            merged[key] = rules
+    return merged
 
 
 def sensor_command(runner: Path | str, state: Path, chain: str | None) -> str:
@@ -128,16 +157,20 @@ def session_settings(repo: Path, base: dict, command: str) -> dict:
     return {**base, "trustedWorkspaces": trusted, "statusLine": {"type": "command", "command": command}}
 
 
-def prepare(run_dir: Path, repo: Path, runner: Path | str, agent: str, args: list[str], home: Path) -> list[str]:
+def prepare(run_dir: Path, repo: Path, runner: Path | str, agent: str, args: list[str], home: Path,
+            orchestrator: bool = False) -> list[str]:
     """Write the session settings of <agent>, whose profile passes <args>, and return the arguments it starts with: the
     settings, the run directory, where it writes, and the profile's own args. The sensor shows the status line of the
-    profile's settings, else the user's."""
+    profile's settings, else the user's. The <orchestrator>'s settings also allow its own commands."""
     value, rest = split_settings(args)
     base = load_settings(value, repo, home)
     chain = _status_line_command(base) or user_status_line(home)
     agy_dir(run_dir).mkdir(mode=0o700, parents=True, exist_ok=True)
     path = settings_path(run_dir, agent)
     document = session_settings(repo, base, sensor_command(runner, state_path(run_dir, agent), chain))
+    if orchestrator:
+        document["permissions"] = _permissions(_user_settings(home).get("permissions"), base.get("permissions"),
+                                               orchestrator_rules(runner))
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(json.dumps(document, indent=2, ensure_ascii=False) + "\n")

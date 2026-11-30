@@ -712,6 +712,9 @@ class LaunchTest(unittest.TestCase):
         self.assertEqual(self.herdr.calls_named("agent_start")[0][4], run_json["orchestrator"]["args"])
         settings = json.loads((run_dir / "agy" / "hrtest-orch.settings.json").read_text())
         self.assertIn(str(self.repo.resolve()), settings["trustedWorkspaces"])
+        self.assertIn("command(herdr agent)", settings["permissions"]["allow"])
+        for name in ("hrtest-agy-rv", "hrtest-fixer"):
+            self.assertNotIn("permissions", json.loads((run_dir / "agy" / f"{name}.settings.json").read_text()))
 
     def test_unusable_agy_settings_stop_the_launch_before_the_run_directory(self):
         self.use_agy(args=["--settings", "missing.json"])

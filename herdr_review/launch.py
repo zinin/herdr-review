@@ -238,7 +238,8 @@ def launch(
         for spec in (*reviewers_spec, orch, fixer):
             if spec["kind"] == "agy":
                 # The fixer too: the runner starts it later with the args of run.json.
-                spec["args"] = agy.prepare(run_dir, repo, runner_path, spec["name"], cfg.profiles[spec["profile"]].args, home)
+                spec["args"] = agy.prepare(run_dir, repo, runner_path, spec["name"], cfg.profiles[spec["profile"]].args, home,
+                                           orchestrator=spec is orch)
         description = (opts.description or "").strip() or "(not provided)"
         plan_ref = plan_reference(opts.plan, repo, cwd, run_dir)
         branch = gitutil.current_branch(repo)

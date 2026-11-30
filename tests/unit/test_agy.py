@@ -95,6 +95,24 @@ class SettingsTest(unittest.TestCase):
         with self.assertRaises(agy.AgyError):
             agy.split_settings(["--settings"])
 
+    def test_an_orchestrator_may_run_its_herdr_and_runner_commands_without_asking(self):
+        # Seen live: auto mode asked about the orchestrator's `run finish`, with nobody to answer.
+        user = self.home / ".gemini" / "antigravity-cli" / "settings.json"
+        user.write_text(json.dumps({"permissions": {"allow": ["mcp(x/y)"], "deny": ["command(rm -rf)"]}}))
+        before = user.read_text()
+        agy.prepare(self.run_dir, self.repo, self.runner, "hr-orch",
+                    ["--settings", '{"permissions": {"ask": ["command(curl)"]}}'], self.home, orchestrator=True)
+        perms = json.loads(agy.settings_path(self.run_dir, "hr-orch").read_text())["permissions"]
+        r = str(self.runner)
+        self.assertEqual(perms["allow"], ["mcp(x/y)", "command(herdr agent)", f'command("{r}" run)',
+                                          f'command("{r}" status)', f"command({r} run)", f"command({r} status)"])
+        self.assertEqual((perms["ask"], perms["deny"]), (["command(curl)"], ["command(rm -rf)"]))
+        self.assertNotIn("exclusive", json.dumps(perms))      # it would allow any command
+        self.assertEqual(user.read_text(), before)
+
+    def test_a_worker_gets_no_permission_rules(self):
+        self.assertNotIn("permissions", self.prepare()[1])
+
     def test_a_secret_in_the_profiles_settings_stays_out_of_the_arguments(self):
         args, _ = self.prepare(["--settings", '{"env": {"API_KEY": "s3cret-value"}}'])
         self.assertNotIn("s3cret-value", " ".join(args))
