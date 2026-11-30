@@ -521,6 +521,15 @@ class AgyRulesTest(unittest.TestCase):
                        "`run wait` moves to the background: end your turn", "start no second `run wait`"):
             self.assertIn(phrase, text)
 
+    def test_the_orchestrator_does_not_stop_after_a_message_or_a_sandboxed_failure(self):
+        # Seen live: an agy orchestrator printed its Phase 3 table, called nothing, and the run stopped there.
+        text = kind_rules("agy", "orchestrator", "/opt/hr/bin/herdr-review")
+        for phrase in ("A reply without a tool call ends your turn",
+                       "Until Phase 6 is done, end your turn only while `run wait` runs in the background or when a question waits for the user",
+                       "Print the Phase 3 table and call the next command in the same reply",
+                       "command that failed without `BypassSandbox` proves nothing"):
+            self.assertIn(phrase, text)
+
     def test_only_an_agy_fixers_skeleton_carries_the_block(self):
         args = ("auto", "commits", "/run", "/opt/hr/bin/herdr-review")
         self.assertIn("## Antigravity CLI", fixer_skeleton(*args, agent_kind="agy"))
