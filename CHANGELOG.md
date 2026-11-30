@@ -2,7 +2,7 @@
 
 All notable changes to herdr-review will be documented here.
 
-## [Unreleased]
+## [0.7.0] - 2026-11-30
 
 ### Added
 - Agents of kind `agy` (Antigravity CLI) as reviewers, orchestrator and fixer. Each starts with session-only settings
