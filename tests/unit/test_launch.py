@@ -683,5 +683,84 @@ class LaunchTest(unittest.TestCase):
         self.assertTrue(Path(res["run_dir"]).is_relative_to((self.root / 'review runs').resolve()))
 
 
+    def use_agy(self, reviewers=("agy-rv", "codex"), orchestrator="claude-opus", fixer="claude-opus", args=None):
+        """self.cfg with two agy profiles, `agy-rv` and `agy-orch`, next to the usual ones."""
+        args = ["--model", "gemini-4-neon-high", "--mode", "auto"] if args is None else args
+        raw = {"profiles": {**RAW["profiles"], "agy-rv": {"kind": "agy", "args": args},
+                            "agy-orch": {"kind": "agy", "args": args}},
+               "presets": {"default": {"reviewers": list(reviewers), "orchestrator": orchestrator, "fixer": fixer}},
+               "settings": {"checkin_sec": 7}}
+        self.cfg = parse_config(raw, {})
+        self.cfg.settings.runs_dir = self.root / "runs"
+
+    def launch_agy(self, run_id="hrtest"):
+        home = self.root / "home"
+        home.mkdir(exist_ok=True)
+        return launch(LaunchOptions(), self.cfg, self.herdr, {**ENV, "HOME": str(home)}, self.repo, self.runner,
+                      which=which_ok, run_id=run_id)
+
+    def test_agy_agents_get_session_settings_and_the_run_directory(self):
+        self.use_agy(orchestrator="agy-orch", fixer="agy-orch")
+        run_dir = Path(self.launch_agy()["run_dir"])
+        run_json = json.loads((run_dir / "run.json").read_text())
+        for spec in (run_json["reviewers"][0], run_json["orchestrator"], run_json["fixer"]):
+            settings = run_dir / "agy" / f"{spec['name']}.settings.json"
+            self.assertEqual(spec["args"], ["--settings", str(settings), "--add-dir", str(run_dir),
+                                            "--model", "gemini-4-neon-high", "--mode", "auto"])
+            self.assertTrue(settings.is_file())
+        self.assertEqual(run_json["reviewers"][1]["args"], ["-m", "gpt-5.5"])
+        self.assertEqual(self.herdr.calls_named("agent_start")[0][4], run_json["orchestrator"]["args"])
+        settings = json.loads((run_dir / "agy" / "hrtest-orch.settings.json").read_text())
+        self.assertIn(str(self.repo.resolve()), settings["trustedWorkspaces"])
+
+    def test_unusable_agy_settings_stop_the_launch_before_the_run_directory(self):
+        self.use_agy(args=["--settings", "missing.json"])
+        with self.assertRaisesRegex(LaunchError, "profile 'agy-rv'"):
+            self.launch_agy()
+        self.assertFalse((self.root / "runs").exists())
+
+    def test_a_secret_in_an_agy_profiles_settings_stays_out_of_the_run_record(self):
+        self.use_agy(orchestrator="agy-orch", args=["--settings", '{"env": {"API_KEY": "s3cret-value-123"}}'])
+        run_dir = Path(self.launch_agy()["run_dir"])
+        for f in ("run.json", "runner.log", "orchestrator.md"):
+            self.assertNotIn("s3cret-value-123", (run_dir / f).read_text())
+        self.assertNotIn("s3cret-value-123", str(self.herdr.calls))
+
+    def confirm_when(self, method: str):
+        """agy writes a confirmation into the orchestrator's state, as its sensor would, when herdr's <method> is called."""
+        seen: dict = {}
+        start, prompt = self.herdr.agent_start, self.herdr.agent_prompt
+
+        def confirm(name):
+            (seen["dir"] / f"{name}.state.json").write_text('{"confirm": true}')
+
+        def agent_start(name, kind, pane, args, timeout_ms=300000):
+            seen["dir"] = Path(args[args.index("--settings") + 1]).parent
+            if method == "agent_start":
+                confirm(name)
+            return start(name, kind, pane, args, timeout_ms)
+
+        def agent_prompt(name, text, until=None, timeout_ms=None):
+            if method == "agent_prompt":
+                confirm(name)
+                self.herdr.prompt_errors[name] = ("agent_prompt_stalled", "stalled")
+            return prompt(name, text, until, timeout_ms)
+
+        self.herdr.agent_start, self.herdr.agent_prompt = agent_start, agent_prompt
+
+    def test_an_agy_orchestrator_that_waits_for_a_confirmation_gets_no_prompt(self):
+        self.use_agy(reviewers=("codex",), orchestrator="agy-orch", fixer="codex")
+        self.confirm_when("agent_start")
+        with self.assertRaisesRegex(LaunchError, "no prompt was sent"):
+            self.launch_agy()
+        self.assertEqual(self.herdr.calls_named("agent_prompt"), [])
+
+    def test_a_confirmation_after_a_stalled_prompt_stops_the_retry(self):
+        self.use_agy(reviewers=("codex",), orchestrator="agy-orch", fixer="codex")
+        self.confirm_when("agent_prompt")
+        with self.assertRaisesRegex(LaunchError, "no prompt was sent"):
+            self.launch_agy()
+        self.assertEqual(len(self.herdr.calls_named("agent_prompt")), 1)
+
 if __name__ == "__main__":
     unittest.main()

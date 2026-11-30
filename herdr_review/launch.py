@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping
 
-from . import PROMPTS_DIR, __version__, exclusive, gitutil
+from . import PROMPTS_DIR, __version__, agy, exclusive, gitutil
 from .config import LAUNCH_ENV_PREFIX, Config, is_secretish
 from .dialogs import MCP_UNCHECKED, mcp_check, resolve_startup_dialog
 from .kinds import OPENCODE_CONFIG_NAME, opencode_config, startup_args, startup_env
@@ -136,6 +136,15 @@ def _profile_spec(cfg: Config, profile: str, name: str) -> dict:
     return {"name": name, "profile": profile, "kind": p.kind, "args": startup_args(p.kind, p.args), "env_keys": sorted(p.env)}
 
 
+def _refuse_into_dialog(orch: dict, profile: str, tab_id: str, run_dir: Path) -> None:
+    """herdr does not recognise agy's file dialog and would type the prompt into it: the sensor's state tells."""
+    if orch["kind"] == "agy" and (agy.read_state(run_dir, orch["name"]) or {}).get("confirm") is True:
+        raise LaunchError(
+            f"orchestrator '{profile}' waits for a confirmation in tab {tab_id}; no prompt was sent. "
+            f"Answer it there or close the tab, then launch again.\nRun directory: {run_dir}"
+        )
+
+
 def launch(
     opts: LaunchOptions,
     cfg: Config,
@@ -177,6 +186,14 @@ def launch(
             warnings.append(f"reviewer '{pname}' skipped: executable '{kind}' not found in PATH")
     if not usable:
         raise LaunchError("no usable reviewers: none of the selected profiles has its executable in PATH")
+    home = Path(environ.get("HOME") or Path.home())
+    for pname in dict.fromkeys([*usable, orch_profile, fixer_profile]):
+        if cfg.profiles[pname].kind == "agy":
+            # Its own --settings is merged into the session settings of its agents: check it before anything is made.
+            try:
+                agy.load_settings(agy.split_settings(cfg.profiles[pname].args)[0], repo, home)
+            except agy.AgyError as e:
+                raise LaunchError(f"profile '{pname}': {e}") from e
     try:
         base = opts.base or gitutil.detect_base(repo)
         mb = gitutil.merge_base(repo, base)
@@ -214,6 +231,10 @@ def launch(
         reviewers_spec = [_profile_spec(cfg, p, f"{run_id}-{p}") for p in usable]
         orch = _profile_spec(cfg, orch_profile, f"{run_id}-orch")
         fixer = _profile_spec(cfg, fixer_profile, f"{run_id}-fixer")
+        for spec in (*reviewers_spec, orch, fixer):
+            if spec["kind"] == "agy":
+                # The fixer too: the runner starts it later with the args of run.json.
+                spec["args"] = agy.prepare(run_dir, repo, runner_path, spec["name"], cfg.profiles[spec["profile"]].args, home)
         description = (opts.description or "").strip() or "(not provided)"
         plan_ref = plan_reference(opts.plan, repo, cwd, run_dir)
         branch = gitutil.current_branch(repo)
@@ -296,6 +317,8 @@ def launch(
         status = RunStatus.create(run_dir, run_id=run_id, repo=str(repo), branch=branch, base=base, merge_base=mb, autodecide=autodecide, layout=layout)
     except OSError as e:
         raise LaunchError(f"cannot write the run directory {run_dir}: {e}") from e
+    except agy.AgyError as e:       # the profile's --settings file changed since the preflight
+        raise LaunchError(f"agy settings: {e}\nRun directory: {run_dir}") from e
 
     # ----- herdr: log into runner.log from here on, mask profile secrets
     log_path = run_dir / "runner.log"
@@ -369,9 +392,11 @@ def launch(
                 f"Run directory: {run_dir}"
             )
         text = render_file(PROMPTS_DIR / "terminal.md", {"FILE": str(run_dir / "orchestrator.md")}).strip() + TERMINAL_EXTRA_ORCH
+        _refuse_into_dialog(orch, orch_profile, tab_id, run_dir)
         r = herdr.agent_prompt(orch["name"], text, until="working", timeout_ms=ORCH_PROMPT_TIMEOUT_MS)
         if not r.ok and r.error_code in ("agent_prompt_stalled", "timeout"):
             log("orchestrator prompt stalled, retrying once")
+            _refuse_into_dialog(orch, orch_profile, tab_id, run_dir)
             r = herdr.agent_prompt(orch["name"], text, until="working", timeout_ms=ORCH_PROMPT_TIMEOUT_MS)
         if not r.ok:
             raise LaunchError(
