@@ -11,7 +11,8 @@ All notable changes to herdr-review will be documented here.
   The runner marks an agy agent `blocked` while it waits for a confirmation, which herdr does not always see, and
   keeps it `working` while its background tasks or subagents run. agy's trust dialog is refused, never answered.
   The prompts send herdr, runner and git commands outside agy's sandbox and tell agy agents to read `CLAUDE.md`; the
-  orchestrator knows agy's dialogs. `launch`, `run prompt`, `collect` and `auto-decide` never type into an agy dialog.
+  orchestrator knows agy's dialogs. `launch`, `run prompt`, `collect` and `auto-decide` never type into an agy dialog
+  while the sensor's state is readable; without it the runner goes by herdr's status, as for other kinds.
   The orchestrator's session also allows its own `herdr agent …` commands and the runner's `run` and `status` (never
   `exclusive`), which auto mode would otherwise ask about with nobody to answer.
 
