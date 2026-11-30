@@ -2,7 +2,7 @@
 
 All notable changes to herdr-review will be documented here.
 
-## [Unreleased]
+## [0.8.0] - 2026-11-30
 
 ### Added
 - Antigravity CLI (`agy`) as a plugin host: a native `.antigravity-plugin/plugin.json` manifest, installation with
@@ -13,6 +13,8 @@ All notable changes to herdr-review will be documented here.
 - The skills substitute the runner's literal path into every command instead of a `$HR` shell variable, which does
   not survive between shell tool calls; `auto-decide` runs `status --json` without `--run`, so the CLI picks
   `HERDR_REVIEW_RUN` or the repository's latest run itself.
+- With a single profile in `profiles --json`, the `review` skill skips questions 1–3, assigns that profile to all
+  three roles, and asks only about `autodecide`.
 
 ## [0.7.0] - 2026-11-30
 
