@@ -1,0 +1,186 @@
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+import yaml
+
+from herdr_review import PACKAGE_ROOT, __version__
+
+AGY_SCHEMA = "https://antigravity.google/schemas/v1/plugin.json"
+EXPECTED_SKILLS = ["auto-decide", "review"]
+SHARED_FIELDS = ("name", "displayName", "version", "description", "author", "repository", "license", "keywords")
+AGY_SKILL_MAX_BYTES = 24_000
+
+
+def stage_plugin_snapshot(dest: Path) -> Path:
+    """Copy tracked working-tree files plus live .antigravity-plugin/ and skills/ into dest."""
+    rels: set[Path] = set()
+    if (PACKAGE_ROOT / ".git").exists():
+        out = subprocess.check_output(["git", "ls-files", "-z"], cwd=PACKAGE_ROOT)
+        rels.update(Path(p.decode("utf-8")) for p in out.split(b"\x00") if p)
+    for sub in (".antigravity-plugin", "skills"):
+        root = PACKAGE_ROOT / sub
+        if root.is_dir():
+            for p in root.rglob("*"):
+                if p.is_file() and "__pycache__" not in p.parts:
+                    rels.add(p.relative_to(PACKAGE_ROOT))
+    for rel in sorted(rels):
+        src = PACKAGE_ROOT / rel
+        if src.is_file():
+            target = dest / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, target)
+    return dest
+
+
+class ManifestTest(unittest.TestCase):
+    def test_plugin_layout_has_native_manifest_and_no_unwanted_root_files(self):
+        self.assertTrue((PACKAGE_ROOT / ".antigravity-plugin" / "plugin.json").is_file())
+        self.assertFalse((PACKAGE_ROOT / "plugin.json").exists())
+        self.assertFalse((PACKAGE_ROOT / "hooks.json").exists())
+        self.assertFalse((PACKAGE_ROOT / "rules").exists(), "no plugin rules: agy would load them into unrelated sessions")
+
+    def test_manifest_schema_and_three_way_parity(self):
+        agy = json.loads((PACKAGE_ROOT / ".antigravity-plugin" / "plugin.json").read_text(encoding="utf-8"))
+        claude = json.loads((PACKAGE_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(agy.get("$schema"), AGY_SCHEMA)
+        self.assertEqual(agy.get("version"), __version__)
+        self.assertEqual(claude.get("version"), __version__)
+        for field in SHARED_FIELDS:
+            self.assertTrue(agy.get(field), f"missing or empty field: {field}")
+            self.assertEqual(agy.get(field), claude.get(field), f"mismatch on {field}")
+        self.assertIn("agent-skills", agy["keywords"])
+        self.assertIn("antigravity", agy["keywords"])
+        prompts = agy.get("suggestedPrompts")
+        self.assertIsInstance(prompts, list)
+        self.assertTrue(prompts and all(isinstance(p, str) and p.strip() for p in prompts))
+        self.assertLessEqual(len(prompts), 3, "agy shows at most 3 suggestedPrompts and warns about the rest")
+
+    def test_runner_executable_and_skill_frontmatter_and_size(self):
+        runner = PACKAGE_ROOT / "bin" / "herdr-review"
+        self.assertTrue(runner.is_file())
+        self.assertTrue(os.access(runner, os.X_OK), "bin/herdr-review must be executable")
+        actual_skills = sorted(p.name for p in (PACKAGE_ROOT / "skills").iterdir() if p.is_dir())
+        self.assertEqual(actual_skills, EXPECTED_SKILLS)
+        for skill in EXPECTED_SKILLS:
+            text = (PACKAGE_ROOT / "skills" / skill / "SKILL.md").read_text(encoding="utf-8")
+            m = re.match(r"^---\n(.*?)\n---\n(.*)", text, re.S)
+            self.assertIsNotNone(m, f"{skill}: missing YAML frontmatter")
+            fm, body = m.group(1), m.group(2)
+            meta = yaml.safe_load(fm)
+            self.assertIsInstance(meta, dict, f"{skill}: frontmatter must be a YAML mapping")
+            self.assertEqual(meta.get("name"), skill)
+            description = meta.get("description")
+            self.assertTrue(isinstance(description, str) and description.strip(), f"{skill}: description must be a non-empty string")
+            self.assertLess(len(body.encode("utf-8")), AGY_SKILL_MAX_BYTES)
+
+
+class AgyValidateTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("agy"), "agy binary not on PATH")
+    def test_agy_plugin_validate_strict_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = stage_plugin_snapshot(Path(tmp)) if (PACKAGE_ROOT / ".git").exists() else PACKAGE_ROOT
+            proc = subprocess.run(
+                ["agy", "plugin", "validate", "--strict", "--json", str(snap)],
+                capture_output=True, text=True, check=False, timeout=120,
+            )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data.get("manifest"), ".antigravity-plugin/plugin.json")
+        self.assertEqual(data.get("name"), "herdr-review")
+        comp = data.get("components") or {}
+        self.assertEqual(comp.get("skills"), 2)
+        self.assertEqual(comp.get("hooks"), 0)
+        bad = [f for f in data.get("findings") or [] if f.get("severity") in ("error", "warning")]
+        self.assertEqual(bad, [])
+
+
+class SkillAgyContractTest(unittest.TestCase):
+    def _read(self, skill: str) -> str:
+        return (PACKAGE_ROOT / "skills" / skill / "SKILL.md").read_text(encoding="utf-8")
+
+    def _bash_blocks(self, text: str) -> list[str]:
+        return re.findall(r"```bash\n(.*?)```", text, re.S)
+
+    def test_review_skill_supports_agy_host(self):
+        text = self._read("review")
+        self.assertIn("ask_question", text)
+        self.assertIn("BypassSandbox", text)
+        self.assertIn("Available skills", text)
+        self.assertNotIn("$HR", text)
+        self.assertRegex(text, r"(?i)background.*wait|wait.*background|completion notification")
+        # Keep existing agy orchestrator safety guard intact.
+        self.assertIn("never send an agy orchestrator a prompt with `herdr agent prompt`", text)
+        # Use the question tool for all four questions and scope 4-option pagination to capped hosts.
+        self.assertRegex(text, r"(?i)all four questions")
+        self.assertRegex(text, r"(?i)caps?\s+options|limits?\s+options|4-option limit")
+        # A single profile leaves nothing to choose; question tools need at least two options.
+        self.assertRegex(text, r"(?i)single profile")
+
+    def test_auto_decide_skill_supports_agy_host(self):
+        text = self._read("auto-decide")
+        self.assertIn("BypassSandbox", text)
+        self.assertIn("Available skills", text)
+        self.assertNotIn("$HR", text)
+        self.assertNotIn("${HERDR_REVIEW_RUN:-latest}", text)
+        self.assertRegex(text, r"(?i)background.*wait|wait.*background|completion notification")
+        # Keep existing v0.7.0 agy dialog guard intact (also asserted by test_runner_collect.py).
+        self.assertIn('`"orchestrator_confirm": true`', text)
+
+    def test_runner_discovery_preserves_symlink_resolution_and_sandbox_coverage(self):
+        for skill in EXPECTED_SKILLS:
+            text = self._read(skill)
+            self.assertIn("realpath", text, f"{skill}: must preserve symlink resolution via realpath")
+            self.assertRegex(text, r"(?i)symlink", f"{skill}: must cover symlinked skill directories")
+            self.assertRegex(
+                text,
+                r"(?i)BypassSandbox: true.*(?:checking|resolving|realpath)|(?:checking|resolving|realpath).*BypassSandbox: true",
+                f"{skill}: BypassSandbox must cover runner existence/resolution checks too",
+            )
+
+    def test_sandbox_guidance_and_bash_blocks_forbid_shell_wrappers(self):
+        for skill in EXPECTED_SKILLS:
+            text = self._read(skill)
+            self.assertRegex(text, r"(?i)when\s+`?BypassSandbox`?\s+is\s+available|if\s+`?BypassSandbox`?\s+is\s+available")
+            self.assertRegex(text, r"(?i)without\s+`?\$\(")
+            blocks = self._bash_blocks(text)
+            self.assertTrue(blocks, f"{skill}: expected fenced bash blocks")
+            for block in blocks:
+                self.assertNotIn("$(", block, f"{skill}: bash block must not use command substitution")
+                self.assertNotIn("`", block, f"{skill}: bash block must not use backticks")
+                self.assertNotIn("$HR", block, f"{skill}: bash block must not use $HR")
+                bare = re.sub(r"<[\w.]+>", "", block)  # drop placeholders such as "<runner>" and "<run_dir>"
+                self.assertNotRegex(bare, r"[<>]", f"{skill}: bash block must not use shell redirections")
+
+
+class DocsAgyContractTest(unittest.TestCase):
+    def test_readme_documents_agy_host_install_usage_and_cli_boundary(self):
+        text = (PACKAGE_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("agy plugin install https://github.com/zinin/herdr-review", text)
+        self.assertIn("Antigravity CLI", text)
+        self.assertRegex(text, r"(?i)Antigravity App.*not|not.*Antigravity App")
+        self.assertRegex(text, r"(?i)outside herdr")
+        self.assertIn("~/.gemini/config/plugins/herdr-review", text)
+        self.assertIn("~/.gemini/antigravity-cli/brain/", text)
+        self.assertIn("/herdr-review:review", text)
+        self.assertIn("/herdr-review:auto-decide", text)
+        m = re.search(r"(?ms)^## Configure\n(.*?)(?=^## |\Z)", text)
+        self.assertIsNotNone(m, "README must have a '## Configure' section")
+        configure = m.group(1)
+        self.assertIn("~/.gemini/config/plugins/herdr-review/", configure)
+
+    def test_smoke_checklist_covers_agy_host_launch(self):
+        text = (PACKAGE_ROOT / "tests" / "SMOKE.md").read_text(encoding="utf-8")
+        self.assertRegex(text, r"(?m)^16\.")
+        self.assertIn("agy plugin install", text)
+        self.assertIn("/herdr-review:review", text)
+        self.assertIn("/herdr-review:auto-decide", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

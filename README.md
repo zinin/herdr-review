@@ -2,7 +2,7 @@
 
 Multi-agent code review orchestrated inside [herdr](https://herdr.dev). Every participant is a visible, interactive agent in its own herdr tab: N **reviewers** (any agent kind and model), one **orchestrator** that drives them, and one **fixer** that commits the fixes. You launch it, switch to any tab to watch, and come back to a report — or to a question the orchestrator is waiting to ask you.
 
-The plugin is two [Agent Skills](https://agentskills.io) — `review` launches a run, `auto-decide` hands a running one over to the orchestrator — and the `herdr-review` CLI behind them. The skills run in Claude Code, Grok, Codex, OpenCode and any other host that reads Agent Skills; the reviewers, the orchestrator and the fixer can be any agent herdr starts.
+The plugin is two [Agent Skills](https://agentskills.io) — `review` launches a run, `auto-decide` hands a running one over to the orchestrator — and the `herdr-review` CLI behind them. The skills run in Claude Code, Grok, Antigravity CLI (`agy`), Codex, OpenCode and any other host that reads Agent Skills; the reviewers, the orchestrator and the fixer can be any agent herdr starts.
 
 ## Requirements
 
@@ -27,6 +27,18 @@ Upgrade with `claude plugin marketplace update zinin` and `claude plugin update 
 
 Nothing to install: Grok loads every plugin Claude Code has installed (`~/.claude/plugins/installed_plugins.json`), and `grok inspect` lists both skills under `herdr-review`. Without Claude Code, `grok plugin install zinin/herdr-review`. Grok exposes the skills as `/herdr-review:review` — the bare `/review` is Grok's own command — and `/auto-decide`.
 
+### Antigravity CLI (`agy`)
+
+```bash
+agy plugin install https://github.com/zinin/herdr-review
+# or from a local checkout:
+agy plugin install /path/to/herdr-review
+```
+
+You can also place the plugin directory directly under `~/.gemini/config/plugins/herdr-review` (global) or `.agents/plugins/herdr-review` (workspace). Antigravity loads the native `.antigravity-plugin/plugin.json` manifest and exposes `/herdr-review:review` and `/herdr-review:auto-decide`. `agy plugin` has no update command: upgrade with `agy plugin uninstall herdr-review` followed by the same `agy plugin install`, and remove the plugin with `agy plugin uninstall herdr-review`.
+
+The skills require a herdr-managed terminal pane (`HERDR_ENV=1`), so they run in Antigravity CLI (`agy`) inside herdr — not in Antigravity App, which runs outside herdr. In sandboxed modes (`--mode auto`, `--sandbox`), the skills request `BypassSandbox: true` for runner and `herdr` calls. The skills find `bin/herdr-review` in the plugin directory themselves; to call `herdr-review` directly from a shell pane, see "The CLI in a shell" below.
+
 ### Codex and OpenCode
 
 Both read `~/.agents/skills` and follow symlinks:
@@ -50,7 +62,7 @@ Any other host that reads Agent Skills takes the same links; the skill names com
 
 ## Configure
 
-The config is `~/.config/herdr-review/config.yaml` (`$XDG_CONFIG_HOME` is honoured; `HERDR_REVIEW_CONFIG` overrides the path). Start from the example in the plugin directory — the checkout, or `~/.claude/plugins/cache/zinin/herdr-review/<version>/` after a marketplace install:
+The config is `~/.config/herdr-review/config.yaml` (`$XDG_CONFIG_HOME` is honoured; `HERDR_REVIEW_CONFIG` overrides the path). Start from the example in the plugin directory — the checkout, `~/.claude/plugins/cache/zinin/herdr-review/<version>/` after a Claude Code marketplace install, or `~/.gemini/config/plugins/herdr-review/` after `agy plugin install`:
 
 ```bash
 mkdir -p ~/.config/herdr-review
@@ -143,7 +155,7 @@ The change under review is the branch's commits since the base (`git diff <merge
 
 | Host | Command |
 |---|---|
-| Claude Code, Grok | `/herdr-review:review default` |
+| Claude Code, Grok, Antigravity CLI (`agy`) | `/herdr-review:review default` |
 | Codex | `$herdr-review:review default` |
 | OpenCode | "run a herdr review with the default preset" |
 
@@ -160,7 +172,7 @@ Arguments, in any order:
 | `scope=worktree` / `scope=commits` / `scope=auto` | Review the working tree with its uncommitted work, only the branch's commits, or (`auto`) the commits, else the working tree. Default: `settings.scope`, `auto` unless you changed it. |
 | anything else | The description of the change, handed to the reviewers. |
 
-With a preset or `reviewers=` the skill asks nothing. Without either it asks four questions: reviewers, orchestrator, fixer, autodecide. It never asks about uncommitted files or startup dialogs. It also passes the plan when it knows one from the session: a file path, or free text — `git show <sha>:<path>` when the plan lives only in git history, and your rulings from earlier review rounds. A plan file outside the repository, such as one under `~/.claude/plans/`, is copied into the run directory, and the prompts name the copy: every agent may read it there.
+With a preset or `reviewers=` the skill asks nothing. Without either it asks four questions: reviewers, orchestrator, fixer, autodecide — only the last when the config has a single profile, which then takes all three roles. It never asks about uncommitted files or startup dialogs. It also passes the plan when it knows one from the session: a file path, or free text — `git show <sha>:<path>` when the plan lives only in git history, and your rulings from earlier review rounds. A plan file outside the repository, such as one under `~/.claude/plans/` or an Antigravity artifact under `~/.gemini/antigravity-cli/brain/`, is copied into the run directory, and the prompts name the copy: every agent may read it there.
 
 ```
 /herdr-review:review default
@@ -172,7 +184,7 @@ The skill prints the run directory, the orchestrator's agent name, what is under
 
 ### `auto-decide` — stop answering
 
-`/herdr-review:auto-decide` (Grok: `/auto-decide`, Codex: `$herdr-review:auto-decide`) switches the current run of the repository you are in to automatic decisions and wakes the orchestrator. One-way; it also settles the drift question. Answering "auto" in the orchestrator's tab does the same.
+`/herdr-review:auto-decide` (Claude Code and Antigravity CLI `agy`; Grok: `/auto-decide`, Codex: `$herdr-review:auto-decide`) switches the current run of the repository you are in to automatic decisions and wakes the orchestrator. One-way; it also settles the drift question. Answering "auto" in the orchestrator's tab does the same.
 
 ### The CLI
 

@@ -1,0 +1,27 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "herdr-review",
+  "version": "0.8.0",
+  "displayName": "Herdr Review",
+  "description": "Multi-agent code review orchestrated inside herdr: visible reviewers, an orchestrator agent, a fixer agent",
+  "suggestedPrompts": [
+    "/herdr-review:review default",
+    "/herdr-review:review",
+    "/herdr-review:auto-decide"
+  ],
+  "author": {
+    "name": "Alexander V. Zinin",
+    "email": "azinin@gmail.com",
+    "url": "https://github.com/zinin"
+  },
+  "repository": "https://github.com/zinin/herdr-review",
+  "license": "MIT",
+  "keywords": [
+    "agent-skills",
+    "antigravity",
+    "claude-code",
+    "herdr",
+    "code-review",
+    "multi-model"
+  ]
+}
