@@ -2,6 +2,18 @@
 
 All notable changes to herdr-review will be documented here.
 
+## [Unreleased]
+
+### Added
+- Antigravity CLI (`agy`) as a plugin host: a native `.antigravity-plugin/plugin.json` manifest, installation with
+  `agy plugin install`, and both skills running from `agy` inside herdr — they ask through `ask_question`, request
+  `BypassSandbox: true` in agy's terminal sandbox and wait for a command that agy moves to the background.
+
+### Changed
+- The skills substitute the runner's literal path into every command instead of a `$HR` shell variable, which does
+  not survive between shell tool calls; `auto-decide` runs `status --json` without `--run`, so the CLI picks
+  `HERDR_REVIEW_RUN` or the repository's latest run itself.
+
 ## [0.7.0] - 2026-11-30
 
 ### Added

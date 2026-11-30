@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import yaml
+
 from herdr_review import PACKAGE_ROOT, __version__
 
 AGY_SCHEMA = "https://antigravity.google/schemas/v1/plugin.json"
@@ -41,7 +43,7 @@ class ManifestTest(unittest.TestCase):
         self.assertTrue((PACKAGE_ROOT / ".antigravity-plugin" / "plugin.json").is_file())
         self.assertFalse((PACKAGE_ROOT / "plugin.json").exists())
         self.assertFalse((PACKAGE_ROOT / "hooks.json").exists())
-        self.assertFalse((PACKAGE_ROOT / "rules" / "AGENTS.md").exists())
+        self.assertFalse((PACKAGE_ROOT / "rules").exists(), "no plugin rules: agy would load them into unrelated sessions")
 
     def test_manifest_schema_and_three_way_parity(self):
         agy = json.loads((PACKAGE_ROOT / ".antigravity-plugin" / "plugin.json").read_text(encoding="utf-8"))
@@ -57,6 +59,7 @@ class ManifestTest(unittest.TestCase):
         prompts = agy.get("suggestedPrompts")
         self.assertIsInstance(prompts, list)
         self.assertTrue(prompts and all(isinstance(p, str) and p.strip() for p in prompts))
+        self.assertLessEqual(len(prompts), 3, "agy shows at most 3 suggestedPrompts and warns about the rest")
 
     def test_runner_executable_and_skill_frontmatter_and_size(self):
         runner = PACKAGE_ROOT / "bin" / "herdr-review"
@@ -69,11 +72,11 @@ class ManifestTest(unittest.TestCase):
             m = re.match(r"^---\n(.*?)\n---\n(.*)", text, re.S)
             self.assertIsNotNone(m, f"{skill}: missing YAML frontmatter")
             fm, body = m.group(1), m.group(2)
-            nm = re.search(r"^name:\s*(\S+)\s*$", fm, re.M)
-            dm = re.search(r"^description:\s*(.+)$", fm, re.M)
-            self.assertIsNotNone(nm)
-            self.assertEqual(nm.group(1), skill)
-            self.assertTrue(dm and dm.group(1).strip())
+            meta = yaml.safe_load(fm)
+            self.assertIsInstance(meta, dict, f"{skill}: frontmatter must be a YAML mapping")
+            self.assertEqual(meta.get("name"), skill)
+            description = meta.get("description")
+            self.assertTrue(isinstance(description, str) and description.strip(), f"{skill}: description must be a non-empty string")
             self.assertLess(len(body.encode("utf-8")), AGY_SKILL_MAX_BYTES)
 
 
@@ -84,7 +87,7 @@ class AgyValidateTest(unittest.TestCase):
             snap = stage_plugin_snapshot(Path(tmp)) if (PACKAGE_ROOT / ".git").exists() else PACKAGE_ROOT
             proc = subprocess.run(
                 ["agy", "plugin", "validate", "--strict", "--json", str(snap)],
-                capture_output=True, text=True, check=False,
+                capture_output=True, text=True, check=False, timeout=120,
             )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         data = json.loads(proc.stdout)
@@ -108,7 +111,7 @@ class SkillAgyContractTest(unittest.TestCase):
         text = self._read("review")
         self.assertIn("ask_question", text)
         self.assertIn("BypassSandbox", text)
-        self.assertIn("<skills>", text)
+        self.assertIn("Available skills", text)
         self.assertNotIn("$HR", text)
         self.assertRegex(text, r"(?i)background.*wait|wait.*background|completion notification")
         # Keep existing agy orchestrator safety guard intact.
@@ -120,7 +123,7 @@ class SkillAgyContractTest(unittest.TestCase):
     def test_auto_decide_skill_supports_agy_host(self):
         text = self._read("auto-decide")
         self.assertIn("BypassSandbox", text)
-        self.assertIn("<skills>", text)
+        self.assertIn("Available skills", text)
         self.assertNotIn("$HR", text)
         self.assertNotIn("${HERDR_REVIEW_RUN:-latest}", text)
         self.assertRegex(text, r"(?i)background.*wait|wait.*background|completion notification")
@@ -149,7 +152,8 @@ class SkillAgyContractTest(unittest.TestCase):
                 self.assertNotIn("$(", block, f"{skill}: bash block must not use command substitution")
                 self.assertNotIn("`", block, f"{skill}: bash block must not use backticks")
                 self.assertNotIn("$HR", block, f"{skill}: bash block must not use $HR")
-                self.assertNotRegex(block, r"2>&1|>>|\s[<>]\s", f"{skill}: bash block must not use shell redirections")
+                bare = re.sub(r"<[\w.]+>", "", block)  # drop placeholders such as "<runner>" and "<run_dir>"
+                self.assertNotRegex(bare, r"[<>]", f"{skill}: bash block must not use shell redirections")
 
 
 class DocsAgyContractTest(unittest.TestCase):
@@ -163,7 +167,9 @@ class DocsAgyContractTest(unittest.TestCase):
         self.assertIn("~/.gemini/antigravity-cli/brain/", text)
         self.assertIn("/herdr-review:review", text)
         self.assertIn("/herdr-review:auto-decide", text)
-        configure = text.split("## Configure", 1)[1].split("## ", 1)[0]
+        m = re.search(r"(?ms)^## Configure\n(.*?)(?=^## |\Z)", text)
+        self.assertIsNotNone(m, "README must have a '## Configure' section")
+        configure = m.group(1)
         self.assertIn("~/.gemini/config/plugins/herdr-review/", configure)
 
     def test_smoke_checklist_covers_agy_host_launch(self):

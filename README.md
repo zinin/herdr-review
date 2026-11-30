@@ -35,9 +35,9 @@ agy plugin install https://github.com/zinin/herdr-review
 agy plugin install /path/to/herdr-review
 ```
 
-You can also place the plugin directory directly under `~/.gemini/config/plugins/herdr-review` (global) or `.agents/plugins/herdr-review` (workspace). Antigravity loads the native `.antigravity-plugin/plugin.json` manifest and exposes `/herdr-review:review` and `/herdr-review:auto-decide`.
+You can also place the plugin directory directly under `~/.gemini/config/plugins/herdr-review` (global) or `.agents/plugins/herdr-review` (workspace). Antigravity loads the native `.antigravity-plugin/plugin.json` manifest and exposes `/herdr-review:review` and `/herdr-review:auto-decide`. `agy plugin` has no update command: upgrade with `agy plugin uninstall herdr-review` followed by the same `agy plugin install`, and remove the plugin with `agy plugin uninstall herdr-review`.
 
-The skills require a herdr-managed terminal pane (`HERDR_ENV=1`), so they run in Antigravity CLI (`agy`) inside herdr — not in Antigravity App, which runs outside herdr. In sandboxed modes (`--mode auto`, `--sandbox`), the skills request `BypassSandbox: true` for runner and `herdr` calls. Unlike Claude Code, `agy` does not put the plugin's `bin` on PATH; to call `herdr-review` directly from a shell pane, see "The CLI in a shell" below.
+The skills require a herdr-managed terminal pane (`HERDR_ENV=1`), so they run in Antigravity CLI (`agy`) inside herdr — not in Antigravity App, which runs outside herdr. In sandboxed modes (`--mode auto`, `--sandbox`), the skills request `BypassSandbox: true` for runner and `herdr` calls. The skills find `bin/herdr-review` in the plugin directory themselves; to call `herdr-review` directly from a shell pane, see "The CLI in a shell" below.
 
 ### Codex and OpenCode
 
