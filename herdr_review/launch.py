@@ -139,13 +139,14 @@ def _profile_spec(cfg: Config, profile: str, name: str) -> dict:
 def _refuse_into_dialog(orch: dict, profile: str, tab_id: str, run_dir: Path, retry: bool = False) -> None:
     """herdr does not recognise agy's file dialog and would type the prompt into it: the sensor's state tells. Before
     the <retry> of a stalled prompt, the first one reached agy, which may be at work on it."""
-    if orch["kind"] != "agy" or (agy.read_state(run_dir, orch["name"]) or {}).get("confirm") is not True:
+    if orch["kind"] != "agy" or not agy.confirms(agy.read_state(run_dir, orch["name"])):
         return
     if retry:
         what = (f"the first prompt stalled and agy now waits for a confirmation in tab {tab_id}; no second prompt was "
                 f"sent. Check the tab, close it with `herdr-review close {run_dir}`, then launch again.")
     else:
-        what = f"it waits for a confirmation in tab {tab_id}; no prompt was sent. Answer it there or close the tab, then launch again."
+        what = (f"it waits for a confirmation in tab {tab_id}; no prompt was sent. Check the tab, close it with "
+                f"`herdr-review close {run_dir}`, then launch again.")
     raise LaunchError(f"orchestrator '{profile}': {what}\nRun directory: {run_dir}")
 
 
@@ -293,7 +294,7 @@ def launch(
                 "SCOPE_STEPS": steps,
                 "SCRATCH_DIR": str(run_dir / "scratch" / rv["profile"]),
                 "EXCLUSIVE_RULES": heavy,
-                "KIND_RULES": kind_rules(rv["kind"], "worker", runner_path),
+                "KIND_RULES": kind_rules(rv["kind"], "reviewer", runner_path),
             })
             (run_dir / "prompts" / f"{rv['profile']}.md").write_text(text, encoding="utf-8")
         orch_text = render_file(PROMPTS_DIR / "orchestrator.md", {

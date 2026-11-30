@@ -97,12 +97,15 @@ def exclusive_rules(runner: Path | str) -> str:
 
 def kind_rules(kind: str, role: str, runner: Path | str) -> str:
     """What an agent of <kind> reads in its prompt beyond the rules every agent reads: for agy, its sandbox, its
-    background tasks and CLAUDE.md. <role> is "worker" (a reviewer or the fixer) or "orchestrator". "" for other kinds;
-    otherwise the block after a blank line, so a template ends a paragraph with it."""
+    background tasks and CLAUDE.md. <role> is "reviewer", "fixer" or "orchestrator"; only the fixer is told to run
+    `git add` and `git commit` outside the sandbox, which a reviewer never runs. "" for other kinds; otherwise the block
+    after a blank line, so a template ends a paragraph with it."""
     if kind != "agy":
         return ""
-    name = "agy-orchestrator.md" if role == "orchestrator" else "agy.md"
-    return "\n\n" + render_file(PROMPTS_DIR / name, {"RUNNER": str(runner)}).strip()
+    if role == "orchestrator":
+        return "\n\n" + render_file(PROMPTS_DIR / "agy-orchestrator.md", {"RUNNER": str(runner)}).strip()
+    git = ", `git add`, `git commit`" if role == "fixer" else ""
+    return "\n\n" + render_file(PROMPTS_DIR / "agy.md", {"RUNNER": str(runner), "GIT_COMMANDS": git}).strip()
 
 
 def fixer_skeleton(kind: str, scope: str, run_dir: Path | str, runner: Path | str = RUNNER_PATH, agent_kind: str = "") -> str:
@@ -115,7 +118,7 @@ def fixer_skeleton(kind: str, scope: str, run_dir: Path | str, runner: Path | st
     return render_file(PROMPTS_DIR / f"fixer-{kind}.md", {
         **values, "COMMIT_RULES": render_file(PROMPTS_DIR / rules, {**values, "RUNNER": str(runner)}).strip(),
         "EXCLUSIVE_RULES": exclusive_rules(runner),
-        "KIND_RULES": kind_rules(agent_kind, "worker", runner),
+        "KIND_RULES": kind_rules(agent_kind, "fixer", runner),
     })
 
 

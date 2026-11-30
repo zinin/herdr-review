@@ -62,6 +62,22 @@ class SettingsTest(unittest.TestCase):
                     user.write_text(content)
                 self.assertEqual(len(self.command_words(self.prepare()[1])), 3)
 
+    def test_a_status_line_without_a_type_is_chained(self):
+        # agy's `type` defaults to "command"
+        user = self.home / ".gemini" / "antigravity-cli" / "settings.json"
+        user.write_text(json.dumps({"statusLine": {"command": "~/line.sh"}}))
+        self.assertEqual(self.command_words(self.prepare()[1])[-2:], ["--chain", "~/line.sh"])
+
+    def test_a_disabled_status_line_is_not_chained(self):
+        # agy does not run the command of a status line with `"enabled": false`
+        user = self.home / ".gemini" / "antigravity-cli" / "settings.json"
+        user.write_text(json.dumps({"statusLine": {"type": "command", "command": "~/line.sh", "enabled": False}}))
+        self.assertEqual(len(self.command_words(self.prepare()[1])), 3)
+
+    def test_the_sensors_status_line_is_enabled_even_where_the_profile_disabled_its_own(self):
+        settings = self.prepare(["--settings", '{"statusLine": {"command": "mine.sh", "enabled": false}}'])[1]
+        self.assertIs(settings["statusLine"].get("enabled"), True)
+
     def test_the_profiles_settings_are_merged_inline_or_from_a_file(self):
         base = {"permissions": {"allow": ["command(git)"]}, "trustedWorkspaces": ["/other"],
                 "statusLine": {"type": "command", "command": "mine.sh"}}
@@ -94,6 +110,14 @@ class SettingsTest(unittest.TestCase):
                 self.prepare(["--settings", value])
         with self.assertRaises(agy.AgyError):
             agy.split_settings(["--settings"])
+
+    def test_json_settings_that_are_not_an_object_are_an_error_that_leaves_them_out(self):
+        # a JSON array, or a JSON string after a YAML quoting slip, is no file path to print in a message
+        for value in ('["s3cret"]', '"{\\"k\\": \\"s3cret\\"}"'):
+            with self.subTest(value=value):
+                with self.assertRaises(agy.AgyError) as ctx:
+                    self.prepare(["--settings", value])
+                self.assertEqual(str(ctx.exception), "--settings: not a JSON object")
 
     def test_an_orchestrator_may_run_its_herdr_and_runner_commands_without_asking(self):
         # Seen live: auto mode asked about the orchestrator's `run finish`, with nobody to answer.
@@ -138,6 +162,12 @@ class StateTest(unittest.TestCase):
                 self.assertIsNone(agy.read_state(Path(d), "a"))
             path.write_text('{"confirm": true}')
             self.assertEqual(agy.read_state(Path(d), "a"), {"confirm": True})
+
+    def test_only_a_confirm_of_true_is_a_confirmation(self):
+        for state, expected in ((None, False), ({}, False), ({"confirm": False}, False), ({"confirm": "true"}, False),
+                                ({"confirm": 1}, False), ({"confirm": True}, True)):
+            with self.subTest(state=state):
+                self.assertIs(agy.confirms(state), expected)
 
     def test_the_busy_line_names_what_agy_waits_for(self):
         cases = (

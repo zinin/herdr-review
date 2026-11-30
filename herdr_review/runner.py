@@ -349,7 +349,8 @@ class Runner:
         return accepted
 
     def _set_reason(self, name: str, reason: str, *, generation: int | None = None) -> None:
-        """Record why herdr could not be asked, without touching the agent's own state."""
+        """Record why herdr could not be asked, or what an agy agent waits for, without touching the agent's own
+        state."""
         generation = self._codex_generation(name) if generation is None else generation
         self.status.agent(name)["reason"] = reason
         self.status.mark_agent(name, generation=generation)
@@ -829,7 +830,7 @@ class Runner:
             self.log(f"{name}: no agy state file; going by herdr's status alone")
             self.status.mark_agent(name, generation=generation)
             self.status.save()
-        confirms = bool(state and state.get("confirm") is True)
+        confirms = agy.confirms(state)
         if confirms:
             # agy's dialog is up, whatever herdr sees: herdr does not recognise its file dialog.
             new = "blocked-start" if current == "blocked-start" else "blocked"
@@ -865,6 +866,9 @@ class Runner:
                 self.status.save()
         if new != current:
             self._set_state(name, new, reason=AGY_CONFIRM_REASON if confirms else None, generation=generation)
+        elif confirms and a.get("reason") != AGY_CONFIRM_REASON:
+            # herdr saw the dialog first: the state stands, and the reason now says what the agent waits for.
+            self._set_reason(name, AGY_CONFIRM_REASON, generation=generation)
         return True
 
     def _agy_state(self, name: str) -> dict | None:
@@ -874,8 +878,7 @@ class Runner:
         return agy.read_state(self.run_dir, name)
 
     def _agy_confirms(self, name: str) -> bool:
-        state = self._agy_state(name)
-        return bool(state and state.get("confirm") is True)
+        return agy.confirms(self._agy_state(name))
 
     def _background_work(self, name: str) -> str | None:
         """What <name> still waits for while herdr reports it idle, done or unknown, or None: its command in the build queue
@@ -1160,7 +1163,7 @@ class Runner:
         self.status.save()
         out = {"autodecide": True, "was": was, "switched_at": data.get("autodecide_switched_at")}
         orch = data.get("orchestrator") or {}
-        if orch.get("kind") == "agy" and (agy.read_state(self.run_dir, orch.get("name") or "") or {}).get("confirm") is True:
+        if orch.get("kind") == "agy" and agy.confirms(agy.read_state(self.run_dir, orch.get("name") or "")):
             # The auto-decide skill then types nothing into the orchestrator's dialog; the mode is recorded.
             out["orchestrator_confirm"] = True
         return out

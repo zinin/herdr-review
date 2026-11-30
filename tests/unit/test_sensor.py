@@ -81,6 +81,21 @@ class SensorTest(unittest.TestCase):
         slow.communicate(b'{"agent_state": "working"}', timeout=30)
         self.assertEqual(self.stored()["agent_state"], "idle")
 
+    def test_bytes_that_are_not_utf8_on_stdin_still_write_the_state(self):
+        # the locale's encoding, strict, would lose the whole payload over one byte
+        payload = json.dumps(PAYLOAD).encode("utf-8").replace(b"Pro", b"Pr\xff")
+        stdin = io.TextIOWrapper(io.BytesIO(payload), encoding="utf-8")
+        self.assertEqual(sensor.main([str(self.state)], stdin=stdin, stdout=io.StringIO()), 0)
+        self.assertTrue(self.state.is_file())
+        self.assertEqual(self.stored()["tasks"], 2)
+
+    def test_a_non_ascii_chained_line_reaches_an_ascii_stdout(self):
+        out = io.BytesIO()
+        stdout = io.TextIOWrapper(out, encoding="ascii")          # a locale that cannot encode the line
+        code = sensor.main([str(self.state), "--chain", "cat >/dev/null; printf 'caf\\303\\251 \\342\\234\\223\\n'"],
+                           stdin=io.StringIO(json.dumps(PAYLOAD)), stdout=stdout)
+        self.assertEqual((code, out.getvalue().decode("utf-8")), (0, "café ✓\n"))
+
     def test_a_removed_run_directory_is_not_made_again(self):
         self.state = Path(self.tmp.name) / "gone-run" / "agy" / "x.state.json"
         self.assertEqual(self.run_sensor(PAYLOAD)[0], 0)

@@ -123,6 +123,15 @@ class StartReviewersTest(RunnerBase):
         self.assertEqual(a["result_file"], str(run_dir / "reviews" / "codex.md"))
         self.assertNotIn("s3cret", (run_dir / "runner.log").read_text())
 
+    def test_an_agy_reviewer_waiting_for_a_confirmation_gets_no_review_prompt(self):
+        # herdr does not see agy's file dialog and would type the review prompt into it
+        run_dir = make_run(self.root, self.repo, reviewers=("agy",))
+        write_agy_state(run_dir, "hrtest-agy", confirm=True)
+        out = self.runner(run_dir).start_reviewers()
+        self.assertEqual([c for c in self.herdr.calls_named("agent_prompt") if c[1] == "hrtest-agy"], [])
+        a = out["agents"]["hrtest-agy"]
+        self.assertEqual((a["state"], a["reason"]), ("blocked", "agy waits for a confirmation"))
+
     def test_an_untracked_file_nobody_can_read_does_not_stop_the_start(self):
         locked = self.repo / "secret.txt"                   # like a root-owned 0600 file from a Docker bind mount
         locked.write_text("s3cret\n")

@@ -53,12 +53,21 @@ def split_settings(args: list[str]) -> tuple[str | None, list[str]]:
     return value, rest
 
 
+def _parses_as_json(text: str) -> bool:
+    try:
+        json.loads(text)
+    except ValueError:
+        return False
+    return True
+
+
 def load_settings(value: str | None, repo: Path, home: Path) -> dict:
-    """A profile's --settings as a dict: {} for none; inline JSON when it starts with `{`, else a file, relative to the
-    repository the agent starts in. The messages never hold the content, which may carry a key."""
+    """A profile's --settings as a dict: {} for none; inline JSON when it starts with `{` or parses as JSON at all, else
+    a file, relative to the repository the agent starts in. The messages never hold the content, which may carry a
+    key."""
     if value is None:
         return {}
-    if value.lstrip().startswith("{"):
+    if value.lstrip().startswith("{") or _parses_as_json(value):
         where, text = "--settings", value
     else:
         path = Path(_expand(value, home))
@@ -94,8 +103,10 @@ def expand_paths(args: list[str], home: Path) -> list[str]:
 
 
 def _status_line_command(settings: object) -> str | None:
+    """The command of the status line in <settings>, read as agy reads it: `type` defaults to "command"; None for a line
+    with `"enabled": false`, whose command agy does not run."""
     line = settings.get("statusLine") if isinstance(settings, dict) else None
-    if not isinstance(line, dict) or line.get("type") != "command":
+    if not isinstance(line, dict) or line.get("type", "command") != "command" or line.get("enabled") is False:
         return None
     command = line.get("command")
     return command if isinstance(command, str) and command else None
@@ -154,7 +165,8 @@ def session_settings(repo: Path, base: dict, command: str) -> dict:
     for path in (str(repo), os.path.realpath(repo)):
         if path not in trusted:
             trusted.append(path)
-    return {**base, "trustedWorkspaces": trusted, "statusLine": {"type": "command", "command": command}}
+    return {**base, "trustedWorkspaces": trusted,
+            "statusLine": {"type": "command", "command": command, "enabled": True}}
 
 
 def prepare(run_dir: Path, repo: Path, runner: Path | str, agent: str, args: list[str], home: Path,
@@ -184,6 +196,11 @@ def read_state(run_dir: Path, agent: str) -> dict | None:
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def confirms(state: dict | None) -> bool:
+    """Whether the sensor's <state> says agy waits for a confirmation: only a `confirm` that is `True` does."""
+    return isinstance(state, dict) and state.get("confirm") is True
 
 
 def busy_line(state: dict) -> str | None:

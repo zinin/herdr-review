@@ -754,9 +754,12 @@ class LaunchTest(unittest.TestCase):
     def test_an_agy_orchestrator_that_waits_for_a_confirmation_gets_no_prompt(self):
         self.use_agy(reviewers=("codex",), orchestrator="agy-orch", fixer="codex")
         self.confirm_when("agent_start")
-        with self.assertRaisesRegex(LaunchError, "no prompt was sent"):
+        with self.assertRaisesRegex(LaunchError, "no prompt was sent") as ctx:
             self.launch_agy()
         self.assertEqual(self.herdr.calls_named("agent_prompt"), [])
+        # the failed launch aborted the run: answering the dialog does not revive it
+        self.assertRegex(str(ctx.exception), r"Check the tab, close it with `herdr-review close [^`]+`, then launch again\.")
+        self.assertNotIn("Answer it there", str(ctx.exception))
 
     def test_a_confirmation_after_a_stalled_prompt_stops_the_retry(self):
         self.use_agy(reviewers=("codex",), orchestrator="agy-orch", fixer="codex")
@@ -773,10 +776,10 @@ class LaunchTest(unittest.TestCase):
         self.assertNotIn("Antigravity CLI", (run_dir / "prompts" / "codex.md").read_text())
         orch = (run_dir / "orchestrator.md").read_text()
         self.assertIn("keeps `.git` read-only", orch)               # in the fixer's task skeletons
-        self.assertNotIn("start no second `run wait`", orch)        # a claude orchestrator
+        self.assertNotIn("`run wait` always does", orch)            # a claude orchestrator
         self.use_agy(reviewers=("codex",), orchestrator="agy-orch", fixer="codex")
         orch = (Path(self.launch_agy(run_id="hragyo")["run_dir"]) / "orchestrator.md").read_text()
-        self.assertIn("start no second `run wait`", orch)
+        self.assertIn("`run wait` always does", orch)
         self.assertNotIn("keeps `.git` read-only", orch)
 
 if __name__ == "__main__":

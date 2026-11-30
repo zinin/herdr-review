@@ -121,7 +121,9 @@ def main(argv: list[str], stdin=None, stdout=None, chain_timeout: float = CHAIN_
     stdin = sys.stdin if stdin is None else stdin
     stdout = sys.stdout if stdout is None else stdout
     try:
-        payload = stdin.read()
+        # UTF-8 whatever the locale says: its encoding, strict, would lose the whole payload over one byte.
+        raw = getattr(stdin, "buffer", None)
+        payload = raw.read().decode("utf-8", "replace") if raw is not None else stdin.read()
         state = state_from_payload(payload)
         if argv and state is not None:
             try:
@@ -131,7 +133,12 @@ def main(argv: list[str], stdin=None, stdout=None, chain_timeout: float = CHAIN_
         if len(argv) > 2 and argv[1] == "--chain":
             line = chained_line(argv[2], payload, chain_timeout)
             if line:
-                stdout.write(line + "\n")
+                out = getattr(stdout, "buffer", None)
+                if out is not None:         # UTF-8 too: a locale that cannot encode the line would print nothing
+                    out.write((line + "\n").encode("utf-8", "replace"))
+                    out.flush()
+                else:
+                    stdout.write(line + "\n")
     except Exception:       # a status line must never fail
         pass
     return 0

@@ -5,7 +5,7 @@ import secrets
 import unittest
 from pathlib import Path
 
-from herdr_review import exclusive
+from herdr_review import agy, exclusive
 from herdr_review.runner import BUSY_GRACE_SEC, SCREEN_BUSY_LIMIT_SEC, Runner, RunnerError
 from tests.unit.fakeherdr import FakeHerdr
 from tests.unit.test_dialogs import GROK_WAIT_SCREEN
@@ -568,6 +568,41 @@ class AgyWaitTest(RunnerBase):
         write_agy_state(self.run_dir, self.n, confirm=True)
         self.herdr.agent_status[self.n] = ["idle"]
         self.assertEqual(self.agent(self.r.wait(agent=self.n))["state"], "blocked-start")
+
+    def test_a_confirmation_herdr_saw_first_is_named(self):
+        write_agy_state(self.run_dir, self.n)                          # no confirmation yet
+        self.herdr.agent_status[self.n] = ["blocked"]
+        a = self.agent(self.r.wait(agent=self.n))
+        self.assertEqual((a["state"], a["reason"]), ("blocked", None))
+        write_agy_state(self.run_dir, self.n, confirm=True)            # then the sensor reports the dialog
+        a = self.agent(self.r.wait(agent=self.n))
+        self.assertEqual((a["state"], a["reason"]), ("blocked", "agy waits for a confirmation"))
+
+    def test_an_unreadable_state_neither_ends_nor_starts_a_stretch(self):
+        write_agy_state(self.run_dir, self.n, tasks=1)
+        self.herdr.agent_status[self.n] = ["done"]
+        self.r.wait(agent=self.n)                                      # the tasks are seen at 1000.0: a stretch starts
+        unreadable = agy.state_path(self.run_dir, self.n)
+        unreadable.write_text("{")                                     # a state that cannot be parsed
+        out = self.r.wait(agent=self.n)
+        self.assertEqual(self.agent(out)["state"], "done")             # no sign of work: herdr's status after the grace
+        self.assertEqual(self.r.status.agent(self.n)["screen_busy_since"], 1000.0)
+        write_agy_state(self.run_dir, self.n, tasks=1)                 # the tasks again: the same stretch goes on
+        self.assertEqual(self.agent(self.r.wait(agent=self.n))["state"], "working")
+        out = self.r.wait(agent=self.n)
+        while out["reason"] == "checkin":                              # on past the 30-minute limit
+            out = self.r.wait(agent=self.n)
+        self.assertEqual(self.agent(out)["state"], "done")
+        self.assertEqual(self.clock.t, SCREEN_BUSY_LIMIT_SEC + 5)      # the first poll past the limit from 1000.0
+        unreadable.write_text("{")
+        self.r.wait(agent=self.n)                                      # unreadable between two sightings
+        write_agy_state(self.run_dir, self.n, tasks=1)
+        self.r.wait(agent=self.n)                                      # the tasks again
+        self.clock.t += SCREEN_BUSY_LIMIT_SEC + 5
+        out = self.r.wait(agent=self.n)                                # and 30 minutes later
+        self.assertEqual(self.agent(out)["state"], "done")
+        self.assertEqual(self.r.status.agent(self.n)["screen_busy_since"], 1000.0)
+        self.assertEqual(self.log().count('hrtest-agy: agy has reported "agy: 1 background task" for 30 minutes'), 1)
 
     def test_another_kind_ignores_an_agy_state_file(self):
         write_agy_state(self.run_dir, "hrtest-claude-opus", confirm=True)

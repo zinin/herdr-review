@@ -12,6 +12,8 @@ All notable changes to herdr-review will be documented here.
   keeps it `working` while its background tasks or subagents run. agy's trust dialog is refused, never answered.
   The prompts send herdr, runner and git commands outside agy's sandbox and tell agy agents to read `CLAUDE.md`; the
   orchestrator knows agy's dialogs. `launch`, `run prompt`, `collect` and `auto-decide` never type into an agy dialog.
+  The orchestrator's session also allows its own `herdr agent …` commands and the runner's `run` and `status` (never
+  `exclusive`), which auto mode would otherwise ask about with nobody to answer.
 
 ## [0.6.0] - 2026-10-10
 
