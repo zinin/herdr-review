@@ -101,6 +101,9 @@ class SkillAgyContractTest(unittest.TestCase):
     def _read(self, skill: str) -> str:
         return (PACKAGE_ROOT / "skills" / skill / "SKILL.md").read_text(encoding="utf-8")
 
+    def _bash_blocks(self, text: str) -> list[str]:
+        return re.findall(r"```bash\n(.*?)```", text, re.S)
+
     def test_review_skill_supports_agy_host(self):
         text = self._read("review")
         self.assertIn("ask_question", text)
@@ -124,11 +127,29 @@ class SkillAgyContractTest(unittest.TestCase):
         # Keep existing v0.7.0 agy dialog guard intact (also asserted by test_runner_collect.py).
         self.assertIn('`"orchestrator_confirm": true`', text)
 
-    def test_sandbox_guidance_is_qualified_for_non_sandboxed_sessions(self):
+    def test_runner_discovery_preserves_symlink_resolution_and_sandbox_coverage(self):
+        for skill in EXPECTED_SKILLS:
+            text = self._read(skill)
+            self.assertIn("realpath", text, f"{skill}: must preserve symlink resolution via realpath")
+            self.assertRegex(text, r"(?i)symlink", f"{skill}: must cover symlinked skill directories")
+            self.assertRegex(
+                text,
+                r"(?i)BypassSandbox: true.*(?:checking|resolving|realpath)|(?:checking|resolving|realpath).*BypassSandbox: true",
+                f"{skill}: BypassSandbox must cover runner existence/resolution checks too",
+            )
+
+    def test_sandbox_guidance_and_bash_blocks_forbid_shell_wrappers(self):
         for skill in EXPECTED_SKILLS:
             text = self._read(skill)
             self.assertRegex(text, r"(?i)when\s+`?BypassSandbox`?\s+is\s+available|if\s+`?BypassSandbox`?\s+is\s+available")
-            self.assertIn("$(", text)
+            self.assertRegex(text, r"(?i)without\s+`?\$\(")
+            blocks = self._bash_blocks(text)
+            self.assertTrue(blocks, f"{skill}: expected fenced bash blocks")
+            for block in blocks:
+                self.assertNotIn("$(", block, f"{skill}: bash block must not use command substitution")
+                self.assertNotIn("`", block, f"{skill}: bash block must not use backticks")
+                self.assertNotIn("$HR", block, f"{skill}: bash block must not use $HR")
+                self.assertNotRegex(block, r"2>&1|>>|\s[<>]\s", f"{skill}: bash block must not use shell redirections")
 
 
 class DocsAgyContractTest(unittest.TestCase):
@@ -136,11 +157,14 @@ class DocsAgyContractTest(unittest.TestCase):
         text = (PACKAGE_ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("agy plugin install https://github.com/zinin/herdr-review", text)
         self.assertIn("Antigravity CLI", text)
-        self.assertRegex(text, r"(?i)Antigravity App.*not|not.*Antigravity App|outside herdr")
+        self.assertRegex(text, r"(?i)Antigravity App.*not|not.*Antigravity App")
+        self.assertRegex(text, r"(?i)outside herdr")
         self.assertIn("~/.gemini/config/plugins/herdr-review", text)
         self.assertIn("~/.gemini/antigravity-cli/brain/", text)
         self.assertIn("/herdr-review:review", text)
         self.assertIn("/herdr-review:auto-decide", text)
+        configure = text.split("## Configure", 1)[1].split("## ", 1)[0]
+        self.assertIn("~/.gemini/config/plugins/herdr-review/", configure)
 
     def test_smoke_checklist_covers_agy_host_launch(self):
         text = (PACKAGE_ROOT / "tests" / "SMOKE.md").read_text(encoding="utf-8")

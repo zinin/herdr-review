@@ -17,9 +17,9 @@ test "${HERDR_ENV:-}" = 1 && echo inside-herdr
 
 Nothing printed → «сессия не внутри herdr — запустите её в панели herdr», stop.
 
-Find the runner `<runner>` as a literal absolute path: `<plugin_root>/bin/herdr-review`, two levels up from this skill's `SKILL.md` directory (listed under `<skills>` in Antigravity, or the skill base directory in Claude Code); if that file does not exist, resolve `command -v herdr-review`. Neither exists → say so and stop. Substitute that literal path directly into every command below — never rely on a shell variable persisting across tool calls.
+Find the runner `<runner>` as a literal absolute path: `<plugin_root>/bin/herdr-review`, two levels up from the real path of this skill's `SKILL.md` directory (listed under `<skills>` in Antigravity, or the skill base directory in Claude Code). For a symlinked skill directory (such as under `~/.agents/skills/`), resolve it with standalone `realpath "<skill_dir>/../../bin/herdr-review"`. If that file does not exist, resolve `command -v herdr-review`. Neither exists → say so and stop. Substitute that literal path directly into every command below — never rely on a shell variable persisting across tool calls.
 
-When `BypassSandbox` is available on the shell tool (Antigravity's terminal sandbox), pass `BypassSandbox: true` from the first call for every `<runner>` and `herdr` command, and run each command directly without `$(...)`, backticks, or redirections so `agy` prefix permission rules apply.
+When `BypassSandbox` is available on the shell tool (Antigravity's terminal sandbox), pass `BypassSandbox: true` from the first call for checking or resolving `<runner>` (`test`, `realpath`, `command -v`) as well as every `<runner>` and `herdr` command — never treat a sandboxed check failure as a missing runner — and run each command directly without `$(...)`, backticks, or redirections so `agy` prefix permission rules apply.
 
 ## 2. Find the run
 

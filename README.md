@@ -62,7 +62,7 @@ Any other host that reads Agent Skills takes the same links; the skill names com
 
 ## Configure
 
-The config is `~/.config/herdr-review/config.yaml` (`$XDG_CONFIG_HOME` is honoured; `HERDR_REVIEW_CONFIG` overrides the path). Start from the example in the plugin directory — the checkout, or `~/.claude/plugins/cache/zinin/herdr-review/<version>/` after a marketplace install:
+The config is `~/.config/herdr-review/config.yaml` (`$XDG_CONFIG_HOME` is honoured; `HERDR_REVIEW_CONFIG` overrides the path). Start from the example in the plugin directory — the checkout, `~/.claude/plugins/cache/zinin/herdr-review/<version>/` after a Claude Code marketplace install, or `~/.gemini/config/plugins/herdr-review/` after `agy plugin install`:
 
 ```bash
 mkdir -p ~/.config/herdr-review
