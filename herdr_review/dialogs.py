@@ -1,4 +1,4 @@
-"""Agent screens the runner reads without an LLM: the startup dialogs it answers, the one it never answers,
+"""Agent screens the runner reads without an LLM: the startup dialogs it answers, the two it never answers,
 Codex's startup update and grok's background work."""
 from __future__ import annotations
 
@@ -18,6 +18,16 @@ MCP_REFUSAL = (
 # After a successful start nobody has seen a screen herdr could not read: a prompt typed there could answer
 # that dialog, so none is sent.
 MCP_UNCHECKED = "herdr could not read the screen to check for Claude Code's MCP approval dialog; no prompt was sent"
+# agy: "Do you trust the contents of this project?" — the run's session settings trust the repository (agy.py), so
+# the dialog means they did not apply. agy saves the answer into the user's settings.json: the runner never gives it.
+AGY_TRUST = re.compile(r"do you trust the contents of this project", re.IGNORECASE)
+AGY_TRUST_REFUSAL = (
+    "agy asks to trust this folder although the run's session settings trust it; herdr-review does not answer, "
+    "since agy saves the answer into ~/.gemini/antigravity-cli/settings.json. Check the agy version, or trust the "
+    "folder once by hand (run agy there)."
+)
+# The dialogs the runner recognises and never answers.
+REFUSALS = {"claude-mcp": MCP_REFUSAL, "agy-trust": AGY_TRUST_REFUSAL}
 # Claude Code: "❯ No, exit" / "Yes, I trust this folder" — the cursor starts on "No, exit".
 CLAUDE_CURSOR = "❯"
 CLAUDE_TRUST = re.compile(r"yes,\s*i trust", re.IGNORECASE)
@@ -122,13 +132,15 @@ def grok_background(screen: str) -> str | None:
 
 def recognize(screen: str) -> tuple[str, tuple[str, ...] | None] | None:
     """(dialog, keys) for a known startup dialog, None for any other screen. The keys are None for the
-    dialog the runner never answers and for a known dialog whose cursor layout it does not know.
+    dialogs the runner never answers and for a known dialog whose cursor layout it does not know.
 
     The phrases are searched in the flattened screen, so a phrase a narrow pane wraps is still found; the
     cursor is read from the raw lines, and a cursor line the wrap left without its option's words gets no key."""
     flat = _flat(screen)
     if MCP_DIALOG.search(flat):
         return "claude-mcp", None
+    if AGY_TRUST.search(flat):      # before Claude Code's: agy's dialog says "Yes, I trust this folder" too
+        return "agy-trust", None
     if CLAUDE_TRUST.search(flat):
         return "claude-trust", _cursor_keys(screen, CLAUDE_CURSOR, CLAUDE_TRUST, CLAUDE_NO, "down")
     if CODEX_TRUST.search(flat):
@@ -144,11 +156,12 @@ def _screen(herdr, name: str) -> str | None:
 
 
 def mcp_check(herdr, name: str) -> DialogOutcome:
-    """Look for Claude Code's MCP approval dialog on <name>'s screen once `agent start` succeeded: resolved
-    when the screen was read without it, refused with MCP_REFUSAL when it is there. A failed read is tried
-    once more; when that one fails too, nothing was checked: neither resolved nor refused.
+    """Look for a dialog the runner never answers (Claude Code's MCP approval, agy's trust) on <name>'s screen
+    once `agent start` succeeded: resolved when the screen was read without one, refused with its refusal when one
+    is there. A failed read is tried once more; when that one fails too, nothing was checked: neither resolved nor
+    refused.
 
-    herdr 0.9.0 takes that dialog with several servers for an idle agent, so `agent start` succeeds
+    herdr 0.9.0 takes the MCP dialog with several servers for an idle agent, so `agent start` succeeds
     while it is up. Codex's startup update screen is reported too. No dialog is answered here: herdr
     judged the agent ready, and answering a trust dialog's lingering text could type into a live input."""
     screen = _screen(herdr, name)
@@ -157,8 +170,8 @@ def mcp_check(herdr, name: str) -> DialogOutcome:
     if screen is None:
         return DialogOutcome(resolved=False)
     found = recognize(screen)
-    if found is not None and found[0] == "claude-mcp":
-        return DialogOutcome(resolved=False, refusal=MCP_REFUSAL)
+    if found is not None and found[0] in REFUSALS:
+        return DialogOutcome(resolved=False, refusal=REFUSALS[found[0]])
     return DialogOutcome(resolved=True, codex_update=codex_update_started(screen),
                          codex_updating=codex_update_running(screen), codex_ready=codex_session_ready(screen))
 
@@ -186,7 +199,8 @@ def _settle(herdr, name: str) -> tuple[tuple[str, tuple[str, ...] | None] | None
 
 
 def resolve_startup_dialog(herdr, name: str) -> DialogOutcome:
-    """Answer the trust dialogs of Claude Code, Codex and Grok; refuse Claude Code's MCP approval dialog.
+    """Answer the trust dialogs of Claude Code, Codex and Grok; refuse Claude Code's MCP approval dialog and
+    agy's trust dialog.
 
     Each dialog is answered at most once: seen again on any later look, it is stale text or stuck, and a
     second key could pick "No, exit" or "Quit" or land in a live input. The agent is resolved only when
@@ -197,8 +211,8 @@ def resolve_startup_dialog(herdr, name: str) -> DialogOutcome:
     found = recognize(screen)
     while found is not None:
         dialog, keys = found
-        if dialog == "claude-mcp":
-            return DialogOutcome(resolved=False, refusal=MCP_REFUSAL)
+        if dialog in REFUSALS:
+            return DialogOutcome(resolved=False, refusal=REFUSALS[dialog])
         if dialog in answered or len(answered) == MAX_DIALOGS or not keys:
             return DialogOutcome(resolved=False)
         if not herdr.agent_send_keys(name, *keys).ok:
