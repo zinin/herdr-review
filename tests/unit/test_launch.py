@@ -769,6 +769,36 @@ class LaunchTest(unittest.TestCase):
         self.assertNotIn("no prompt was sent", str(ctx.exception))      # the first one was: agy may be at work on it
         self.assertEqual(len(self.herdr.calls_named("agent_prompt")), 1)
 
+    def stall_every_prompt(self):
+        """Every orchestrator prompt stalls, the retry's too."""
+        prompt = self.herdr.agent_prompt
+
+        def agent_prompt(name, text, until=None, timeout_ms=None):
+            self.herdr.prompt_errors[name] = ("agent_prompt_stalled", "no activity")
+            return prompt(name, text, until, timeout_ms)
+
+        self.herdr.agent_prompt = agent_prompt
+
+    def test_an_agy_orchestrator_that_did_not_start_working_gets_no_prompt_command(self):
+        # agy may be at work on the first prompt, or wait on a dialog herdr does not see: a prompt sent by command
+        # could approve that dialog
+        self.use_agy(reviewers=("codex",), orchestrator="agy-orch", fixer="codex")
+        self.stall_every_prompt()
+        with self.assertRaises(LaunchError) as ctx:
+            self.launch_agy()
+        message = str(ctx.exception)
+        self.assertIn("in tab w1:t2", message)
+        self.assertNotIn("Re-prompt by hand", message)
+        self.assertNotIn("herdr agent prompt", message)
+        self.assertEqual(len(self.herdr.calls_named("agent_prompt")), 2)
+
+    def test_another_orchestrator_that_did_not_start_working_gets_the_prompt_command(self):
+        self.use_agy(reviewers=("codex",), orchestrator="claude-opus", fixer="codex")
+        self.stall_every_prompt()
+        with self.assertRaises(LaunchError) as ctx:
+            self.launch_agy()
+        self.assertIn("Re-prompt by hand:\n  herdr agent prompt hrtest-orch", str(ctx.exception))
+
     def test_only_agy_agents_get_agys_rules(self):
         self.use_agy(fixer="agy-rv")
         run_dir = Path(self.launch_agy()["run_dir"])

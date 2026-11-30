@@ -406,6 +406,18 @@ def launch(
             log("orchestrator prompt stalled, retrying once")
             _refuse_into_dialog(orch, orch_profile, tab_id, run_dir, retry=True)
             r = herdr.agent_prompt(orch["name"], text, until="working", timeout_ms=ORCH_PROMPT_TIMEOUT_MS)
+        if not r.ok and orch["kind"] == "agy":
+            # agy may be at work on the prompt, or wait on a dialog herdr does not see, which a prompt sent by command
+            # could approve: the message prints no such command.
+            raise LaunchError(
+                f"orchestrator did not start working: {r.error_code}: {r.message}\n"
+                f"agy may already be working on the prompt, or wait for a confirmation that herdr does not see, in tab "
+                f"{tab_id}: check the tab and answer any dialog there yourself. Only if agy sits idle with no dialog, "
+                f"type this prompt into it by hand:\n  {text}\n"
+                f"A prompt sent by command could approve a dialog. Or close the run with "
+                f"`herdr-review close {run_dir}` and launch again.\n"
+                f"Run directory: {run_dir}"
+            )
         if not r.ok:
             raise LaunchError(
                 f"orchestrator did not start working: {r.error_code}: {r.message}\n"
