@@ -712,7 +712,10 @@ class LaunchTest(unittest.TestCase):
         self.assertEqual(self.herdr.calls_named("agent_start")[0][4], run_json["orchestrator"]["args"])
         settings = json.loads((run_dir / "agy" / "hrtest-orch.settings.json").read_text())
         self.assertIn(str(self.repo.resolve()), settings["trustedWorkspaces"])
-        self.assertIn("command(herdr agent)", settings["permissions"]["allow"])
+        allow = settings["permissions"]["allow"]
+        for rule in ("command(herdr agent read)", "command(herdr agent send-keys)", "command(herdr agent prompt)"):
+            self.assertIn(rule, allow)
+        self.assertNotIn("command(herdr agent)", allow)
         for name in ("hrtest-agy-rv", "hrtest-fixer"):
             self.assertNotIn("permissions", json.loads((run_dir / "agy" / f"{name}.settings.json").read_text()))
 

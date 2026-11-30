@@ -1,4 +1,5 @@
 import json
+import re
 import shlex
 import stat
 import subprocess
@@ -6,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from herdr_review import agy
+from herdr_review import PROMPTS_DIR, agy
 
 
 class SettingsTest(unittest.TestCase):
@@ -128,11 +129,26 @@ class SettingsTest(unittest.TestCase):
                     ["--settings", '{"permissions": {"ask": ["command(curl)"]}}'], self.home, orchestrator=True)
         perms = json.loads(agy.settings_path(self.run_dir, "hr-orch").read_text())["permissions"]
         r = str(self.runner)
-        self.assertEqual(perms["allow"], ["mcp(x/y)", "command(herdr agent)", f'command("{r}" run)',
+        self.assertEqual(perms["allow"], ["mcp(x/y)", "command(herdr agent read)", "command(herdr agent send-keys)",
+                                          "command(herdr agent prompt)", f'command("{r}" run)',
                                           f'command("{r}" status)', f"command({r} run)", f"command({r} status)"])
+        self.assertNotIn("command(herdr agent)", perms["allow"])     # agy matches by word prefix: `herdr agent start` too
         self.assertEqual((perms["ask"], perms["deny"]), (["command(curl)"], ["command(rm -rf)"]))
         self.assertNotIn("exclusive", json.dumps(perms))      # it would allow any command
         self.assertEqual(user.read_text(), before)
+
+    def test_every_herdr_agent_command_of_the_orchestrators_prompts_is_allowed(self):
+        # a subcommand a prompt names and no rule allows would leave the orchestrator asking with nobody to answer
+        prefixes = [re.fullmatch(r"command\((.*)\)", rule).group(1).split()
+                    for rule in agy.orchestrator_rules(self.runner)]
+        named = set()
+        for name in ("orchestrator.md", "agy-orchestrator.md"):
+            named |= set(re.findall(r"herdr agent ([a-z-]+)", (PROMPTS_DIR / name).read_text(encoding="utf-8")))
+        self.assertTrue(named)
+        for sub in sorted(named):
+            with self.subTest(sub=sub):
+                words = ["herdr", "agent", sub]
+                self.assertTrue(any(words[:len(prefix)] == prefix for prefix in prefixes))
 
     def test_a_worker_gets_no_permission_rules(self):
         self.assertNotIn("permissions", self.prepare()[1])

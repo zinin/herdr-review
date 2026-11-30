@@ -128,9 +128,10 @@ def user_status_line(home: Path) -> str | None:
 
 def orchestrator_rules(runner: Path | str) -> list[str]:
     """Allow rules for an agy orchestrator's own commands, which auto mode otherwise judges and may ask about with
-    nobody there to answer: herdr's agent commands, and the runner's run and status, quoted as the prompts write them
-    and unquoted. Never `exclusive`, which runs any command."""
-    return ["command(herdr agent)",
+    nobody there to answer: herdr's agent commands the orchestrator's prompt uses — read, send-keys and prompt — and
+    the runner's run and status, quoted as the prompts write them and unquoted. Never `exclusive`, which runs any
+    command."""
+    return ["command(herdr agent read)", "command(herdr agent send-keys)", "command(herdr agent prompt)",
             *(f"command({r} {sub})" for r in (f'"{runner}"', str(runner)) for sub in ("run", "status"))]
 
 

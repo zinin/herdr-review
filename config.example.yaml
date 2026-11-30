@@ -38,8 +38,8 @@
 # runner and shows your own status line. Nothing under ~/.gemini is written. herdr-review adds --add-dir with the run
 # directory itself, so an agy profile needs none; it expands `~` in --add-dir, which agy does not. Auto mode runs
 # commands in a sandbox that cannot reach herdr and keeps .git read-only; the prompts send those commands outside it.
-# The orchestrator's session also allows its own `herdr agent …` commands and the runner's `run` and `status` (never
-# `exclusive`), which auto mode would otherwise ask about with nobody to answer.
+# The orchestrator's session also allows its own `herdr agent read`, `send-keys` and `prompt` commands and the
+# runner's `run` and `status` (never `exclusive`), which auto mode would otherwise ask about with nobody to answer.
 # agy's auto mode needs a personal account: business and enterprise accounts get default mode, so use yolo there.
 
 profiles:                        # one mechanism for every engine: herdr kind + CLI args + env
