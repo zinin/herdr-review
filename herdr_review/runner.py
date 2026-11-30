@@ -11,7 +11,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Callable, Mapping
 
-from . import PROMPTS_DIR, exclusive, gitutil
+from . import PROMPTS_DIR, agy, exclusive, gitutil
 from .config import ConfigError, is_secretish, launch_environ, load_config
 from .dialogs import MCP_UNCHECKED, SCREEN_LINES, codex_session_ready, codex_update_complete, codex_update_running, codex_update_started, grok_background, mcp_check, resolve_startup_dialog
 from .herdr import Herdr, HerdrResult
@@ -58,9 +58,11 @@ HERDR_ERROR_CODES = ("herdr_not_found", "herdr_failed", "timeout")
 OBSERVE_ATTEMPTS = 3
 # An agent herdr reports idle or done stays `working` while it waits for its own background work (_background_work):
 # for this long after the last sign of that work, which covers the seconds before the agent's next step; and on
-# grok's status line alone, without a wrapper of the build queue, for at most this long in a row.
+# grok's status line or agy's state alone, without a wrapper of the build queue, for at most this long in a row.
 BUSY_GRACE_SEC = 30
 SCREEN_BUSY_LIMIT_SEC = 1800
+# The reason of an agy agent whose sensor says it waits for a confirmation: blocked, whatever herdr reports.
+AGY_CONFIRM_REASON = "agy waits for a confirmation"
 # herdr's statuses that do not show an agent at work: under them the runner looks for its background work.
 QUIET_STATUSES = ("idle", "done", "unknown")
 BUSY_FIELDS = ("background", "busy_seen_at", "screen_busy_since", "screen_busy_logged")
@@ -806,9 +808,24 @@ class Runner:
             return True
         a = self.status.agent(name)
         current = a["state"]
-        new = "blocked-start" if (current == "blocked-start" and live == "blocked") else live
+        state = self._agy_state(name)
+        if a.get("kind") == "agy" and state is None and not a.get("agy_state_missing"):
+            a["agy_state_missing"] = True      # said once per agent
+            self.log(f"{name}: no agy state file; going by herdr's status alone")
+            self.status.mark_agent(name, generation=generation)
+            self.status.save()
+        confirms = bool(state and state.get("confirm") is True)
+        if confirms:
+            # agy's dialog is up, whatever herdr sees: herdr does not recognise its file dialog.
+            new = "blocked-start" if current == "blocked-start" else "blocked"
+        else:
+            new = "blocked-start" if (current == "blocked-start" and live == "blocked") else live
+            if a.get("reason") == AGY_CONFIRM_REASON:      # set_agent_state keeps a reason it is not given
+                a["reason"] = None
+                self.status.mark_agent(name, generation=generation)
+                self.status.save()
         busy_before = {k: a.get(k) for k in BUSY_FIELDS}
-        background = self._background_work(name) if live in QUIET_STATUSES else None
+        background = self._background_work(name) if live in QUIET_STATUSES and not confirms else None
         if live not in QUIET_STATUSES and a.get("screen_busy_since") is not None:
             # herdr sees the agent at work again: a stretch of grok's status line alone, which SCREEN_BUSY_LIMIT_SEC
             # bounds, is over; the line's next sighting starts a new one.
@@ -820,6 +837,8 @@ class Runner:
         if background != busy_before["background"]:
             if background is not None:
                 self.log(f"{name}: herdr reports {live}, kept working: {background}")
+            elif confirms:
+                self.log(f"{name}: {AGY_CONFIRM_REASON}; its background work is no longer tracked")
             elif live in QUIET_STATUSES:
                 self.log(f"{name}: its background work is over")
             else:
@@ -830,13 +849,24 @@ class Runner:
             if new == current:
                 self.status.save()
         if new != current:
-            self._set_state(name, new, generation=generation)
+            self._set_state(name, new, reason=AGY_CONFIRM_REASON if confirms else None, generation=generation)
         return True
+
+    def _agy_state(self, name: str) -> dict | None:
+        """What the sensor last wrote for an agy agent; None for another kind, or without a usable state file."""
+        if self.status.agent(name).get("kind") != "agy":
+            return None
+        return agy.read_state(self.run_dir, name)
+
+    def _agy_confirms(self, name: str) -> bool:
+        state = self._agy_state(name)
+        return bool(state and state.get("confirm") is True)
 
     def _background_work(self, name: str) -> str | None:
         """What <name> still waits for while herdr reports it idle, done or unknown, or None: its command in the build queue
         (the run's wrapper registry); for grok, its background task or subagent (the status line above its input);
-        or work that ended less than BUSY_GRACE_SEC ago. Records in the agent's entry when it last saw such work."""
+        for agy, its background tasks, subagents, queued prompts or unfinished turn (the sensor's state); or work that
+        ended less than BUSY_GRACE_SEC ago. Records in the agent's entry when it last saw such work."""
         a = self.status.agent(name)
         now = self.wall_clock()
         wrappers = [w for w in exclusive.live_wrappers(self.run_dir) if w.get("agent") == name]
@@ -846,14 +876,24 @@ class Runner:
             if w.get("phase") == "running":
                 return f"running its command: {w.get('command')}"
             return f"waiting for its turn in the build queue: {w.get('command')}"
-        line = None
+        line = None       # what a signal the runner cannot verify names: grok's status line or agy's state
+        said = None       # the same, as the log says it once the signal has run past its limit
         unread = False
         if a.get("kind") == "grok":
             screen = self.herdr.agent_read(name, source="visible", lines=SCREEN_LINES)
             unread = screen is None
-            line = grok_background(screen) if screen is not None else None
+            found = grok_background(screen) if screen is not None else None
+            if found is not None:
+                line, said = f"grok: {found}", f'grok has shown "{found}"'
+        elif a.get("kind") == "agy":
+            state = self._agy_state(name)
+            unread = state is None
+            line = agy.busy_line(state) if state is not None else None
+            if line is not None:
+                said = f'agy has reported "{line}"'
         if line is None:
-            # A screen herdr could not read tells nothing of the line: its stretch neither ends nor starts again.
+            # A screen or a state that could not be read tells nothing of the work: its stretch neither ends nor
+            # starts again.
             if not unread:
                 a.update(screen_busy_since=None, screen_busy_logged=False)
         else:
@@ -862,12 +902,12 @@ class Runner:
                 a["screen_busy_since"] = since = now
             if now - since <= SCREEN_BUSY_LIMIT_SEC:
                 a["busy_seen_at"] = now
-                return f"grok: {line}"
+                return line
             if not a.get("screen_busy_logged"):
                 a["screen_busy_logged"] = True
-                self.log(f'{name}: grok has shown "{line}" for {SCREEN_BUSY_LIMIT_SEC // 60} minutes without a'
-                         " build-queue command; going by herdr's status")
-            # The runner stops trusting the line, but nothing ended: no grace comes from this stretch.
+                self.log(f"{name}: {said} for {SCREEN_BUSY_LIMIT_SEC // 60} minutes without a build-queue command;"
+                         " going by herdr's status")
+            # The runner stops trusting the signal, but nothing ended: no grace comes from this stretch.
             a["busy_seen_at"] = None
             return None
         seen = a.get("busy_seen_at")

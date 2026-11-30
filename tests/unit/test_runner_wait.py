@@ -9,7 +9,7 @@ from herdr_review import exclusive
 from herdr_review.runner import BUSY_GRACE_SEC, SCREEN_BUSY_LIMIT_SEC, Runner, RunnerError
 from tests.unit.fakeherdr import FakeHerdr
 from tests.unit.test_dialogs import GROK_WAIT_SCREEN
-from tests.unit.test_runner_start import RunnerBase, make_run
+from tests.unit.test_runner_start import RunnerBase, make_run, write_agy_state
 
 
 def register_wrapper(run_dir: Path, agent: str, pid: int, phase: str = "running", command: str = "go test ./...") -> Path:
@@ -467,6 +467,113 @@ class BackgroundWorkTest(RunnerBase):
         self.assertIn("hrtest-claude-opus: herdr reports blocked; its background work is no longer tracked", self.log())
         self.assertNotIn("hrtest-claude-opus: its background work is over", self.log())
 
+
+class AgyWaitTest(RunnerBase):
+    """herdr misses agy's file dialog and reports its background waits idle or done: the sensor's state decides."""
+
+    def setUp(self):
+        super().setUp()
+        self.clock = FakeClock()
+        self.run_dir = make_run(self.root, self.repo, reviewers=("claude-opus", "agy"), fixer="claude-opus")
+        self.r = Runner(self.run_dir, herdr=self.herdr, poll_sec=5, clock=self.clock, sleep=self.clock.sleep,
+                        wall_clock=lambda: 1000.0 + self.clock.t)
+        self.r.start_reviewers()
+        self.n = "hrtest-agy"
+
+    def agent(self, out) -> dict:
+        return out["agents"][self.n]
+
+    def log(self) -> str:
+        return (self.run_dir / "runner.log").read_text()
+
+    def test_a_confirmation_blocks_whatever_herdr_reports(self):
+        write_agy_state(self.run_dir, self.n, agent_state="tool_use", confirm=True)
+        self.herdr.agent_status[self.n] = ["done"]
+        out = self.r.wait(agent=self.n)
+        a = self.agent(out)
+        self.assertEqual((out["reason"], a["state"], a["reason"], a["background"]),
+                         ("state_change", "blocked", "agy waits for a confirmation", None))
+        self.assertEqual(self.r.wait(agent=self.n)["reason"], "blocked")
+        self.assertEqual(self.herdr.tab_labels["w1:t3"], "rv-hrtest: agy ❓")
+
+    def test_a_confirmation_blocks_under_idle_and_unknown_too(self):
+        write_agy_state(self.run_dir, self.n, confirm=True)
+        for live in ("idle", "unknown"):
+            with self.subTest(live=live):
+                self.r.status.set_agent_state(self.n, "working")
+                self.herdr.agent_status[self.n] = [live]
+                self.assertEqual(self.agent(self.r.wait(agent=self.n))["state"], "blocked")
+
+    def test_an_answered_confirmation_lets_the_agent_go_on_and_leaves_no_reason(self):
+        write_agy_state(self.run_dir, self.n, agent_state="tool_use", confirm=True)
+        self.herdr.agent_status[self.n] = ["working"]          # herdr may even see a spinner above the dialog
+        self.assertEqual(self.agent(self.r.wait(agent=self.n))["state"], "blocked")
+        write_agy_state(self.run_dir, self.n, agent_state="working")
+        a = self.agent(self.r.wait(agent=self.n))
+        self.assertEqual((a["state"], a["reason"]), ("working", None))
+
+    def test_agys_background_tasks_keep_it_working(self):
+        write_agy_state(self.run_dir, self.n, tasks=2)
+        self.herdr.agent_status[self.n] = ["done"]
+        out = self.r.wait(agent=self.n)
+        self.assertEqual((out["reason"], self.agent(out)["state"], self.agent(out)["background"]),
+                         ("checkin", "working", "agy: 2 background tasks"))
+
+    def test_a_turn_agy_has_not_finished_keeps_it_working(self):
+        write_agy_state(self.run_dir, self.n, agent_state="tool_use")
+        self.herdr.agent_status[self.n] = ["idle"]
+        self.assertEqual(self.agent(self.r.wait(agent=self.n))["background"], "agy: tool_use")
+
+    def test_an_idle_agy_without_tasks_goes_by_herdr(self):
+        write_agy_state(self.run_dir, self.n)
+        self.herdr.agent_status[self.n] = ["done"]
+        out = self.r.wait(agent=self.n)
+        self.assertEqual((out["reason"], self.agent(out)["state"], self.agent(out)["background"]),
+                         ("state_change", "done", None))
+
+    def test_without_a_state_file_herdr_judges_and_the_log_says_so_once(self):
+        self.herdr.agent_status[self.n] = ["done"]
+        self.assertEqual(self.agent(self.r.wait(agent=self.n))["state"], "done")
+        self.r.wait(agent=self.n)
+        self.assertEqual(self.log().count("hrtest-agy: no agy state file; going by herdr's status alone"), 1)
+
+    def test_agys_signal_alone_counts_for_30_minutes(self):
+        write_agy_state(self.run_dir, self.n, tasks=1)
+        self.herdr.agent_status[self.n] = ["done"]
+        out = self.r.wait(agent=self.n)
+        while out["reason"] == "checkin":
+            out = self.r.wait(agent=self.n)
+        self.assertEqual(self.agent(out)["state"], "done")
+        self.assertEqual(self.clock.t, SCREEN_BUSY_LIMIT_SEC + 5)
+        self.assertEqual(self.log().count('hrtest-agy: agy has reported "agy: 1 background task" for 30 minutes'), 1)
+
+    def test_the_grace_holds_after_agys_tasks_end(self):
+        write_agy_state(self.run_dir, self.n, tasks=1)
+        self.herdr.agent_status[self.n] = ["done"]
+        self.assertEqual(self.r.wait(agent=self.n)["reason"], "checkin")
+        write_agy_state(self.run_dir, self.n)
+        start = self.clock.t
+        out = self.r.wait(agent=self.n)
+        self.assertEqual((out["reason"], self.agent(out)["state"]), ("state_change", "done"))
+        self.assertEqual(self.clock.t - start, BUSY_GRACE_SEC)
+
+    def test_a_confirmation_wins_over_a_live_wrapper(self):
+        LiveWrappers(self).hold(register_wrapper(self.run_dir, self.n, 4242))
+        write_agy_state(self.run_dir, self.n, confirm=True)
+        self.herdr.agent_status[self.n] = ["done"]
+        self.assertEqual(self.agent(self.r.wait(agent=self.n))["state"], "blocked")
+
+    def test_a_blocked_start_agent_with_a_confirmation_stays_blocked_start(self):
+        self.r.status.set_agent_state(self.n, "blocked-start")
+        write_agy_state(self.run_dir, self.n, confirm=True)
+        self.herdr.agent_status[self.n] = ["idle"]
+        self.assertEqual(self.agent(self.r.wait(agent=self.n))["state"], "blocked-start")
+
+    def test_another_kind_ignores_an_agy_state_file(self):
+        write_agy_state(self.run_dir, "hrtest-claude-opus", confirm=True)
+        self.herdr.agent_status["hrtest-claude-opus"] = ["done"]
+        out = self.r.wait(agent="hrtest-claude-opus")
+        self.assertEqual(out["agents"]["hrtest-claude-opus"]["state"], "done")
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from herdr_review import PROMPTS_DIR
+from herdr_review import PROMPTS_DIR, agy
 from herdr_review.config import parse_config
 from herdr_review.dialogs import MCP_REFUSAL, MCP_UNCHECKED
 from herdr_review.herdr import HerdrResult
@@ -23,6 +23,7 @@ RAW = {
         "gemini": {"kind": "gemini", "args": ["--yolo"]},
         "grok": {"kind": "grok", "args": ["-m", "grok-4.6"]},
         "mimo": {"kind": "opencode", "env": {"OPENCODE_CONFIG_CONTENT": MIMO_CONFIG}},
+        "agy": {"kind": "agy", "args": ["--mode", "auto"]},
     },
     "presets": {"default": {"reviewers": ["claude-opus", "codex", "gemini"], "orchestrator": "claude-opus", "fixer": "codex"}},
 }
@@ -68,6 +69,14 @@ def make_run(root: Path, repo: Path, layout="tabs", reviewers=("claude-opus", "c
     st.set("orchestrator", {"name": "hrtest-orch", "profile": "claude-opus", "kind": "claude", "tab": "w1:t1", "pane": "w1:p1"})
     st.set_phase("reviewing")
     return run_dir
+
+
+def write_agy_state(run_dir: Path, agent: str, **fields) -> None:
+    """The state file as the sensor writes it: idle and nothing pending unless <fields> say otherwise."""
+    path = agy.state_path(run_dir, agent)
+    path.parent.mkdir(exist_ok=True)
+    state = {"agent_state": "idle", "confirm": False, "tasks": 0, "pending_input": 0, "subagents": 0, **fields}
+    path.write_text(json.dumps(state))
 
 
 class RunnerBase(unittest.TestCase):
