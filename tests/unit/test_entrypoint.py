@@ -1,10 +1,13 @@
 import importlib.machinery
 import importlib.util
 import io
+import json
 import subprocess
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stderr
+from pathlib import Path
 from unittest import mock
 
 from herdr_review import PACKAGE_ROOT, __version__
@@ -58,6 +61,15 @@ class EntryPointTest(unittest.TestCase):
         self.assertIn("Requirements", message)
         self.assertEqual(code, 1)
         self.assertEqual(err.getvalue().splitlines(), [message])
+
+    def test_the_sensor_runs_without_pyyaml(self):
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d) / "a.state.json"
+            with mock.patch.object(sys, "argv", ["herdr-review", "sensor", str(state)]), \
+                    mock.patch.dict(sys.modules, {"yaml": None}), \
+                    mock.patch.object(sys, "stdin", io.StringIO('{"agent_state": "idle"}')):
+                self.assertEqual(self.entry.run(), 0)
+            self.assertEqual(json.loads(state.read_text())["agent_state"], "idle")
 
 
 if __name__ == "__main__":

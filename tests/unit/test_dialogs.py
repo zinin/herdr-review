@@ -1,6 +1,6 @@
 import unittest
 
-from herdr_review.dialogs import ADD_DIR_REFUSAL, MCP_REFUSAL, DialogOutcome, codex_session_ready, codex_update_complete, codex_update_running, codex_update_started, grok_background, mcp_check, recognize, resolve_startup_dialog
+from herdr_review.dialogs import ADD_DIR_REFUSAL, AGY_TRUST_REFUSAL, MCP_REFUSAL, MCP_UNCHECKED, DialogOutcome, codex_session_ready, codex_update_complete, codex_update_running, codex_update_started, grok_background, mcp_check, recognize, resolve_startup_dialog
 from tests.unit.fakeherdr import FakeHerdr
 
 CLAUDE_TRUST_ON_NO = "Quick safety check … ❯ No, exit\n  Yes, I trust this folder\nEnter to confirm · Esc to cancel\n"
@@ -77,6 +77,11 @@ MCP_MANY = (
 CODEX_TRUST_ON_TRUST = "Trust this folder? Codex can read, edit, and run files here.\n› 1. Trust and continue\n  2. Quit\n  enter continue · esc quit\n"
 CODEX_TRUST_ON_QUIT = "Trust this folder? Codex can read, edit, and run files here.\n  1. Trust and continue\n› 2. Quit\n"
 GROK_TRUST = "Do you trust the contents of this directory?\n  Yes, proceed   y\n  No, quit   n\n"
+AGY_TRUST_SCREEN = (
+    "Accessing workspace:\n\n/home/u/app\n\nDo you trust the contents of this project?\n\n"
+    "Antigravity CLI requires permission to read, edit, and execute files here.\n\n"
+    "> Yes, I trust this folder\n  No, exit\n\n  ↑/↓ Navigate · enter Confirm\n"
+)
 CLAUDE_IDLE = "❯ \n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
 # Grok 1.0.50 in run hrlwi8: the bottom of the screen, below the transcript.
 GROK_INPUT = (
@@ -493,6 +498,27 @@ class GrokBackgroundTest(unittest.TestCase):
                   "\n" + GROK_INPUT)
         self.assertEqual(grok_background(screen), "1 command still running")
 
+
+class AgyTrustTest(unittest.TestCase):
+    def test_agys_trust_dialog_is_agys_and_gets_no_key(self):
+        self.assertEqual(recognize(AGY_TRUST_SCREEN), ("agy-trust", None))
+        herdr = FakeHerdr()
+        herdr.screens["a"] = AGY_TRUST_SCREEN
+        out = resolve_startup_dialog(herdr, "a")
+        self.assertEqual((out.resolved, out.refusal), (False, AGY_TRUST_REFUSAL))
+        self.assertEqual(herdr.calls_named("agent_send_keys"), [])
+
+    def test_the_unchecked_screen_reason_covers_agy_too(self):
+        herdr = FakeHerdr()
+        herdr.reads["a"] = [None, None]
+        self.assertFalse(mcp_check(herdr, "a").resolved)
+        self.assertIn("agy", MCP_UNCHECKED)
+
+    def test_agys_trust_dialog_after_a_start_herdr_called_ready_is_refused_too(self):
+        herdr = FakeHerdr()
+        herdr.screens["a"] = AGY_TRUST_SCREEN
+        self.assertEqual(mcp_check(herdr, "a").refusal, AGY_TRUST_REFUSAL)
+        self.assertIn("settings.json", AGY_TRUST_REFUSAL)
 
 if __name__ == "__main__":
     unittest.main()

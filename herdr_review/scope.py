@@ -95,16 +95,30 @@ def exclusive_rules(runner: Path | str) -> str:
     return render_file(PROMPTS_DIR / "exclusive.md", {"RUNNER": str(runner)}).strip()
 
 
-def fixer_skeleton(kind: str, scope: str, run_dir: Path | str, runner: Path | str = RUNNER_PATH) -> str:
+def kind_rules(kind: str, role: str, runner: Path | str) -> str:
+    """What an agent of <kind> reads in its prompt beyond the rules every agent reads: for agy, its sandbox, its
+    background tasks and CLAUDE.md. <role> is "reviewer", "fixer" or "orchestrator"; only the fixer is told to run
+    `git add` and `git commit` outside the sandbox, which a reviewer never runs. "" for other kinds; otherwise the block
+    after a blank line, so a template ends a paragraph with it."""
+    if kind != "agy":
+        return ""
+    if role == "orchestrator":
+        return "\n\n" + render_file(PROMPTS_DIR / "agy-orchestrator.md", {"RUNNER": str(runner)}).strip()
+    git = ", `git add`, `git commit`" if role == "fixer" else ""
+    return "\n\n" + render_file(PROMPTS_DIR / "agy.md", {"RUNNER": str(runner), "GIT_COMMANDS": git}).strip()
+
+
+def fixer_skeleton(kind: str, scope: str, run_dir: Path | str, runner: Path | str = RUNNER_PATH, agent_kind: str = "") -> str:
     """The fixer's task skeleton, `auto` or `decision`, with the commit rules of <scope> and the heavy-command
     rules of <runner>; the commit, whose hooks may build or test, goes through <runner>'s build queue too. In scope
     `worktree` the change is uncommitted work and the fixer commits nothing: the rule reaches it in the skeleton
-    itself, not through the orchestrator's memory."""
+    itself, not through the orchestrator's memory. A fixer of <agent_kind> agy reads its rules there too."""
     values = {"RUN_DIR": str(run_dir)}
     rules = f"fixer-commit-{kind}.md" if scope == "commits" else "fixer-commit-none.md"
     return render_file(PROMPTS_DIR / f"fixer-{kind}.md", {
         **values, "COMMIT_RULES": render_file(PROMPTS_DIR / rules, {**values, "RUNNER": str(runner)}).strip(),
         "EXCLUSIVE_RULES": exclusive_rules(runner),
+        "KIND_RULES": kind_rules(agent_kind, "fixer", runner),
     })
 
 

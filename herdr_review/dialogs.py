@@ -30,13 +30,22 @@ ADD_DIR_REFUSAL = (
     'agent, and a profile with its own --settings grants it there with "permissions": {"additionalDirectories": '
     '["<runs_dir>"]}. For another directory start `claude` in it once and accept the trust prompt.'
 )
-REFUSALS = {"claude-mcp": MCP_REFUSAL, "claude-add-dir": ADD_DIR_REFUSAL}     # the dialogs the runner never answers
 # After a successful start nobody has seen a screen herdr could not read: a prompt typed there could answer
-# that dialog, so none is sent.
+# a dialog the runner never answers (REFUSALS), so none is sent.
 MCP_UNCHECKED = (
-    "herdr could not read the screen to check for Claude Code's MCP approval dialog or its dialog for a directory "
-    "passed with --add-dir; no prompt was sent"
+    "herdr could not read the screen to check for a dialog that is never answered (Claude Code's MCP approval or "
+    "its dialog for a directory passed with --add-dir, agy's trust); no prompt was sent"
 )
+# agy: "Do you trust the contents of this project?" — the run's session settings trust the repository (agy.py), so
+# the dialog means they did not apply. agy saves the answer into the user's settings.json: the runner never gives it.
+AGY_TRUST = re.compile(r"do you trust the contents of this project", re.IGNORECASE)
+AGY_TRUST_REFUSAL = (
+    "agy asks to trust this folder although the run's session settings trust it; herdr-review does not answer, "
+    "since agy saves the answer into ~/.gemini/antigravity-cli/settings.json. Check the agy version, or trust the "
+    "folder once by hand (run agy there)."
+)
+# The dialogs the runner recognises and never answers.
+REFUSALS = {"claude-mcp": MCP_REFUSAL, "claude-add-dir": ADD_DIR_REFUSAL, "agy-trust": AGY_TRUST_REFUSAL}
 # Claude Code: "❯ No, exit" / "Yes, I trust this folder" — the cursor starts on "No, exit".
 CLAUDE_CURSOR = "❯"
 CLAUDE_TRUST = re.compile(r"yes,\s*i trust", re.IGNORECASE)
@@ -150,6 +159,8 @@ def recognize(screen: str) -> tuple[str, tuple[str, ...] | None] | None:
         return "claude-mcp", None
     if ADD_DIR_DIALOG.search(flat):
         return "claude-add-dir", None
+    if AGY_TRUST.search(flat):      # before Claude Code's: agy's dialog says "Yes, I trust this folder" too
+        return "agy-trust", None
     if CLAUDE_TRUST.search(flat):
         return "claude-trust", _cursor_keys(screen, CLAUDE_CURSOR, CLAUDE_TRUST, CLAUDE_NO, "down")
     if CODEX_TRUST.search(flat):
@@ -169,7 +180,7 @@ def mcp_check(herdr, name: str) -> DialogOutcome:
     resolved when the screen was read without one, refused with its reason when one is there. A failed read is
     tried once more; when that one fails too, nothing was checked: neither resolved nor refused.
 
-    herdr 0.9.0 takes that dialog with several servers for an idle agent, so `agent start` succeeds
+    herdr 0.9.0 takes the MCP dialog with several servers for an idle agent, so `agent start` succeeds
     while it is up. Codex's startup update screen is reported too. No dialog is answered here: herdr
     judged the agent ready, and answering a trust dialog's lingering text could type into a live input."""
     screen = _screen(herdr, name)
@@ -207,8 +218,8 @@ def _settle(herdr, name: str) -> tuple[tuple[str, tuple[str, ...] | None] | None
 
 
 def resolve_startup_dialog(herdr, name: str) -> DialogOutcome:
-    """Answer the trust dialogs of Claude Code, Codex and Grok; refuse Claude Code's MCP approval dialog and its
-    dialog for a directory given with --add-dir.
+    """Answer the trust dialogs of Claude Code, Codex and Grok; refuse Claude Code's MCP approval dialog, its dialog
+    for a directory given with --add-dir, and agy's trust dialog.
 
     Each dialog is answered at most once: seen again on any later look, it is stale text or stuck, and a
     second key could pick "No, exit" or "Quit" or land in a live input. The agent is resolved only when

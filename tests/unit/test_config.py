@@ -169,6 +169,9 @@ class ParseConfigTest(unittest.TestCase):
         self.assertEqual(cfg.profiles["mimo"].kind, "opencode")
         self.assertEqual(json.loads(cfg.profiles["mimo"].env["OPENCODE_CONFIG_CONTENT"]), {"model": "xiaomi-token-plan-sgp/mimo-v2.6-pro"})
         self.assertNotIn("mimo", cfg.presets["default"].reviewers)
+        self.assertEqual((cfg.profiles["agy"].kind, cfg.profiles["agy"].args),
+                         ("agy", ["--model", "gemini-4-neon-high", "--mode", "auto"]))
+        self.assertNotIn("agy", cfg.presets["default"].reviewers)
 
 
 class IsSecretishTest(unittest.TestCase):

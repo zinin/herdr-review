@@ -376,3 +376,34 @@ EOF
   grep -q "tab create --workspace w1 --cwd $REPO --label rv-.*: mimo --env HERDR_REVIEW_RUN=$RUN --env GIT_OPTIONAL_LOCKS=0 --env OPENCODE_CONFIG=$RUN/opencode.json --env OPENCODE_DISABLE_PROJECT_CONFIG=1 --env OPENCODE_CONFIG_CONTENT=.* --env HERDR_REVIEW_AGENT=hr.*-mimo --no-focus" "$FAKE_HERDR_LOG"
   grep -q 'agent start hr.*-mimo --kind opencode --pane w1:p3 --timeout 300000 -- --standalone$' "$FAKE_HERDR_LOG"
 }
+
+@test "run: an agy reviewer starts with session settings, and its dialog blocks it" {
+  printf '#!/bin/sh\nexit 0\n' > "$TMP/bin/agy"; chmod +x "$TMP/bin/agy"
+  mkdir -p "$HOME/.gemini/antigravity-cli"
+  echo '{"statusLine": {"type": "command", "command": "echo mine"}}' > "$HOME/.gemini/antigravity-cli/settings.json"
+  cat > "$XDG_CONFIG_HOME/herdr-review/config.yaml" <<EOF
+profiles:
+  claude-opus: {kind: claude, args: [--model, opus]}
+  agy-rv: {kind: agy, args: [--mode, auto]}
+presets:
+  default: {reviewers: [agy-rv], orchestrator: claude-opus, fixer: claude-opus}
+settings: {runs_dir: $TMP/runs, checkin_sec: 1}
+EOF
+  chmod 600 "$XDG_CONFIG_HOME/herdr-review/config.yaml"
+  run "$HR" launch --json
+  [ "$status" -eq 0 ]
+  RUN="$(run_dir_of)"; export HERDR_REVIEW_RUN="$RUN"
+  N="$(agent_name "$RUN" 0)"
+  settings="$RUN/agy/$N.settings.json"
+  json_has "$(cat "$settings")" "'$(cd "$REPO" && pwd -P)' in d['trustedWorkspaces'] and d['statusLine']['command'].endswith(\"--chain 'echo mine'\")"
+  run "$HR" run start-reviewers
+  [ "$status" -eq 0 ]
+  grep -q "agent start $N --kind agy --pane w1:p3 --timeout 300000 -- --settings $settings --add-dir $RUN --mode auto\$" "$FAKE_HERDR_LOG"
+  cmd="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["statusLine"]["command"])' "$settings")"
+  out="$(echo '{"agent_state": "tool_use", "tool_confirmation_pending": true}' | sh -c "$cmd")"
+  [ "$out" = "mine" ]
+  echo "{\"agent_get\": {\"$N\": [\"done\"]}}" > "$FAKE_HERDR_SCENARIO"
+  run "$HR" run wait
+  [ "$status" -eq 0 ]
+  json_has "$output" "d['agents']['$N']['state']=='blocked' and d['agents']['$N']['reason']=='agy waits for a confirmation'"
+}

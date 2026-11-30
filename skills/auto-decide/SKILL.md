@@ -44,6 +44,11 @@ it was already automatic.
 
 ## 4. Tell the orchestrator — do not skip this
 
+When step 3's JSON carries `"orchestrator_confirm": true`, do not run the command below: the orchestrator (agy)
+waits on a confirmation dialog in its tab, and a typed message could approve it. Tell the user «режим переключён;
+оркестратор ждёт подтверждения в своей вкладке — ответьте там, новый режим он увидит на следующем вызове runner»,
+and go to step 5.
+
 The orchestrator does not poll its run state. When it is waiting for an answer it has ended its
 turn, so nothing happens until something writes into its pane:
 

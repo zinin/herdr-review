@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from herdr_review import PROMPTS_DIR
+from herdr_review import PROMPTS_DIR, agy
 from herdr_review.config import parse_config
 from herdr_review.dialogs import ADD_DIR_REFUSAL, MCP_REFUSAL, MCP_UNCHECKED
 from herdr_review.herdr import HerdrResult
@@ -23,6 +23,7 @@ RAW = {
         "gemini": {"kind": "gemini", "args": ["--yolo"]},
         "grok": {"kind": "grok", "args": ["-m", "grok-4.6"]},
         "mimo": {"kind": "opencode", "env": {"OPENCODE_CONFIG_CONTENT": MIMO_CONFIG}},
+        "agy": {"kind": "agy", "args": ["--mode", "auto"]},
     },
     "presets": {"default": {"reviewers": ["claude-opus", "codex", "gemini"], "orchestrator": "claude-opus", "fixer": "codex"}},
 }
@@ -70,6 +71,14 @@ def make_run(root: Path, repo: Path, layout="tabs", reviewers=("claude-opus", "c
     return run_dir
 
 
+def write_agy_state(run_dir: Path, agent: str, **fields) -> None:
+    """The state file as the sensor writes it: idle and nothing pending unless <fields> say otherwise."""
+    path = agy.state_path(run_dir, agent)
+    path.parent.mkdir(exist_ok=True)
+    state = {"agent_state": "idle", "confirm": False, "tasks": 0, "pending_input": 0, "subagents": 0, **fields}
+    path.write_text(json.dumps(state))
+
+
 class RunnerBase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -113,6 +122,15 @@ class StartReviewersTest(RunnerBase):
         self.assertEqual((a["role"], a["profile"], a["tab"], a["pane"], a["prompted"], a["retries"]), ("reviewer", "codex", "w1:t3", "w1:p3", True, 0))
         self.assertEqual(a["result_file"], str(run_dir / "reviews" / "codex.md"))
         self.assertNotIn("s3cret", (run_dir / "runner.log").read_text())
+
+    def test_an_agy_reviewer_waiting_for_a_confirmation_gets_no_review_prompt(self):
+        # herdr does not see agy's file dialog and would type the review prompt into it
+        run_dir = make_run(self.root, self.repo, reviewers=("agy",))
+        write_agy_state(run_dir, "hrtest-agy", confirm=True)
+        out = self.runner(run_dir).start_reviewers()
+        self.assertEqual([c for c in self.herdr.calls_named("agent_prompt") if c[1] == "hrtest-agy"], [])
+        a = out["agents"]["hrtest-agy"]
+        self.assertEqual((a["state"], a["reason"]), ("blocked", "agy waits for a confirmation"))
 
     def test_an_untracked_file_nobody_can_read_does_not_stop_the_start(self):
         locked = self.repo / "secret.txt"                   # like a root-owned 0600 file from a Docker bind mount

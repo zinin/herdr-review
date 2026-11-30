@@ -12,14 +12,16 @@ from herdr_review import PROMPTS_DIR
 from herdr_review.gitutil import UntrackedFile
 from herdr_review.render import placeholders, render_file
 from herdr_review.runner import DRIFT_GONE
-from herdr_review.scope import exclusive_rules, fixer_skeleton, reviewer_steps
+from herdr_review.scope import exclusive_rules, fixer_skeleton, kind_rules, reviewer_steps
 
 NO_COMMIT = "Commit nothing. The change under review is uncommitted work"
 EXPECTED = {
     "terminal.md": {"FILE"},
-    "reviewer.md": {"DESCRIPTION", "PLAN_REFERENCE", "REPO", "BASE_REF", "MERGE_BASE", "RESULT_PATH", "REVIEWER", "SCOPE_STEPS", "SCRATCH_DIR", "EXCLUSIVE_RULES"},
-    "fixer-auto.md": {"RUN_DIR", "COMMIT_RULES", "EXCLUSIVE_RULES"},
-    "fixer-decision.md": {"RUN_DIR", "COMMIT_RULES", "EXCLUSIVE_RULES"},
+    "reviewer.md": {"DESCRIPTION", "PLAN_REFERENCE", "REPO", "BASE_REF", "MERGE_BASE", "RESULT_PATH", "REVIEWER", "SCOPE_STEPS", "SCRATCH_DIR", "EXCLUSIVE_RULES", "KIND_RULES"},
+    "fixer-auto.md": {"RUN_DIR", "COMMIT_RULES", "EXCLUSIVE_RULES", "KIND_RULES"},
+    "fixer-decision.md": {"RUN_DIR", "COMMIT_RULES", "EXCLUSIVE_RULES", "KIND_RULES"},
+    "agy.md": {"RUNNER", "GIT_COMMANDS"},
+    "agy-orchestrator.md": {"RUNNER"},
     "exclusive.md": {"RUNNER"},
     "fixer-commit-auto.md": {"RUN_DIR", "RUNNER"},
     "fixer-commit-decision.md": {"RUN_DIR", "RUNNER"},
@@ -29,7 +31,7 @@ EXPECTED = {
     "orchestrator.md": {
         "RUN_DIR", "RUNNER", "RUN_ID", "REPO", "BRANCH", "BASE_REF", "MERGE_BASE", "REVIEWERS", "ORCH_NAME",
         "FIXER_NAME", "FIXER_PROFILE", "AUTODECIDE", "LAYOUT", "CHECKIN_SEC", "DESCRIPTION", "PLAN_REFERENCE",
-        "FIXER_AUTO_SKELETON", "FIXER_DECISION_SKELETON", "START_HEAD", "SCOPE", "UNCOMMITTED_COUNT",
+        "FIXER_AUTO_SKELETON", "FIXER_DECISION_SKELETON", "START_HEAD", "SCOPE", "UNCOMMITTED_COUNT", "KIND_RULES",
     },
 }
 
@@ -499,6 +501,92 @@ HOSTILE_GIT_CONFIG = (
     "[diff]\n\texternal = echo external diff\n\tnoprefix = true\n"
     "[apply]\n\twhitespace = error\n"
 )
+
+
+class AgyRulesTest(unittest.TestCase):
+    def test_other_kinds_get_no_block(self):
+        for kind in ("claude", "codex", "grok", "gemini", "opencode"):
+            for role in ("reviewer", "fixer", "orchestrator"):
+                self.assertEqual(kind_rules(kind, role, "/r/herdr-review"), "")
+
+    def test_the_workers_block(self):
+        for role in ("reviewer", "fixer"):
+            with self.subTest(role=role):
+                text = kind_rules("agy", role, "/opt/hr/bin/herdr-review")
+                self.assertTrue(text.startswith("\n\n## Antigravity CLI\n"))
+                for phrase in ('set `BypassSandbox` to true for `"/opt/hr/bin/herdr-review" exclusive …`',
+                               "Set no timer to poll it.", "reply DONE only after every command you started has ended",
+                               "read the repository's `CLAUDE.md` files", "`.claude/rules/`"):
+                    self.assertIn(phrase, text)
+                self.assertNotIn("{", text)
+
+    def test_only_the_fixer_is_told_to_stage_and_commit_outside_the_sandbox(self):
+        # a reviewer never runs `git add` or `git commit` (reviewer.md), and the sandbox's read-only `.git` backs that up
+        reviewer = kind_rules("agy", "reviewer", "/opt/hr/bin/herdr-review")
+        fixer = kind_rules("agy", "fixer", "/opt/hr/bin/herdr-review")
+        self.assertIn('set `BypassSandbox` to true for `"/opt/hr/bin/herdr-review" exclusive …`, and any command', reviewer)
+        self.assertNotIn("git add", reviewer)
+        self.assertNotIn("git commit", reviewer)
+        self.assertIn('set `BypassSandbox` to true for `"/opt/hr/bin/herdr-review" exclusive …`, `git add`, `git commit`,'
+                      ' and any command', fixer)
+
+    def test_the_orchestrators_block(self):
+        text = kind_rules("agy", "orchestrator", "/opt/hr/bin/herdr-review")
+        for phrase in ('Run every `"/opt/hr/bin/herdr-review" …` and `herdr …` command with `BypassSandbox` set to true.',
+                       'Any `"/opt/hr/bin/herdr-review" …` command may move to the background: `run wait` always does,'
+                       " and `run start-reviewers`, `run start-fixer`, `run collect` or `run prompt` may when they take"
+                       " longer. Then end your turn: you are woken when it ends.",
+                       'start no other `"/opt/hr/bin/herdr-review" …` command while one runs in the background'):
+            self.assertIn(phrase, text)
+
+    def test_the_orchestrator_runs_its_commands_as_written(self):
+        # agy's docs: a redirection or a command or process substitution turns off prefix matching for the whole
+        # command line, so the session's allow rules no longer match it
+        text = kind_rules("agy", "orchestrator", "/opt/hr/bin/herdr-review")
+        self.assertIn("Run them as written: no redirection (`2>&1`, `>`, `<`), no `$(…)`, backticks or `<(…)` — they"
+                      " turn off agy's prefix rules, and auto mode would then ask with nobody to answer.", text)
+
+    def test_the_orchestrator_does_not_stop_after_a_message_or_a_sandboxed_failure(self):
+        # Seen live: an agy orchestrator printed its Phase 3 table, called nothing, and the run stopped there.
+        text = kind_rules("agy", "orchestrator", "/opt/hr/bin/herdr-review")
+        for phrase in ("A reply without a tool call ends your turn",
+                       'Until Phase 6 is done, end your turn only while a `"/opt/hr/bin/herdr-review" …` command runs in'
+                       " the background or when a question waits for the user",
+                       "Print the Phase 3 table and call the next command in the same reply",
+                       "command that failed without `BypassSandbox` proves nothing"):
+            self.assertIn(phrase, text)
+
+    def test_only_an_agy_fixers_skeleton_carries_the_block(self):
+        args = ("auto", "commits", "/run", "/opt/hr/bin/herdr-review")
+        self.assertIn("## Antigravity CLI", fixer_skeleton(*args, agent_kind="agy"))
+        self.assertIn("`git add`, `git commit`, and any command", fixer_skeleton(*args, agent_kind="agy"))
+        self.assertEqual(fixer_skeleton(*args), fixer_skeleton(*args, agent_kind="codex"))
+        self.assertNotIn("Antigravity", fixer_skeleton(*args))
+
+    def test_the_orchestrator_knows_a_held_prompt_was_not_sent(self):
+        # `run prompt` sends nothing while an agy agent waits on a dialog: the fixer would never get its task
+        values = {k: "v" for k in EXPECTED["orchestrator.md"]}
+        text = render_file(PROMPTS_DIR / "orchestrator.md", values)
+        rules = text[text.index("## Ground rules"):text.index("## Phase 1")]
+        self.assertIn("When the JSON of `run prompt` carries `held`, nothing was sent: the agent waits on an agy dialog."
+                      " Handle it as `blocked` in Phase 2, then run the same `run prompt` again — for the fixer, with the"
+                      " same `--file`.", rules)
+
+    def test_the_orchestrator_knows_agys_dialogs(self):
+        values = {k: "v" for k in EXPECTED["orchestrator.md"]}
+        values.update(KIND_RULES="", RUNNER="/opt/hr/bin/herdr-review", RUN_DIR="/run")
+        text = render_file(PROMPTS_DIR / "orchestrator.md", values)
+        for phrase in (
+            "Antigravity's (agy) dialogs are known by their question and by the key hint that starts `↑/↓ Navigate`",
+            "`Allow creation of this file?`", 'Never choose an "always allow" option',
+            '`"/opt/hr/bin/herdr-review" run fail <name> --reason "agy trust dialog" --run "/run"`',
+            # agy's trust dialog shows "Yes, I trust this folder" too, and confirming it saves the answer into ~/.gemini
+            "a trust dialog of Claude Code, Codex or Grok → confirm it with `herdr agent send-keys <name> …`",
+            "Grok — `y`. agy's trust dialog is never confirmed: see the agy rule below;",
+            "or agy's own background task",
+            "| Choosing an \"always allow\" option in agy's dialog | `enter` on the first option, or move to `No` first. |",
+        ):
+            self.assertIn(phrase, text)
 
 
 def tree_files(top: Path) -> dict[str, tuple[bool, bytes]]:

@@ -2,6 +2,20 @@
 
 All notable changes to herdr-review will be documented here.
 
+## [0.7.0] - 2026-11-30
+
+### Added
+- Agents of kind `agy` (Antigravity CLI) as reviewers, orchestrator and fixer. Each starts with session-only settings
+  that trust the repository and set herdr-review's sensor as its status line (`herdr-review sensor`), which keeps
+  agy's state in `<run_dir>/agy/` and shows the user's own status line; the run directory is added with `--add-dir`.
+  The runner marks an agy agent `blocked` while it waits for a confirmation, which herdr does not always see, and
+  keeps it `working` while its background tasks or subagents run. agy's trust dialog is refused, never answered.
+  The prompts send herdr, runner and git commands outside agy's sandbox and tell agy agents to read `CLAUDE.md`; the
+  orchestrator knows agy's dialogs. `launch`, `run prompt`, `collect` and `auto-decide` never type into an agy dialog
+  while the sensor's state is readable; without it the runner goes by herdr's status, as for other kinds.
+  The orchestrator's session also allows its own `herdr agent read`, `send-keys` and `prompt` commands and the
+  runner's `run` and `status` (never `exclusive`), which auto mode would otherwise ask about with nobody to answer.
+
 ## [0.6.1] - 2026-11-18
 
 ### Fixed

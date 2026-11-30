@@ -3,12 +3,13 @@ import stat
 import subprocess
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from herdr_review import gitutil
+from herdr_review import PACKAGE_ROOT, gitutil
 from herdr_review.herdr import HerdrResult
 from herdr_review.runner import DRIFT_NOTHING_NEW_OR_GONE, Runner, retry_text
 from tests.unit.fakeherdr import FakeHerdr
-from tests.unit.test_runner_start import RunnerBase, git, make_run
+from tests.unit.test_runner_start import RunnerBase, git, make_run, write_agy_state
 from tests.unit.test_runner_wait import LiveWrappers, register_wrapper
 
 GOOD_REVIEW = "### Strengths\nx\n### Critical Issues\nNone.\n### Important Issues\nNone.\n### Minor Issues\nNone.\n### Assessment\n**Ready to merge:** Yes\n"
@@ -636,6 +637,109 @@ class CollectBackgroundTest(RunnerBase):
         self.assertIn(self.n, out["collected"])
         self.assertEqual(out["failed"], {})
 
+
+class AgyPromptTest(RunnerBase):
+    """agy's file dialog is invisible to herdr, which would accept a prompt and type it into the dialog."""
+
+    def setUp(self):
+        super().setUp()
+        self.run_dir = make_run(self.root, self.repo, reviewers=("agy",), fixer="agy")
+        self.r = self.runner(self.run_dir)
+        self.r.start_reviewers()
+        self.n = "hrtest-agy"
+
+    def prompts(self, name: str = "hrtest-agy") -> int:
+        return len([c for c in self.herdr.calls_named("agent_prompt") if c[1] == name])
+
+    def test_run_prompt_types_nothing_into_a_dialog(self):
+        write_agy_state(self.run_dir, self.n, confirm=True)
+        before = self.prompts()
+        out = self.r.prompt(self.n, retry=True)
+        self.assertEqual((out["state"], out["reason"]), ("blocked", "agy waits for a confirmation"))
+        self.assertEqual(self.prompts(), before)
+        self.assertEqual(int(self.r.status.agent(self.n).get("retries", 0)), 0)
+
+    def test_an_answered_dialog_leaves_no_reason_after_a_prompt(self):
+        write_agy_state(self.run_dir, self.n, confirm=True)
+        self.r.prompt(self.n)                                    # held: blocked, with the reason
+        write_agy_state(self.run_dir, self.n)                    # the orchestrator answered the dialog
+        out = self.r.prompt(self.n)
+        self.assertEqual((out["state"], out["reason"]), ("working", None))
+
+    def test_a_held_revival_of_a_finished_agent_says_so(self):
+        self.r.fail(self.n, "stuck")
+        write_agy_state(self.run_dir, self.n, confirm=True)
+        before = self.prompts()
+        out = self.r.prompt(self.n)
+        self.assertEqual((out["state"], out.get("held"), self.prompts()),
+                         ("failed", "agy waits for a confirmation", before))
+
+    def test_the_fixers_task_waits_while_a_dialog_is_up(self):
+        self.r.start_fixer()
+        task = self.run_dir / "fix-auto.md"
+        task.write_text("fix\n")
+        write_agy_state(self.run_dir, "hrtest-fixer", confirm=True)
+        self.assertEqual(self.r.prompt("hrtest-fixer", file=str(task))["state"], "blocked")
+        self.assertEqual(self.prompts("hrtest-fixer"), 0)
+
+    def test_a_dialog_that_appears_after_collects_look_gets_no_reprompt(self):
+        self.r.status.set_agent_state(self.n, "done")
+        self.herdr.agent_status[self.n] = ["done"]
+        write_agy_state(self.run_dir, self.n)                 # idle at collect's look
+        look, before = self.r._observe, self.prompts()
+
+        def observe(name):
+            result = look(name)
+            write_agy_state(self.run_dir, name, confirm=True)  # the dialog comes up right after
+            return result
+
+        with mock.patch.object(self.r, "_observe", observe):
+            out = self.r.collect()
+        self.assertIn(self.n, out["pending"])
+        self.assertEqual(self.prompts(), before)
+        a = self.r.status.agent(self.n)
+        self.assertEqual((a["state"], int(a.get("collect_retries", 0))), ("blocked", 0))
+
+    def test_collect_neither_reprompts_nor_fails_a_busy_agy_reviewer(self):
+        self.r.status.set_agent_state(self.n, "idle")
+        self.r.status.agent(self.n)["collect_retries"] = 1     # a second miss would fail it
+        self.r.status.mark_agent(self.n)
+        self.r.status.save()
+        self.herdr.agent_status[self.n] = ["done"]
+        write_agy_state(self.run_dir, self.n, tasks=1)
+        out = self.r.collect()
+        self.assertIn(self.n, out["pending"])
+        self.assertEqual(out["failed"], {})
+        self.assertEqual(self.r.status.agent(self.n)["state"], "working")
+
+    def test_a_review_written_while_agys_tasks_run_is_not_collected_yet(self):
+        (self.run_dir / "reviews" / "agy.md").write_text(GOOD_REVIEW)
+        self.r.status.set_agent_state(self.n, "done")
+        self.herdr.agent_status[self.n] = ["done"]
+        write_agy_state(self.run_dir, self.n, tasks=1)
+        out = self.r.collect()
+        self.assertEqual((self.n in out["pending"], self.n in out["collected"]), (True, False))
+
+    def agy_orchestrator(self):
+        self.r.status.set("orchestrator", {"name": "hrtest-orch", "profile": "agy", "kind": "agy",
+                                           "tab": "w1:t1", "pane": "w1:p1"})
+        self.r.status.save()
+
+    def test_autodecide_reports_an_agy_orchestrator_waiting_for_a_confirmation(self):
+        self.agy_orchestrator()
+        write_agy_state(self.run_dir, "hrtest-orch", confirm=True)
+        out = self.r.autodecide()
+        self.assertEqual((out["autodecide"], out.get("orchestrator_confirm")), (True, True))
+        write_agy_state(self.run_dir, "hrtest-orch")
+        self.assertNotIn("orchestrator_confirm", self.r.autodecide())
+
+    def test_autodecide_says_nothing_of_a_claude_orchestrator(self):
+        write_agy_state(self.run_dir, "hrtest-orch", confirm=True)
+        self.assertNotIn("orchestrator_confirm", self.r.autodecide())
+
+    def test_the_auto_decide_skill_does_not_type_into_an_agy_dialog(self):
+        text = (PACKAGE_ROOT / "skills" / "auto-decide" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn('`"orchestrator_confirm": true`', text)
 
 if __name__ == "__main__":
     unittest.main()
