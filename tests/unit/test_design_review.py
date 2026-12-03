@@ -650,25 +650,26 @@ class DesignReviewTest(unittest.TestCase):
         self.assertTrue(run_meta["is_git"])
         self.assertFalse(run_meta["has_head"])
         self.assertEqual(run_meta["branch"], "main")
-        self.assertEqual(run_meta["uncommitted"], [])
+        self.assertEqual(run_meta["uncommitted"], ["?? design.md"])
 
         wf = self.make_workflow(run_dir)
-        with mock.patch("herdr_review.pool.gitutil.tree_hash", side_effect=AssertionError("must not call tree_hash on unborn HEAD")):
-            wf.start_reviewers()
-            st = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
-            self.assertIsNone(st["tree_hash_before"])
+        wf.start_reviewers()
+        st = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+        self.assertTrue(st["tree_hash_before"])
 
-            (run_dir / "reviews" / "codex.md").write_text(VALID_DESIGN_REVIEW, encoding="utf-8")
-            self.herdr.agent_status["drub01-codex"] = ["done"]
-            wf.wait()
-            col = wf.collect()
-            self.assertEqual(col["collected"], ["drub01-codex"])
-            self.assertFalse(col["drift"])
-            self.assertEqual(col["drift_status"], "")
+        # Modifying the uncommitted draft between start and collect triggers drift detection.
+        design.write_text("# Rewritten Fresh Repo Design\n", encoding="utf-8")
+        (run_dir / "reviews" / "codex.md").write_text(VALID_DESIGN_REVIEW, encoding="utf-8")
+        self.herdr.agent_status["drub01-codex"] = ["done"]
+        wf.wait()
+        col = wf.collect()
+        self.assertEqual(col["collected"], ["drub01-codex"])
+        self.assertTrue(col["drift"])
+        self.assertTrue(col["drift_status"])
 
-            fin = wf.finish()
-            self.assertEqual(fin["phase"], "finished")
-            self.assertEqual(fin["reviews"], 1)
+        fin = wf.finish()
+        self.assertEqual(fin["phase"], "finished")
+        self.assertEqual(fin["reviews"], 1)
 
 
 if __name__ == "__main__":

@@ -1,3 +1,4 @@
+import hashlib
 import os
 import shutil
 import subprocess
@@ -237,6 +238,45 @@ class GitUtilTest(unittest.TestCase):
         (self.repo / "a.txt").write_text("committed\n")
         git(self.repo, "commit", "-q", "-am", "reviewer commit")
         self.assertNotEqual(gitutil.tree_hash(self.repo), h0)
+
+    def test_tree_hash_works_without_head_and_keeps_formula_with_commits(self):
+        # Repository with commits: exact byte-for-byte match with the original formula.
+        (self.repo / "note.txt").write_text("draft\n")
+        expected = hashlib.sha256(
+            (
+                gitutil.head_commit(self.repo) + "\n"
+                + gitutil._out(self.repo, "status", "--porcelain", "--untracked-files=all") + "\n"
+                + gitutil._out(self.repo, "diff-index", "-p", "--no-ext-diff", "--no-textconv", "HEAD") + "\n"
+                + gitutil._untracked_meta(self.repo, gitutil._untracked(self.repo))
+            ).encode("utf-8", "surrogateescape")
+        ).hexdigest()
+        self.assertEqual(gitutil.tree_hash(self.repo), expected)
+
+        # Fresh repository with no commits (unborn HEAD): detects add, edit, delete, and staged edits.
+        unborn = Path(self.tmp.name) / "unborn-tree"
+        unborn.mkdir()
+        git(unborn, "init", "-q", "-b", "main")
+        h_empty = gitutil.tree_hash(unborn)
+        self.assertEqual(len(h_empty), 64)
+
+        draft = unborn / "draft.md"
+        draft.write_text("v1\n")
+        h_added = gitutil.tree_hash(unborn)
+        self.assertNotEqual(h_added, h_empty)
+
+        draft.write_text("v2\n")
+        h_edited = gitutil.tree_hash(unborn)
+        self.assertNotEqual(h_edited, h_added)
+
+        draft.unlink()
+        self.assertEqual(gitutil.tree_hash(unborn), h_empty)
+
+        draft.write_text("staged v1\n")
+        git(unborn, "add", "draft.md")
+        h_staged = gitutil.tree_hash(unborn)
+        self.assertNotEqual(h_staged, h_empty)
+        draft.write_text("staged v2\n")
+        self.assertNotEqual(gitutil.tree_hash(unborn), h_staged)
 
     def short(self, rev: str = "HEAD") -> str:
         return subprocess.run(["git", "-C", str(self.repo), "rev-parse", "--short", rev], capture_output=True, text=True, check=True).stdout.strip()

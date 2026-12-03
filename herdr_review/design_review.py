@@ -183,12 +183,8 @@ def prepare_design_review(
     if is_git:
         try:
             has_head = gitutil.ref_exists(workdir, "HEAD")
-            if has_head:
-                branch = gitutil.current_branch(workdir)
-                uncommitted = gitutil.status_lines(workdir)
-            else:
-                branch = gitutil.unborn_branch(workdir)
-                uncommitted = []
+            branch = gitutil.current_branch(workdir) if has_head else gitutil.unborn_branch(workdir)
+            uncommitted = gitutil.status_lines(workdir)
         except gitutil.GitError as e:
             raise DesignReviewError(str(e)) from e
 
@@ -360,7 +356,7 @@ class DesignReviewWorkflow(AgentPool):
     """Design/plan review workflow facade over the shared AgentPool engine."""
 
     def _track_drift(self) -> bool:
-        return bool(self.run.get("is_git")) and bool(self.run.get("has_head", True))
+        return bool(self.run.get("is_git"))
 
     def start_reviewers(self) -> dict:
         return self.start_reviewers_pool(
