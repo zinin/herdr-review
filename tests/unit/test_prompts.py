@@ -10,9 +10,18 @@ from pathlib import Path
 
 from herdr_review import PROMPTS_DIR
 from herdr_review.gitutil import UntrackedFile
+from herdr_review.pool import check_review_file
 from herdr_review.render import placeholders, render_file
 from herdr_review.runner import DRIFT_GONE
-from herdr_review.scope import exclusive_rules, fixer_skeleton, kind_rules, reviewer_steps
+from herdr_review.scope import (
+    design_workspace_rules,
+    exclusive_rules,
+    fixer_skeleton,
+    kind_rules,
+    orchestrator_fixer_dialog_rule,
+    reviewer_steps,
+    supervision_rules,
+)
 
 NO_COMMIT = "Commit nothing. The change under review is uncommitted work"
 EXPECTED = {
@@ -22,22 +31,53 @@ EXPECTED = {
     "fixer-decision.md": {"RUN_DIR", "COMMIT_RULES", "EXCLUSIVE_RULES", "KIND_RULES"},
     "agy.md": {"RUNNER", "GIT_COMMANDS"},
     "agy-orchestrator.md": {"RUNNER"},
+    "agy-delegate.md": {"RUNNER"},
+    "codex-delegate.md": {"RUNNER"},
     "exclusive.md": {"RUNNER"},
     "fixer-commit-auto.md": {"RUN_DIR", "RUNNER"},
     "fixer-commit-decision.md": {"RUN_DIR", "RUNNER"},
     "fixer-commit-none.md": {"RUN_DIR"},
     "scope-commits.md": {"MERGE_BASE", "UNCOMMITTED"},
     "scope-worktree.md": {"MERGE_BASE", "UNTRACKED"},
+    "supervise-reviewers.md": {"RUNNER", "RUN_DIR", "CHECKIN_SEC", "FIXER_DIALOG_RULE"},
+    "design-reviewer.md": {
+        "WORKDIR", "REVIEWER", "DESIGN_REFERENCE", "PLAN_REFERENCE", "CONTEXT_REFERENCE", "NOTES",
+        "WORKSPACE_RULES", "RESULT_PATH", "SCRATCH_DIR", "EXCLUSIVE_RULES", "KIND_RULES",
+    },
+    "design-caller.md": {
+        "RUN_ID", "RUN_DIR", "RUNNER", "WORKDIR", "IS_GIT", "DOCS_BLOCK", "REVIEWERS",
+        "AUTODECIDE", "CHECKIN_SEC", "SUPERVISION_RULES",
+    },
+    "delegate.md": {
+        "RUN_ID", "RUN_DIR", "RUNNER", "WORKDIR", "BRANCH", "PROFILE", "AGENT_NAME", "MODE",
+        "SKILL_NAME", "SKILL_BARE_NAME", "SUBAGENT_GATE_RULE", "PLAN_CANONICAL", "PLAN_FALLBACK",
+        "DESIGN_REFERENCE", "CONTEXT_REFERENCE", "INSTRUCTIONS_REFERENCE", "KIND_RULES",
+    },
     "orchestrator.md": {
         "RUN_DIR", "RUNNER", "RUN_ID", "REPO", "BRANCH", "BASE_REF", "MERGE_BASE", "REVIEWERS", "ORCH_NAME",
         "FIXER_NAME", "FIXER_PROFILE", "AUTODECIDE", "LAYOUT", "CHECKIN_SEC", "DESCRIPTION", "PLAN_REFERENCE",
         "FIXER_AUTO_SKELETON", "FIXER_DECISION_SKELETON", "START_HEAD", "SCOPE", "UNCOMMITTED_COUNT", "KIND_RULES",
+        "SUPERVISION_RULES",
     },
 }
 
 
+def render_orchestrator(**overrides) -> str:
+    values = {k: "v" for k in EXPECTED["orchestrator.md"]}
+    values["CHECKIN_SEC"] = 300
+    values.update(overrides)
+    values["SUPERVISION_RULES"] = supervision_rules(
+        values["RUNNER"],
+        values["RUN_DIR"],
+        values["CHECKIN_SEC"],
+        fixer_rule=orchestrator_fixer_dialog_rule(values["RUN_DIR"], values["FIXER_NAME"]),
+    )
+    return render_file(PROMPTS_DIR / "orchestrator.md", values)
+
+
 class PromptTemplatesTest(unittest.TestCase):
     def test_placeholder_sets(self):
+        self.assertEqual(set(EXPECTED), {p.name for p in PROMPTS_DIR.glob("*.md")})
         for name, expected in EXPECTED.items():
             with self.subTest(name=name):
                 text = (PROMPTS_DIR / name).read_text(encoding="utf-8")
@@ -81,9 +121,7 @@ class PromptTemplatesTest(unittest.TestCase):
         self.assertIn("Never run git in a copy made with `cp` or `rsync`: in a linked worktree `.git` is a file that points"
                       " back at the repository, so such a copy shares its HEAD, index and branches.", reviewer)
         self.assertNotIn("cp -a", reviewer)
-        values = {k: "v" for k in EXPECTED["orchestrator.md"]}
-        values["RUN_DIR"] = "/run"
-        orchestrator = render_file(PROMPTS_DIR / "orchestrator.md", values)
+        orchestrator = render_orchestrator(RUN_DIR="/run")
         rule = orchestrator[orchestrator.index("       - a reviewer:"):orchestrator.index("       - the fixer:")]
         self.assertIn("`git worktree add` counts as a write into the repository, even with a path under the scratch directory", rule)
         # a reviewer refused for `git worktree add <scratch>/copy` already had its copy under scratch; no backticks
@@ -132,8 +170,7 @@ class PromptTemplatesTest(unittest.TestCase):
                 self.assertNotIn("Apply each fix in full", text)                # it read as covering the fixes to skip too
 
     def test_the_orchestrator_leaves_an_agent_busy_with_background_work_alone(self):
-        values = {k: "v" for k in EXPECTED["orchestrator.md"]}
-        text = render_file(PROMPTS_DIR / "orchestrator.md", values)
+        text = render_orchestrator()
         self.assertIn("`screen_changed` (did the screen change since the previous `wait`?), `reason`, `background`.", text)
         self.assertIn("`working` with `background` set → it waits for its own work. Keep waiting, and send it no keys and"
                       " no prompt, however long its screen stays the same.", text)
@@ -149,9 +186,7 @@ class PromptTemplatesTest(unittest.TestCase):
                       " `working`.", text)
 
     def test_orchestrator_prompt_renders_and_names_every_subcommand(self):
-        values = {k: "v" for k in EXPECTED["orchestrator.md"]}
-        values["RUNNER"] = "/opt/hr/bin/herdr-review"
-        text = render_file(PROMPTS_DIR / "orchestrator.md", values)
+        text = render_orchestrator(RUNNER="/opt/hr/bin/herdr-review")
         for sub in ("run start-reviewers", "run wait", "run collect", "run prompt", "run fail", "run start-fixer", "run notify", "run phase", "run finish", "run autodecide"):
             self.assertIn(sub, text)
         self.assertIn('"/opt/hr/bin/herdr-review" run wait', text)
@@ -163,9 +198,7 @@ class PromptTemplatesTest(unittest.TestCase):
 
 
     def test_orchestrator_prompt_documents_the_mid_run_autodecide_switch(self):
-        values = {k: "v" for k in EXPECTED["orchestrator.md"]}
-        values["RUNNER"] = "/opt/hr/bin/herdr-review"
-        text = render_file(PROMPTS_DIR / "orchestrator.md", values)
+        text = render_orchestrator(RUNNER="/opt/hr/bin/herdr-review")
         self.assertIn('"/opt/hr/bin/herdr-review" run autodecide', text)
         self.assertIn("«авто»", text)                 # the answer that flips the mode
         self.assertIn("initial autodecide", text)     # the run facts no longer claim to be current
@@ -225,10 +258,7 @@ class PromptTemplatesTest(unittest.TestCase):
                 self.assertIn("`applied, not committed: the build queue failed: <that line>`", text)
 
     def test_orchestrator_prompt_names_the_dialogs_and_protects_the_users_files(self):
-        values = {k: "v" for k in EXPECTED["orchestrator.md"]}
-        values["RUNNER"] = "/opt/hr/bin/herdr-review"
-        values["RUN_DIR"] = "/run"
-        text = render_file(PROMPTS_DIR / "orchestrator.md", values)
+        text = render_orchestrator(RUNNER="/opt/hr/bin/herdr-review", RUN_DIR="/run")
         for phrase in (
             "new MCP servers found in this project", "not even with Esc", "Trust and continue", "Grok — `y`",
             "/run/uncommitted.txt", "/run/scratch/<profile>/", "вне изменения: ваш незакоммиченный файл",
@@ -246,9 +276,7 @@ class PromptTemplatesTest(unittest.TestCase):
         self.assertNotIn("review: auto-fix", text)
 
     def test_the_orchestrator_answers_opencodes_dialogs_and_never_always_allow(self):
-        values = {k: "v" for k in EXPECTED["orchestrator.md"]}
-        values.update(RUNNER="/opt/hr/bin/herdr-review", RUN_DIR="/run", CHECKIN_SEC=300)
-        text = render_file(PROMPTS_DIR / "orchestrator.md", values)
+        text = render_orchestrator(RUNNER="/opt/hr/bin/herdr-review", RUN_DIR="/run", CHECKIN_SEC=300)
         for phrase in (
             "OpenCode's permission dialog — `△ Permission required` over `Allow once` · `Always allow` · `Reject` — is decided by the rules above, but no letter answers it",
             "confirm with `enter` while the cursor is on `Allow once`, where it starts",
@@ -264,8 +292,7 @@ class PromptTemplatesTest(unittest.TestCase):
             self.assertIn(phrase, text)
 
     def test_drift_is_worded_as_a_change_of_the_tree_not_of_a_reviewer(self):
-        values = {k: "v" for k in EXPECTED["orchestrator.md"]}
-        texts = {"orchestrator.md": render_file(PROMPTS_DIR / "orchestrator.md", values)}
+        texts = {"orchestrator.md": render_orchestrator()}
         for kind in ("auto", "decision"):
             for scope in ("commits", "worktree"):
                 texts[f"fixer-{kind} ({scope})"] = fixer_skeleton(kind, scope, "/run")
@@ -277,8 +304,7 @@ class PromptTemplatesTest(unittest.TestCase):
         self.assertIn("`drift_status` lists the `git status --short` lines that are new since launch", texts["orchestrator.md"])
 
     def test_every_prompt_that_introduces_the_uncommitted_list_says_how_to_read_it(self):
-        values = {k: "v" for k in EXPECTED["orchestrator.md"]}
-        texts = {"orchestrator.md": render_file(PROMPTS_DIR / "orchestrator.md", values)}
+        texts = {"orchestrator.md": render_orchestrator()}
         for kind in ("auto", "decision"):
             for scope in ("commits", "worktree"):
                 texts[f"fixer-{kind} ({scope})"] = fixer_skeleton(kind, scope, "/run")
@@ -300,8 +326,7 @@ class PromptTemplatesTest(unittest.TestCase):
                     self.assertNotIn(old, text)
 
     def test_the_drift_step_names_uncommitted_work_gone_since_launch(self):
-        values = {k: "v" for k in EXPECTED["orchestrator.md"]}
-        text = render_file(PROMPTS_DIR / "orchestrator.md", values)
+        text = render_orchestrator()
         for phrase in (
             f"the lines that are gone since launch, each marked `{DRIFT_GONE.strip()}`",     # the runner's own mark
             "A gone line means uncommitted work that was there at launch no longer shows",
@@ -315,25 +340,20 @@ class PromptTemplatesTest(unittest.TestCase):
             self.assertNotIn(lost, text)
 
     def test_the_drift_step_names_a_file_inside_an_untracked_directory_of_the_launch(self):
-        values = {k: "v" for k in EXPECTED["orchestrator.md"]}
-        text = render_file(PROMPTS_DIR / "orchestrator.md", values)
+        text = render_orchestrator()
         step = text[text.index("Then look at `drift`"):text.index("If `collect` reports zero")]
         self.assertIn("says in one line that none is new or gone: a file appeared, changed or was deleted inside an"
                       " untracked directory that was already there at launch", step)   # `?? dir/` of the launch collapses it
         self.assertNotIn("went inside", text)                                          # it read as "entered"
 
     def test_phase_3_verifies_a_file_with_uncommitted_edits_against_the_reviewed_commits(self):
-        values = {k: "v" for k in EXPECTED["orchestrator.md"]}
-        values.update(RUN_DIR="/run", REPO="/repo")
-        text = render_file(PROMPTS_DIR / "orchestrator.md", values)
+        text = render_orchestrator(RUN_DIR="/run", REPO="/repo")
         aggregate = text[text.index("## Phase 3"):text.index("## Phase 4")]
         self.assertIn('In scope `commits`, verify a file listed in `/run/uncommitted.txt` against'
                       ' `git -C "/repo" show HEAD:<path>`, not the working tree', aggregate)
 
     def test_the_orchestrators_fixer_rules_follow_the_scope(self):
-        values = {k: "v" for k in EXPECTED["orchestrator.md"]}
-        values.update(RUN_DIR="/run", REPO="/repo", FIXER_NAME="hr-fixer")
-        text = render_file(PROMPTS_DIR / "orchestrator.md", values)
+        text = render_orchestrator(RUN_DIR="/run", REPO="/repo", FIXER_NAME="hr-fixer")
         for phrase in (
             "In scope `commits` committing its fixes is its job too → confirm",
             'In scope `worktree` it commits nothing: any `git add` or `git commit` → refuse with the dialog\'s own "no" option',
@@ -350,17 +370,13 @@ class PromptTemplatesTest(unittest.TestCase):
         self.assertEqual(text.count("Commit your changes now"), 1)
 
     def test_in_the_commits_scope_the_fixer_may_not_stage_a_path_changed_during_the_review(self):
-        values = {k: "v" for k in EXPECTED["orchestrator.md"]}
-        values["RUN_DIR"] = "/run"
-        text = render_file(PROMPTS_DIR / "orchestrator.md", values)
+        text = render_orchestrator(RUN_DIR="/run")
         rule = text[text.index("       - the fixer:"):text.index("     * a question about the task")]
         self.assertIn('staging or committing a path from `/run/uncommitted.txt` or from "Files changed during the review"'
                       " in its task file (`git add <path>`, `git commit … -- <path>`) → refuse", rule)   # as its own rule says
 
     def test_in_the_worktree_scope_a_moved_head_is_not_blamed_on_the_fixer(self):
-        values = {k: "v" for k in EXPECTED["orchestrator.md"]}
-        values["REPO"] = "/repo"
-        text = render_file(PROMPTS_DIR / "orchestrator.md", values)
+        text = render_orchestrator(REPO="/repo")
         worktree = text[text.index("In scope `worktree` the fixer commits nothing"):text.index("In scope `commits`, first make sure")]
         for phrase in (                                                  # the user may commit during a fixer task too
             'When HEAD moved during the task, list the new commits with'
@@ -375,9 +391,7 @@ class PromptTemplatesTest(unittest.TestCase):
                       " commits listed and recorded as in Phase 4", text)
 
     def test_orchestrator_checks_that_a_fix_commit_is_the_one_the_task_made(self):
-        values = {k: "v" for k in EXPECTED["orchestrator.md"]}
-        values["RUN_DIR"] = "/run"
-        text = render_file(PROMPTS_DIR / "orchestrator.md", values)
+        text = render_orchestrator(RUN_DIR="/run")
         for phrase in (
             'the first non-empty line of the commit\'s message (`git -C "v" log -1 --no-color --no-show-signature --format=%B <hash>`)',
             "must equal the first non-empty line of `/run/fix-auto-commit.txt`, trailing whitespace ignored",
@@ -394,9 +408,7 @@ class PromptTemplatesTest(unittest.TestCase):
             self.assertNotIn(old, text)
 
     def test_the_report_takes_the_runs_commits_from_git_only_while_the_branch_holds_the_start_head(self):
-        values = {k: "v" for k in EXPECTED["orchestrator.md"]}
-        values.update(REPO="/repo", START_HEAD="abc123")
-        text = render_file(PROMPTS_DIR / "orchestrator.md", values)
+        text = render_orchestrator(REPO="/repo", START_HEAD="abc123")
         report = text[text.index("## Phase 6"):text.index("## Red flags")]
         for phrase in (
             'git -C "/repo" merge-base --is-ancestor abc123 HEAD',
@@ -409,9 +421,7 @@ class PromptTemplatesTest(unittest.TestCase):
         self.assertLess(report.index("merge-base --is-ancestor"), report.index("log --oneline --first-parent --no-color --no-show-signature abc123..HEAD"))
 
     def test_the_report_takes_the_runs_commits_from_git_only_on_the_branch_of_the_launch(self):
-        values = {k: "v" for k in EXPECTED["orchestrator.md"]}
-        values.update(REPO="/repo", START_HEAD="abc123", BRANCH="feat")
-        text = render_file(PROMPTS_DIR / "orchestrator.md", values)
+        text = render_orchestrator(REPO="/repo", START_HEAD="abc123", BRANCH="feat")
         report = text[text.index("## Phase 6"):text.index("## Red flags")]
         # a branch made from the branch of the launch still holds the HEAD of the launch: the ancestor check passes
         branch = '`git -C "/repo" rev-parse --abbrev-ref HEAD` prints `feat`'
@@ -423,9 +433,7 @@ class PromptTemplatesTest(unittest.TestCase):
         self.assertLess(report.index(ancestor), report.index(range_))
 
     def test_every_command_of_the_orchestrator_that_prints_commits_ignores_colour_and_signatures(self):
-        values = {k: "v" for k in EXPECTED["orchestrator.md"]}
-        values["REPO"] = "/repo"
-        text = render_file(PROMPTS_DIR / "orchestrator.md", values)
+        text = render_orchestrator(REPO="/repo")
         commands = [c for c in re.findall(r'`(git -C "/repo" [^`]*)`', text) if re.search(r" (log|show) ", c)]
         printing = [c for c in commands if " show HEAD:" not in c]         # a blob read prints no commit
         self.assertGreaterEqual(len(printing), 3)                           # the fix-commit checks and the report's list
@@ -469,9 +477,7 @@ class PromptTemplatesTest(unittest.TestCase):
             self.assertIn("Never skip the tests because the queue is busy", text)
 
     def test_the_orchestrator_judges_a_wrapped_command_by_the_command_and_refuses_an_unwrapped_heavy_one(self):
-        values = {k: "v" for k in EXPECTED["orchestrator.md"]}
-        values.update(RUNNER="/opt/hr/bin/herdr-review", RUN_DIR="/run")
-        text = render_file(PROMPTS_DIR / "orchestrator.md", values)
+        text = render_orchestrator(RUNNER="/opt/hr/bin/herdr-review", RUN_DIR="/run")
         for phrase in (
             'a command run through `"/opt/hr/bin/herdr-review" exclusive -- <command>` → judge `<command>` by the rules below',
             "the wrapper itself writes only its queue files in the runs directory and the run's `runner.log`",
@@ -483,9 +489,7 @@ class PromptTemplatesTest(unittest.TestCase):
             self.assertIn(phrase, text)
 
     def test_the_orchestrator_carries_a_stopped_build_queue_command_into_the_report(self):
-        values = {k: "v" for k in EXPECTED["orchestrator.md"]}
-        values["RUN_DIR"] = "/run"
-        text = render_file(PROMPTS_DIR / "orchestrator.md", values)
+        text = render_orchestrator(RUN_DIR="/run")
         rules = text[text.index("## Ground rules"):text.index("## Phase 1")]
         report = text[text.index("## Phase 6"):text.index("## Red flags")]
         self.assertIn("When the JSON of `run fail` or `run finish` carries `exclusive_stopped`, the runner stopped a command"
@@ -493,6 +497,230 @@ class PromptTemplatesTest(unittest.TestCase):
         self.assertIn("**Очередь сборок**, если `run fail` или `run finish` вернули `exclusive_stopped`", report)
         self.assertIn("When its JSON carries `exclusive_stopped`, add it to the «Очередь сборок» bullet of `/run/report.md` now.",
                       report)
+
+    def test_supervision_fragment_is_identical_in_orchestrator_and_design_caller(self):
+        runner = "/opt/hr/bin/herdr-review"
+        run_dir = "/run"
+        checkin = 300
+        orch = render_orchestrator(RUNNER=runner, RUN_DIR=run_dir, CHECKIN_SEC=checkin, FIXER_NAME="hr-fixer")
+        caller_values = {k: "v" for k in EXPECTED["design-caller.md"]}
+        caller_values.update(
+            RUNNER=runner,
+            RUN_DIR=run_dir,
+            CHECKIN_SEC=checkin,
+            SUPERVISION_RULES=supervision_rules(runner, run_dir, checkin),
+        )
+        caller = render_file(PROMPTS_DIR / "design-caller.md", caller_values)
+        shared_safety_phrases = (
+            # Claude MCP refusal
+            'Claude Code\'s MCP approval dialog ("New MCP server found in this project" or "<N> new MCP servers found in this project") → never answer it, not even with Esc',
+            f'"{runner}" run fail <name> --reason "MCP approval dialog" --run "{run_dir}"',
+            # Claude --add-dir refusal
+            'Claude Code\'s dialog for a directory passed with `--add-dir` ("Adding a new directory:" over "No, exit" / "Yes, add it") → never answer it',
+            f'"{runner}" run fail <name> --reason "add-dir trust dialog" --run "{run_dir}"',
+            # agy trust refusal
+            "agy's trust dialog is never confirmed: see the agy rule below",
+            f'"{runner}" run fail <name> --reason "agy trust dialog" --run "{run_dir}"',
+            # OpenCode Allow once / esc, never Always allow
+            "confirm with `enter` while the cursor is on `Allow once`, where it starts",
+            "refuse with `esc`, then `enter` if a `Reject permission` box opens",
+            "Never select `Always allow`: OpenCode keeps it for this project in every later session",
+            # agy never always allow
+            'Never choose an "always allow" option: one of them is saved into the user\'s `settings.json`',
+            # git worktree add refusal
+            "`git worktree add` counts as a write into the repository, even with a path under the scratch directory",
+            'Copy the repository with git clone, never with git worktree add.',
+            # Codex startup-update rules
+            "`codex_update_pending: true`",
+            "Codex startup update did not finish within 600 seconds",
+            "Update ran successfully! Please restart Codex.",
+            "`codex_restart_pending: true`",
+            # Grok background/queue rules
+            "`N command(s) … still running`",
+            "`N queued, Enter to send now`",
+            "Never press Enter or any other key in such a tab — unless `run wait` reports the agent `blocked`",
+            # Stuck-agent double-esc for OpenCode
+            "(an OpenCode agent: two such calls, one right after the other — its first `esc` only arms the interrupt)",
+        )
+        for phrase in shared_safety_phrases:
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, orch)
+                self.assertIn(phrase, caller)
+        shared_fragment = supervision_rules(runner, run_dir, checkin)
+        self.assertIn(shared_fragment, caller)
+        for line in shared_fragment.splitlines():
+            self.assertIn(line, orch)
+        self.assertIn("       - the fixer:", orch)
+        self.assertNotIn("       - the fixer:", caller)
+
+    def test_design_reviewer_prompt_git_and_non_git_variants(self):
+        base = {k: "v" for k in EXPECTED["design-reviewer.md"]}
+        base.update(
+            WORKDIR="/repo",
+            REVIEWER="codex",
+            DESIGN_REFERENCE="docs/design.md",
+            PLAN_REFERENCE="docs/plan.md",
+            CONTEXT_REFERENCE="(not provided)",
+            NOTES="(not provided)",
+            RESULT_PATH="/run/reviews/codex.md",
+            SCRATCH_DIR="/run/scratch/codex",
+            EXCLUSIVE_RULES="Run heavy commands via exclusive.",
+            KIND_RULES="",
+        )
+        git_prompt = render_file(
+            PROMPTS_DIR / "design-reviewer.md",
+            {**base, "WORKSPACE_RULES": design_workspace_rules(True, "/repo", "/run/scratch/codex")},
+        )
+        non_git_prompt = render_file(
+            PROMPTS_DIR / "design-reviewer.md",
+            {**base, "WORKSPACE_RULES": design_workspace_rules(False, "/repo", "/run/scratch/codex")},
+        )
+        for name, text in (("git", git_prompt), ("non-git", non_git_prompt)):
+            with self.subTest(variant=name):
+                for heading in ("### Strengths", "### Critical Issues", "### Important Issues", "### Minor Issues", "### Assessment"):
+                    self.assertIn(heading, text)
+                self.assertIn("**Ready to proceed:** [Yes / No / With fixes]", text)
+                self.assertIn("**Reasoning:** [1-2 sentences explaining the verdict]", text)
+                self.assertIn("Do NOT modify, move, or delete", text)
+                self.assertIn("/run/scratch/codex", text)
+                self.assertIn("Do NOT ask questions", text)
+                self.assertIn("DONE", text)
+                self.assertNotIn("{", text)
+        self.assertIn('git clone "/repo" "/run/scratch/codex/repo"', git_prompt)
+        self.assertIn("git worktree add", git_prompt)
+        self.assertNotIn("git clone", non_git_prompt)
+        self.assertNotIn("git diff", non_git_prompt)
+
+        # check_review_file must reject unedited design-reviewer.md Assessment placeholders
+        with tempfile.TemporaryDirectory() as tmp:
+            review = Path(tmp) / "codex.md"
+            review.write_text(
+                "### Strengths\nClear scope.\n"
+                "### Critical Issues\nNone.\n"
+                "### Important Issues\nNone.\n"
+                "### Minor Issues\nNone.\n"
+                "### Assessment\n\n"
+                "**Ready to proceed:** [Yes / No / With fixes]\n\n"
+                "**Reasoning:** [1-2 sentences explaining the verdict]\n",
+                encoding="utf-8",
+            )
+            ok, why = check_review_file(review, template_name="design-reviewer.md")
+            self.assertFalse(ok)
+            self.assertIn("### Assessment", why)
+
+            review.write_text(
+                "### Strengths\nClear scope.\n"
+                "### Critical Issues\nNone.\n"
+                "### Important Issues\nNone.\n"
+                "### Minor Issues\nNone.\n"
+                "### Assessment\n\n"
+                "**Ready to proceed:** Yes\n\n"
+                "**Reasoning:** All interfaces and failure modes match the codebase.\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(check_review_file(review, template_name="design-reviewer.md"), (True, ""))
+
+    def test_design_caller_prompt_has_per_host_wait_rules_and_triage_protocol(self):
+        runner = "/opt/hr/bin/herdr-review"
+        run_dir = "/run"
+        values = {
+            "RUN_ID": "dr01",
+            "RUN_DIR": run_dir,
+            "RUNNER": runner,
+            "WORKDIR": "/repo",
+            "IS_GIT": "true",
+            "DOCS_BLOCK": "- design: `/repo/docs/design.md` (original)",
+            "REVIEWERS": "  - `dr01-codex` — profile `codex`",
+            "AUTODECIDE": "false",
+            "CHECKIN_SEC": 300,
+            "SUPERVISION_RULES": supervision_rules(runner, run_dir, 300),
+        }
+        text = render_file(PROMPTS_DIR / "design-caller.md", values)
+        for phrase in (
+            # Per-host wait rules
+            "Claude Code", "OpenCode", "--checkin",
+            "BypassSandbox", "background", "timer",
+            "Codex", "socket",
+            # Runner commands
+            f'"{runner}" run start-reviewers --run "{run_dir}"',
+            f'"{runner}" run reviews --run "{run_dir}"',
+            f'"{runner}" run phase aggregating --run "{run_dir}"',
+            f'"{runner}" run phase disputed --run "{run_dir}"',
+            f'"{runner}" run autodecide --run "{run_dir}"',
+            f'"{runner}" run finish',
+            "--report-file",
+            # Drift & triage & disputed
+            "drift",
+            "Deduplicate",
+            "AUTO", "DISMISSED", "DISPUTED",
+            "original", "staged",
+            "never", "commit",
+            "one at a time",
+            "--sound request",
+            "Плюсы", "Минусы", "Рекомендация",
+            "Проверка решения", "под вопросом",
+            "/herdr-review:auto-decide",
+        ):
+            self.assertIn(phrase, text)
+        self.assertNotIn("{", text)
+
+    def test_delegate_prompt_enforces_superpowers_gate_workspace_ledger_and_stop_boundary(self):
+        runner = "/opt/hr/bin/herdr-review"
+        run_dir = "/run"
+        values = {
+            "RUN_ID": "dl01",
+            "RUN_DIR": run_dir,
+            "RUNNER": runner,
+            "WORKDIR": "/repo",
+            "BRANCH": "feat/x",
+            "PROFILE": "codex",
+            "AGENT_NAME": "dl01-codex",
+            "MODE": "subagent",
+            "SKILL_NAME": "superpowers:subagent-driven-development",
+            "SKILL_BARE_NAME": "subagent-driven-development",
+            "SUBAGENT_GATE_RULE": "In `subagent` mode you must ALSO have a live subagent dispatch tool; never silently degrade to inline `executing-plans`.",
+            "PLAN_CANONICAL": "/external/plan.md",
+            "PLAN_FALLBACK": "/run/docs/plan.md (read fallback only if sandbox blocks the canonical path)",
+            "DESIGN_REFERENCE": "/repo/docs/design.md",
+            "CONTEXT_REFERENCE": "/run/docs/context.md",
+            "INSTRUCTIONS_REFERENCE": "(not provided)",
+            "KIND_RULES": kind_rules("codex", "delegate", runner),
+        }
+        text = render_file(PROMPTS_DIR / "delegate.md", values)
+        for phrase in (
+            # Superpowers availability gate (namespaced & bare) + subagent check + zero fallback + run fail
+            "superpowers:subagent-driven-development",
+            "subagent-driven-development",
+            "never silently degrade",
+            "Do NOT implement any part of the plan",
+            f'"{runner}" run fail dl01-codex --reason "superpowers unavailable: superpowers:subagent-driven-development" --run "{run_dir}"',
+            "run notify --sound request",
+            # Workspace declaration skipping using-git-worktrees
+            "/repo", "feat/x",
+            "superpowers:using-git-worktrees",
+            # Canonical plan path + fallback
+            "/external/plan.md",
+            "/run/docs/plan.md",
+            # Stop boundary before finishing-a-development-branch + run finish
+            "superpowers:finishing-a-development-branch",
+            "git rm", "docs/superpowers/",
+            f'"{runner}" run finish --run "{run_dir}"',
+        ):
+            self.assertIn(phrase, text)
+        self.assertNotIn("{", text)
+
+        native_text = render_file(PROMPTS_DIR / "delegate.md", {
+            **values,
+            "MODE": "native",
+            "SKILL_NAME": "superpowers:executing-plans",
+            "SKILL_BARE_NAME": "executing-plans",
+            "SUBAGENT_GATE_RULE": "In `native` mode, subagent dispatch is not required — only the required skill must be available.",
+            "KIND_RULES": "",
+        })
+        self.assertIn("superpowers:executing-plans", native_text)
+        self.assertIn("executing-plans", native_text)
+        self.assertIn(f'"{runner}" run fail dl01-codex --reason "superpowers unavailable: superpowers:executing-plans" --run "{run_dir}"', native_text)
+        self.assertNotIn("{", native_text)
 
 
 # a global config under which a plain `git diff HEAD | git apply` fails
@@ -565,17 +793,14 @@ class AgyRulesTest(unittest.TestCase):
 
     def test_the_orchestrator_knows_a_held_prompt_was_not_sent(self):
         # `run prompt` sends nothing while an agy agent waits on a dialog: the fixer would never get its task
-        values = {k: "v" for k in EXPECTED["orchestrator.md"]}
-        text = render_file(PROMPTS_DIR / "orchestrator.md", values)
+        text = render_orchestrator()
         rules = text[text.index("## Ground rules"):text.index("## Phase 1")]
         self.assertIn("When the JSON of `run prompt` carries `held`, nothing was sent: the agent waits on an agy dialog."
                       " Handle it as `blocked` in Phase 2, then run the same `run prompt` again — for the fixer, with the"
                       " same `--file`.", rules)
 
     def test_the_orchestrator_knows_agys_dialogs(self):
-        values = {k: "v" for k in EXPECTED["orchestrator.md"]}
-        values.update(KIND_RULES="", RUNNER="/opt/hr/bin/herdr-review", RUN_DIR="/run")
-        text = render_file(PROMPTS_DIR / "orchestrator.md", values)
+        text = render_orchestrator(KIND_RULES="", RUNNER="/opt/hr/bin/herdr-review", RUN_DIR="/run")
         for phrase in (
             "Antigravity's (agy) dialogs are known by their question and by the key hint that starts `↑/↓ Navigate`",
             "`Allow creation of this file?`", 'Never choose an "always allow" option',
@@ -587,6 +812,37 @@ class AgyRulesTest(unittest.TestCase):
             "| Choosing an \"always allow\" option in agy's dialog | `enter` on the first option, or move to `No` first. |",
         ):
             self.assertIn(phrase, text)
+
+    def test_delegate_kind_rules_for_agy_and_codex(self):
+        runner = "/opt/hr/bin/herdr-review"
+        agy_text = kind_rules("agy", "delegate", runner)
+        self.assertTrue(agy_text.startswith("\n\n## Antigravity CLI\n"))
+        for phrase in (
+            "BypassSandbox",
+            f'"{runner}"',
+            "git add",
+            "git commit",
+            "herdr",
+            "$(…)",
+            "CLAUDE.md",
+            ".claude/rules/",
+            "subagent",
+        ):
+            self.assertIn(phrase, agy_text)
+        # Mandatory propagation of BypassSandbox and CLAUDE.md into every subagent brief
+        self.assertRegex(agy_text, r"(?is)subagent.*BypassSandbox.*CLAUDE\.md|subagent.*CLAUDE\.md.*BypassSandbox")
+        self.assertNotIn("{", agy_text)
+
+        codex_text = kind_rules("codex", "delegate", runner)
+        self.assertTrue(codex_text.startswith("\n\n## Codex CLI\n"))
+        self.assertIn(f'"{runner}" run', codex_text)
+        self.assertRegex(codex_text, r"(?i)escalat|outside.*sandbox")
+        self.assertIn("socket", codex_text)
+        self.assertNotIn("{", codex_text)
+
+        for other in ("claude", "grok", "gemini", "opencode"):
+            with self.subTest(kind=other):
+                self.assertEqual(kind_rules(other, "delegate", runner), "")
 
 
 def tree_files(top: Path) -> dict[str, tuple[bool, bytes]]:

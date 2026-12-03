@@ -14,7 +14,18 @@ from .config import LAUNCH_ENV_PREFIX, Config
 from .herdr import Herdr
 from .kinds import left_out_add_dirs, startup_env
 from .render import render_file
-from .scope import ScopeError, exclusive_rules, fixer_skeleton, kind_rules, orchestrator_scope, resolve_scope, reviewer_steps, untracked_line
+from .scope import (
+    ScopeError,
+    exclusive_rules,
+    fixer_skeleton,
+    kind_rules,
+    orchestrator_fixer_dialog_rule,
+    orchestrator_scope,
+    resolve_scope,
+    reviewer_steps,
+    supervision_rules,
+    untracked_line,
+)
 from .session import (
     RUN_ID_ALPHABET,
     SessionError,
@@ -273,6 +284,12 @@ def launch(
             "FIXER_AUTO_SKELETON": fixer_skeleton("auto", scope, run_dir, runner_path, agent_kind=fixer["kind"]),
             "FIXER_DECISION_SKELETON": fixer_skeleton("decision", scope, run_dir, runner_path, agent_kind=fixer["kind"]),
             "KIND_RULES": kind_rules(orch["kind"], "orchestrator", runner_path),
+            "SUPERVISION_RULES": supervision_rules(
+                runner_path,
+                run_dir,
+                cfg.settings.checkin_sec,
+                fixer_rule=orchestrator_fixer_dialog_rule(run_dir, fixer["name"]),
+            ),
         })
         (run_dir / "orchestrator.md").write_text(orch_text, encoding="utf-8")
         status = RunStatus.create(run_dir, run_id=run_id, repo=str(repo), branch=branch, base=base, merge_base=mb, autodecide=autodecide, layout=layout)
