@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Callable, Mapping
 
 from . import PROMPTS_DIR, __version__, agy, gitutil
-from .config import Config
+from .config import LAUNCH_ENV_PREFIX, Config
 from .herdr import Herdr
 from .kinds import left_out_add_dirs, startup_env
 from .pool import AgentPool, RunnerError
@@ -280,13 +280,22 @@ def launch_delegate(
     if gone:
         log(f"profile {opts.profile}: --add-dir {shlex.join(gone)} left out: its agents' session --settings grant {runs_dir}")
 
-    # Clean interactive tab env: NEVER HERDR_REVIEW_RUN, HERDR_REVIEW_AGENT, or GIT_OPTIONAL_LOCKS.
+    # Clean interactive tab env: never HERDR_REVIEW_RUN, HERDR_REVIEW_AGENT, or GIT_OPTIONAL_LOCKS;
+    # carries the profiles' ${VAR} values so runner commands in the tab can load the config and mask secrets.
     tab_env: dict[str, str] = {}
     for key in ("HERDR_REVIEW_CONFIG", "XDG_CONFIG_HOME"):
         if key in environ:
             tab_env[key] = environ[key]
+    forbidden_env = {"HERDR_REVIEW_RUN", "HERDR_REVIEW_AGENT", "GIT_OPTIONAL_LOCKS"}
+    refs = [name for name in dict.fromkeys(cfg.env_var_refs) if name not in forbidden_env]
+    for name in refs:
+        if name in environ:
+            tab_env[name] = environ[name]
     tab_env.update(startup_env(worker["kind"], run_dir, interactive=kind_spec.interactive_opencode))
     tab_env.update(cfg.profiles[opts.profile].env)
+    for name in refs:
+        if name in environ and tab_env[name] != environ[name]:
+            tab_env[LAUNCH_ENV_PREFIX + name] = environ[name]
 
     prompt_text = render_file(PROMPTS_DIR / "terminal.md", {"FILE": str(handoff_path)}).strip()
     tab_label = f"{kind_spec.tab_prefix}-{run_id}: {opts.profile}"

@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from herdr_review import agy, exclusive
-from herdr_review.config import parse_config
+from herdr_review.config import LAUNCH_ENV_PREFIX, launch_environ, load_config, parse_config
 from herdr_review.delegate import (
     SKILL_FOR_MODE,
     DelegateError,
@@ -971,6 +971,66 @@ class DelegateTest(unittest.TestCase):
         self.assertEqual(st["phase"], "finished")
         self.assertEqual(st["agents"]["dlrc02-codex"]["state"], "done")
         self.assertIsNone(st["abort_reason"])
+
+    def test_launch_delegate_forwards_config_env_var_refs_and_launch_env_overrides(self):
+        cfg_path = self.root / "delegate-refs-config.yaml"
+        cfg_path.write_text(
+            "profiles:\n"
+            "  delegate-prof:\n"
+            "    kind: claude\n"
+            "    args: []\n"
+            "    env:\n"
+            "      ANTHROPIC_AUTH_TOKEN: '${ZAI_TOKEN}'\n"
+            "      SHARED_API_KEY: 'profile-override-value-123456'\n"
+            "  other-prof:\n"
+            "    kind: codex\n"
+            "    args: []\n"
+            "    env:\n"
+            "      OPENAI_API_KEY: '${OTHER_TOKEN}'\n"
+            "      SHARED_API_KEY: '${SHARED_API_KEY}'\n"
+            "presets:\n"
+            "  default:\n"
+            "    reviewers: [delegate-prof]\n"
+            "    orchestrator: delegate-prof\n"
+            "    fixer: other-prof\n"
+            "settings:\n"
+            f"  runs_dir: {self.runs_dir}\n",
+            encoding="utf-8",
+        )
+        cfg_path.chmod(0o600)
+
+        launch_env = {
+            **self.env,
+            "HERDR_REVIEW_CONFIG": str(cfg_path),
+            "ZAI_TOKEN": "zai-launch-secret-value-111",
+            "OTHER_TOKEN": "other-launch-secret-value-222",
+            "SHARED_API_KEY": "shared-launch-secret-value-333",
+            "HERDR_REVIEW_RUN": "/old/review/run",
+            "HERDR_REVIEW_AGENT": "hr0001-orch",
+            "GIT_OPTIONAL_LOCKS": "0",
+        }
+        cfg = load_config(environ=launch_env)
+        herdr = FakeHerdr()
+        launch_delegate(
+            DelegateOptions(profile="delegate-prof", mode="subagent", plan=str(self.plan)),
+            cfg, herdr, launch_env, self.repo, self.runner, which=which_ok, run_id="dlenv1",
+        )
+
+        tab_env = herdr.calls_named("tab_create")[-1][4]
+        self.assertEqual(tab_env["ZAI_TOKEN"], "zai-launch-secret-value-111")
+        self.assertEqual(tab_env["OTHER_TOKEN"], "other-launch-secret-value-222")
+        self.assertEqual(tab_env["ANTHROPIC_AUTH_TOKEN"], "zai-launch-secret-value-111")
+        self.assertEqual(tab_env["SHARED_API_KEY"], "profile-override-value-123456")
+        self.assertEqual(tab_env[LAUNCH_ENV_PREFIX + "SHARED_API_KEY"], "shared-launch-secret-value-333")
+        self.assertNotIn(LAUNCH_ENV_PREFIX + "ZAI_TOKEN", tab_env)
+        self.assertNotIn(LAUNCH_ENV_PREFIX + "OTHER_TOKEN", tab_env)
+        for forbidden in ("HERDR_REVIEW_RUN", exclusive.AGENT_ENV, "GIT_OPTIONAL_LOCKS"):
+            self.assertNotIn(forbidden, tab_env)
+
+        reloaded = load_config(environ=launch_environ(tab_env))
+        self.assertEqual(reloaded.profiles["delegate-prof"].env["ANTHROPIC_AUTH_TOKEN"], "zai-launch-secret-value-111")
+        self.assertEqual(reloaded.profiles["other-prof"].env["OPENAI_API_KEY"], "other-launch-secret-value-222")
+        self.assertEqual(reloaded.profiles["other-prof"].env["SHARED_API_KEY"], "shared-launch-secret-value-333")
 
 
 if __name__ == "__main__":
