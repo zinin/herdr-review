@@ -495,6 +495,34 @@ def start_single_tab_agent(
         if not r.ok and r.error_code in ("agent_prompt_stalled", "timeout"):
             log(f"{role_label} prompt stalled, retrying once")
             _refuse_into_dialog(spec, role_label, tab_id, run_dir, retry=True)
+            again = mcp_check(herdr, spec["name"])
+            if again.refusal:
+                raise SessionError(
+                    f"{role_label} '{profile}': the first prompt stalled and the screen now shows a dialog the "
+                    f"runner never answers: {again.refusal}; no second prompt was sent.\n"
+                    f"Tab {tab_id} is left open for inspection.\n"
+                    f"Run directory: {run_dir}"
+                )
+            if not again.resolved:
+                raise SessionError(
+                    f"{role_label} '{profile}': the first prompt stalled and the screen could not be read to check "
+                    f"for a dialog; no second prompt was sent.\n"
+                    f"Tab {tab_id} is left open for inspection.\n"
+                    f"Run directory: {run_dir}"
+                )
+            if spec["kind"] == "codex" and (again.codex_update or again.codex_updating):
+                what = (
+                    "Codex is running or finished a startup update"
+                    if again.codex_updating
+                    else "Codex shows a startup update screen"
+                )
+                raise SessionError(
+                    f"{role_label} '{profile}': the first prompt stalled and {what}; "
+                    f"finish or wait for the update, close with `herdr-review close {run_dir}`, and launch again; "
+                    f"no second prompt was sent.\n"
+                    f"Tab {tab_id} is left open for inspection.\n"
+                    f"Run directory: {run_dir}"
+                )
             r = herdr.agent_prompt(spec["name"], prompt_text, until="working", timeout_ms=timeout_ms)
         if not r.ok and spec["kind"] == "agy":
             # agy may be at work on the prompt, or wait on a dialog herdr does not see, which a prompt sent by command

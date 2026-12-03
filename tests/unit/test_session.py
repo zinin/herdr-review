@@ -356,6 +356,84 @@ class SessionTest(unittest.TestCase):
                 self.assertEqual(disk["phase"], "aborted")
                 self.assertEqual(disk["abort_reason"], msg)
 
+    def test_start_single_tab_agent_rechecks_screen_before_stalled_prompt_retry(self):
+        mcp_dialog = (
+            "2 new MCP servers found in this project:\n"
+            "  • atlassian\n"
+            "  • context7\n"
+            "❯ 1. Use all project MCP servers\n"
+            "  2. Continue without\n"
+        )
+        blocked_cases = (
+            ("claude MCP dialog", "claude", "claude", ["idle\n", mcp_dialog], "a dialog the runner never answers"),
+            ("codex update menu", "codex", "codex", ["idle\n", CODEX_UPDATE_MENU], "Codex shows a startup update screen"),
+            ("codex updating", "codex", "codex", ["idle\n", CODEX_UPDATING], "Codex is running or finished a startup update"),
+            ("unreadable screen", "claude", "claude", ["idle\n", None, None], "the screen could not be read to check for a dialog"),
+        )
+        for idx, (label, profile, kind, reads, expected_phrase) in enumerate(blocked_cases):
+            with self.subTest(case=label):
+                run_dir = self.root / f"retry-block-{idx}"
+                run_dir.mkdir(mode=0o700)
+                status = RunStatus.create(run_dir, run_id="dl0001", repo=str(self.root))
+                herdr = FakeHerdr()
+                agent_name = f"dl0001-{profile}"
+                herdr.reads[agent_name] = list(reads)
+                herdr.prompt_errors[agent_name] = ("agent_prompt_stalled", "no activity")
+                spec = {"name": agent_name, "profile": profile, "kind": kind, "args": [], "env_keys": []}
+
+                with self.assertRaises(SessionError) as ctx:
+                    start_single_tab_agent(
+                        herdr=herdr,
+                        status=status,
+                        run_dir=run_dir,
+                        workspace_id="w1",
+                        workdir=self.root,
+                        spec=spec,
+                        tab_label=f"dl-dl0001: {profile}",
+                        env={},
+                        prompt_text="Read handoff.md",
+                        role_label="delegate",
+                        log=lambda _: None,
+                        status_record_cb=lambda t, p: None,
+                    )
+
+                msg = str(ctx.exception)
+                self.assertIn(expected_phrase, msg)
+                self.assertIn("no second prompt was sent", msg)
+                self.assertIn("w1:t2", msg)
+                self.assertIn(f"Run directory: {run_dir}", msg)
+                self.assertEqual(len(herdr.calls_named("agent_prompt")), 1)
+                self.assertEqual(herdr.calls_named("tab_close"), [])
+                disk = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+                self.assertEqual(disk["phase"], "aborted")
+                self.assertEqual(disk["abort_reason"], msg)
+
+        # (d) Clean screen still gets exactly one second prompt and succeeds.
+        clean_dir = self.root / "retry-clean"
+        clean_dir.mkdir(mode=0o700)
+        clean_status = RunStatus.create(clean_dir, run_id="dl0002", repo=str(self.root))
+        herdr_clean = FakeHerdr()
+        herdr_clean.reads["dl0002-codex"] = ["idle\n", "idle\n"]
+        herdr_clean.prompt_errors["dl0002-codex"] = ("agent_prompt_stalled", "no activity")
+        spec_clean = {"name": "dl0002-codex", "profile": "codex", "kind": "codex", "args": [], "env_keys": []}
+        tab_id, pane_id = start_single_tab_agent(
+            herdr=herdr_clean,
+            status=clean_status,
+            run_dir=clean_dir,
+            workspace_id="w1",
+            workdir=self.root,
+            spec=spec_clean,
+            tab_label="dl-dl0002: codex",
+            env={},
+            prompt_text="Read handoff.md",
+            role_label="delegate",
+            log=lambda _: None,
+            status_record_cb=lambda t, p: None,
+        )
+        self.assertEqual((tab_id, pane_id), ("w1:t2", "w1:p2"))
+        self.assertEqual(len(herdr_clean.calls_named("agent_prompt")), 2)
+        self.assertEqual(json.loads((clean_dir / "status.json").read_text(encoding="utf-8"))["phase"], "starting")
+
     def test_check_herdr_env_validates_env_server_and_runner(self):
         herdr = FakeHerdr()
         runner = self.root / "herdr-review"
