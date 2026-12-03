@@ -9,8 +9,9 @@ import os
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Iterable, Mapping
 
-PHASES = ("starting", "reviewing", "aggregating", "fixing", "disputed", "finished", "aborted")
+PHASES = ("starting", "reviewing", "aggregating", "fixing", "disputed", "delegated", "finished", "failed", "aborted")
 AGENT_STATES = ("starting", "prompt_stalled", "working", "idle", "done", "blocked", "blocked-start", "unknown", "gone", "failed", "collected")
 TERMINAL_STATES = {"failed", "gone", "collected"}
 
@@ -313,13 +314,70 @@ class RunStatus:
             raise StatusError(f"cannot read {p}: {e}") from e
 
     # ----- phases
-    def set_phase(self, phase: str) -> None:
-        if phase not in PHASES:
-            raise StatusError(f"unknown phase '{phase}' (allowed: {', '.join(PHASES)})")
+    def set_phase(self, phase: str, *, allowed_phases: tuple[str, ...] | None = None) -> None:
+        allowed = PHASES if allowed_phases is None else allowed_phases
+        if phase not in allowed:
+            raise StatusError(f"unknown phase '{phase}' (allowed: {', '.join(allowed)})")
         self.set("phase", phase)
-        if phase == "finished":
+        if phase in ("finished", "failed"):
             self.set("finished_at", now_iso())
         self.save()
+
+    def transition_phase(
+        self,
+        expected: Iterable[str],
+        phase: str,
+        *,
+        allowed_phases: tuple[str, ...] | None = None,
+        fields: Mapping[str, object] | None = None,
+        agents: Mapping[str, Mapping[str, object]] | None = None,
+    ) -> str | None:
+        """Atomically transition phase under status.lock only when the disk phase is in <expected>.
+
+        Returns None on success, or the phase found on disk ('unknown' when unreadable) without writing.
+        """
+        allowed = PHASES if allowed_phases is None else allowed_phases
+        if phase not in allowed:
+            raise StatusError(f"unknown phase '{phase}' (allowed: {', '.join(allowed)})")
+        if agents:
+            for updates in agents.values():
+                if "state" in updates and updates["state"] not in AGENT_STATES:
+                    raise StatusError(f"unknown agent state '{updates['state']}'")
+        expected_set = set(expected)
+        with self._locked():
+            disk = self._on_disk()
+            disk_phase = disk.get("phase") if disk is not None else None
+            if disk is None or disk_phase not in expected_set:
+                if disk is not None:
+                    self._adopt(disk)
+                self._dirty.clear()
+                self._dirty_agents.clear()
+                self._dirty_generations.clear()
+                return str(disk_phase) if disk_phase is not None else "unknown"
+            merged = self._merged()
+            if fields:
+                for key, value in fields.items():
+                    merged[key] = copy.deepcopy(value)
+            if agents:
+                merged_agents = merged["agents"] if isinstance(merged.get("agents"), dict) else {}
+                for name, updates in agents.items():
+                    entry = merged_agents.get(name)
+                    if not isinstance(entry, dict):
+                        raise StatusError(f"unknown agent '{name}' in this run")
+                    if "state" in updates and updates["state"] != entry.get("state"):
+                        entry["state_since"] = now_iso()
+                    for key, value in updates.items():
+                        entry[key] = copy.deepcopy(value)
+                merged["agents"] = merged_agents
+            merged["phase"] = phase
+            if phase in ("finished", "failed"):
+                merged["finished_at"] = now_iso()
+            self._write(merged)
+            self._adopt(merged)
+            self._dirty.clear()
+            self._dirty_agents.clear()
+            self._dirty_generations.clear()
+            return None
 
     # ----- agents
     def add_agent(self, name: str, **fields) -> dict:

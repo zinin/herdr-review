@@ -12,7 +12,12 @@ import yaml
 from herdr_review import PACKAGE_ROOT, __version__
 
 AGY_SCHEMA = "https://antigravity.google/schemas/v1/plugin.json"
-EXPECTED_SKILLS = ["auto-decide", "review"]
+EXPECTED_SKILLS = ["auto-decide", "delegate", "design-review", "review"]
+EXPECTED_SUGGESTED_PROMPTS = [
+    "/herdr-review:review default",
+    "/herdr-review:design-review",
+    "/herdr-review:delegate",
+]
 SHARED_FIELDS = ("name", "displayName", "version", "description", "author", "repository", "license", "keywords")
 AGY_SKILL_MAX_BYTES = 24_000
 
@@ -60,6 +65,7 @@ class ManifestTest(unittest.TestCase):
         self.assertIsInstance(prompts, list)
         self.assertTrue(prompts and all(isinstance(p, str) and p.strip() for p in prompts))
         self.assertLessEqual(len(prompts), 3, "agy shows at most 3 suggestedPrompts and warns about the rest")
+        self.assertEqual(prompts, EXPECTED_SUGGESTED_PROMPTS)
 
     def test_runner_executable_and_skill_frontmatter_and_size(self):
         runner = PACKAGE_ROOT / "bin" / "herdr-review"
@@ -94,7 +100,7 @@ class AgyValidateTest(unittest.TestCase):
         self.assertEqual(data.get("manifest"), ".antigravity-plugin/plugin.json")
         self.assertEqual(data.get("name"), "herdr-review")
         comp = data.get("components") or {}
-        self.assertEqual(comp.get("skills"), 2)
+        self.assertEqual(comp.get("skills"), 4)
         self.assertEqual(comp.get("hooks"), 0)
         bad = [f for f in data.get("findings") or [] if f.get("severity") in ("error", "warning")]
         self.assertEqual(bad, [])
@@ -131,6 +137,78 @@ class SkillAgyContractTest(unittest.TestCase):
         self.assertRegex(text, r"(?i)background.*wait|wait.*background|completion notification")
         # Keep existing v0.7.0 agy dialog guard intact (also asserted by test_runner_collect.py).
         self.assertIn('`"orchestrator_confirm": true`', text)
+
+    def test_auto_decide_skill_targets_review_kind(self):
+        text = self._read("auto-decide")
+        self.assertIn("status --kind review --json", text)
+
+    def test_design_review_skill_contract(self):
+        text = self._read("design-review")
+        m = re.match(r"^---\n.*?\n---\n(.*)", text, re.S)
+        self.assertIsNotNone(m)
+        self.assertLess(len(m.group(1).encode("utf-8")), AGY_SKILL_MAX_BYTES)
+        self.assertIn("ask_question", text)
+        self.assertIn("BypassSandbox", text)
+        self.assertIn("Available skills", text)
+        self.assertIn("realpath", text)
+        self.assertRegex(text, r"(?i)symlink")
+        self.assertNotIn("$HR", text)
+        self.assertIn("--draft-file", text)
+        self.assertIn("--context-file", text)
+        self.assertIn("--notes-file", text)
+        self.assertIn("--report-file", text)
+        self.assertIn("Только дизайн", text)
+        self.assertIn("Дизайн и план", text)
+        self.assertIn("Только план", text)
+        self.assertIn("run caller", text)
+        self.assertIn("run reviews", text)
+        self.assertIn("run start-reviewers", text)
+        self.assertIn("run wait", text)
+        self.assertIn("run collect", text)
+        self.assertIn("run autodecide", text)
+        self.assertIn("run finish", text)
+        self.assertIn("--kind design-review", text)
+        self.assertIn("/herdr-review:auto-decide", text)
+        self.assertRegex(text, r"(?i)single profile")
+        self.assertRegex(text, r"(?i)background.*wait|wait.*background|completion notification")
+        for block in self._bash_blocks(text):
+            self.assertNotIn("$(", block)
+            self.assertNotIn("`", block)
+            self.assertNotIn("$HR", block)
+            bare = re.sub(r"<[\w.]+>", "", block)
+            self.assertNotRegex(bare, r"[<>]")
+
+    def test_delegate_skill_contract(self):
+        text = self._read("delegate")
+        m = re.match(r"^---\n.*?\n---\n(.*)", text, re.S)
+        self.assertIsNotNone(m)
+        self.assertLess(len(m.group(1).encode("utf-8")), AGY_SKILL_MAX_BYTES)
+        self.assertIn("ask_question", text)
+        self.assertIn("BypassSandbox", text)
+        self.assertIn("Available skills", text)
+        self.assertIn("realpath", text)
+        self.assertRegex(text, r"(?i)symlink")
+        self.assertNotIn("$HR", text)
+        self.assertIn("subagent", text)
+        self.assertIn("native", text)
+        self.assertIn("superpowers:subagent-driven-development", text)
+        self.assertIn("superpowers:executing-plans", text)
+        self.assertRegex(text, r"(?i)default branch|master.*main|origin/HEAD")
+        self.assertIn("--context-file", text)
+        self.assertIn("--instructions-file", text)
+        self.assertIn("--kind delegate", text)
+        self.assertIn("run finish", text)
+        self.assertIn("herdr agent read", text)
+        self.assertIn("--source visible", text)
+        self.assertRegex(text, r"(?i)never.*herdr agent prompt.*agy|agy.*never.*herdr agent prompt")
+        self.assertRegex(text, r"(?i)single profile")
+        self.assertRegex(text, r"(?i)background.*wait|wait.*background|completion notification")
+        for block in self._bash_blocks(text):
+            self.assertNotIn("$(", block)
+            self.assertNotIn("`", block)
+            self.assertNotIn("$HR", block)
+            bare = re.sub(r"<[\w.]+>", "", block)
+            self.assertNotRegex(bare, r"[<>]")
 
     def test_runner_discovery_preserves_symlink_resolution_and_sandbox_coverage(self):
         for skill in EXPECTED_SKILLS:
@@ -180,6 +258,31 @@ class DocsAgyContractTest(unittest.TestCase):
         self.assertIn("agy plugin install", text)
         self.assertIn("/herdr-review:review", text)
         self.assertIn("/herdr-review:auto-decide", text)
+
+    def test_readme_and_smoke_cover_design_review_and_delegate(self):
+        readme = (PACKAGE_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("/herdr-review:design-review", readme)
+        self.assertIn("/herdr-review:delegate", readme)
+        self.assertIn("--kind design-review", readme)
+        self.assertIn("--kind delegate", readme)
+        self.assertIn("skills/design-review", readme)
+        self.assertIn("skills/delegate", readme)
+        self.assertIn("--checkin", readme)
+        self.assertIn("run reviews", readme)
+        self.assertIn("run caller", readme)
+
+        smoke = (PACKAGE_ROOT / "tests" / "SMOKE.md").read_text(encoding="utf-8")
+        self.assertRegex(smoke, r"(?m)^17\.")
+        self.assertRegex(smoke, r"(?m)^18\.")
+        self.assertRegex(smoke, r"(?m)^19\.")
+        self.assertIn("design-review", smoke)
+        self.assertRegex(smoke, r"(?i)non-git|не git")
+        self.assertRegex(smoke, r"(?i)codex.*onboarding|onboarding.*codex")
+        self.assertIn("delegate", smoke)
+        self.assertIn("subagent", smoke)
+        self.assertIn("native", smoke)
+        self.assertRegex(smoke, r"(?i)superpowers")
+        self.assertRegex(smoke, r"(?i)preserved|stays open|остаётся открыт|не закрывается")
 
 
 if __name__ == "__main__":

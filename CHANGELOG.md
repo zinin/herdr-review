@@ -2,6 +2,40 @@
 
 All notable changes to herdr-review will be documented here.
 
+## [0.9.0] - 2026-12-03
+
+### Added
+- `/herdr-review:design-review` skill and `herdr-review design-review` CLI workflow for multi-agent read-only review of
+  design docs, implementation plans, design+plan pairs, or unwritten in-chat drafts in parallel herdr tabs
+  (`dr-<id>: <profile>`), returning findings directly to the calling session for deduplication, codebase verification,
+  direct fixes on original files (without auto-commit), dismissals with justification, one-by-one disputed triage, and
+  optional `autodecide` (including switching mid-flow or via `/herdr-review:auto-decide`). Works in git repositories,
+  unborn-HEAD git repositories (tracking drift via the empty tree), non-git directories (refusing `$HOME`, `/`, their
+  ancestors, and system roots), and with files outside the workspace.
+- `/herdr-review:delegate` skill and `herdr-review delegate` CLI workflow for fire-and-forget handoff of a finished
+  design and plan to another harness tab (`dl-<id>: <profile>`) using explicit `superpowers` execution mode
+  (`subagent` → `superpowers:subagent-driven-development`, `native` → `superpowers:executing-plans`). Runs in a clean
+  interactive environment (omitting `HERDR_REVIEW_RUN`, `HERDR_REVIEW_AGENT`, and `GIT_OPTIONAL_LOCKS`), enforces a
+  strict fail-fast gate when `superpowers` (or subagent dispatch in `subagent` mode) is unavailable, preserves the
+  canonical plan path for SDD ledger identity (with a staged read fallback for external plans), skips worktree prompts,
+  stops before `finishing-a-development-branch`, never auto-closes the delegated tab on `finish`, supports read-only
+  live `status` overlays, and refuses implicit `close` unless targeted by path or `--kind delegate`.
+- Shared agent-lifecycle core (`herdr_review/session.py` + `AgentPool` in `herdr_review/pool.py`) with `RunKindSpec`,
+  atomic `latest` / `latest-design-review` / `latest-delegate` symlinks (`latest` stays review-only), CAS phase
+  transitions under `status.lock`, Codex startup-update guard on single-tab launches, interactive OpenCode mode and
+  `agy.delegate_rules()` allowlists for delegated sessions, and a shared `prompts/supervise-reviewers.md` supervision
+  fragment rendered into both `orchestrator.md` and `design-caller.md`.
+- CLI flags and subcommands: `--kind review|design-review|delegate` on `status` and `close`, `--checkin SEC` on
+  `run wait`, `run reviews`, `run caller`, and `--report-file PATH` on `design-review`'s `run finish`.
+
+### Changed
+- `/herdr-review:auto-decide` targets `--kind review` when invoked standalone (so intervening `design-review` or
+  `delegate` runs do not hide an active code review) and flips an active in-session `design-review` disputed loop when
+  invoked there.
+- `.antigravity-plugin/plugin.json` updates `suggestedPrompts` (within the 3-item cap) to `/herdr-review:review default`,
+  `/herdr-review:design-review`, and `/herdr-review:delegate`, and keeps description/version parity with
+  `.claude-plugin/plugin.json` and `herdr_review/__init__.py`.
+
 ## [0.8.0] - 2026-11-30
 
 ### Added

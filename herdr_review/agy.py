@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+from collections.abc import Sequence
 from pathlib import Path
 
 AGY_DIR = "agy"
@@ -135,6 +136,12 @@ def orchestrator_rules(runner: Path | str) -> list[str]:
             *(f"command({r} {sub})" for r in (f'"{runner}"', str(runner)) for sub in ("run", "status"))]
 
 
+def delegate_rules(runner: Path | str) -> list[str]:
+    """Allow rules for an agy delegate's runner commands — finish, fail, notify and phase — quoted as the prompts
+    write them and unquoted. Never `exclusive`, which runs any command."""
+    return [f"command({r} run {sub})" for r in (f'"{runner}"', str(runner)) for sub in ("finish", "fail", "notify", "phase")]
+
+
 def _permissions(user: object, own: object, allow: list[str]) -> dict:
     """The permissions of a session that adds <allow>: the rules of the user's settings (<user>) and of the profile's
     (<own>) stay, whether agy merges a session's permissions with the user's or puts them in their place."""
@@ -171,19 +178,20 @@ def session_settings(repo: Path, base: dict, command: str) -> dict:
 
 
 def prepare(run_dir: Path, repo: Path, runner: Path | str, agent: str, args: list[str], home: Path,
-            orchestrator: bool = False) -> list[str]:
+            orchestrator: bool = False, extra_allow: Sequence[str] = ()) -> list[str]:
     """Write the session settings of <agent>, whose profile passes <args>, and return the arguments it starts with: the
     settings, the run directory, where it writes, and the profile's own args. The sensor shows the status line of the
-    profile's settings, else the user's. The <orchestrator>'s settings also allow its own commands."""
+    profile's settings, else the user's. The <orchestrator>'s settings also allow its own commands, and <extra_allow>
+    adds further allow rules (merging user and profile permissions whenever any allow rules are added)."""
     value, rest = split_settings(args)
     base = load_settings(value, repo, home)
     chain = _status_line_command(base) or user_status_line(home)
     agy_dir(run_dir).mkdir(mode=0o700, parents=True, exist_ok=True)
     path = settings_path(run_dir, agent)
     document = session_settings(repo, base, sensor_command(runner, state_path(run_dir, agent), chain))
-    if orchestrator:
-        document["permissions"] = _permissions(_user_settings(home).get("permissions"), base.get("permissions"),
-                                               orchestrator_rules(runner))
+    allow = (orchestrator_rules(runner) if orchestrator else []) + list(extra_allow)
+    if allow:
+        document["permissions"] = _permissions(_user_settings(home).get("permissions"), base.get("permissions"), allow)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(json.dumps(document, indent=2, ensure_ascii=False) + "\n")

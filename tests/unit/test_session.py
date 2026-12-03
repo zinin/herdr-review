@@ -1,0 +1,531 @@
+import json
+import random
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from herdr_review.config import parse_config
+from herdr_review.gitutil import GitError
+from herdr_review.kinds import OPENCODE_CONFIG_NAME, opencode_config
+from herdr_review.launch import LaunchOptions, launch
+from herdr_review.session import (
+    RUN_KINDS,
+    RunKindSpec,
+    SessionError,
+    atomic_symlink,
+    basename_slug,
+    check_herdr_env,
+    collect_secrets,
+    make_logger,
+    new_run_id,
+    profile_spec,
+    project_slug,
+    resolve_workspace,
+    spec_for,
+    stage_doc,
+    stage_text,
+    start_single_tab_agent,
+    unfinished_runs,
+    update_latest_link,
+    validate_agy_profiles,
+    write_opencode_config,
+)
+from herdr_review.status import RunStatus
+from tests.unit.fakeherdr import FakeHerdr
+
+CODEX_UPDATE_MENU = "Update available · 0.159.2 → 0.160.0\n› 1. Update now (runs installer)\n"
+CODEX_UPDATING = "Updating Codex via `installer`...\n==> Downloading Codex CLI\n"
+CODEX_UPDATED = "🎉 Update ran successfully! Please restart Codex.\n"
+CODEX_TRUST_ON_QUIT = "Trust this folder? Codex can read, edit, and run files here.\n  1. Trust and continue\n› 2. Quit\n"
+
+
+def git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True)
+
+
+def make_repo(parent: Path, name: str = "demo") -> Path:
+    repo = parent / name
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "master")
+    git(repo, "config", "user.email", "t@example.com")
+    git(repo, "config", "user.name", "T")
+    (repo / "a.txt").write_text("one\n", encoding="utf-8")
+    git(repo, "add", "a.txt")
+    git(repo, "commit", "-q", "-m", "init")
+    git(repo, "switch", "-q", "-c", "feat/x")
+    (repo / "a.txt").write_text("two\n", encoding="utf-8")
+    git(repo, "commit", "-q", "-am", "change")
+    return repo
+
+
+class SessionTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_spec_for_defaults_legacy_runs_to_review_and_exposes_all_three_kinds(self):
+        self.assertEqual(set(RUN_KINDS), {"review", "design-review", "delegate"})
+        for legacy in (None, {}, {"run_kind": None}, "review"):
+            with self.subTest(legacy=legacy):
+                self.assertEqual(spec_for(legacy), RUN_KINDS["review"])
+
+        rev = spec_for("review")
+        self.assertIsInstance(rev, RunKindSpec)
+        self.assertEqual((rev.kind, rev.id_prefix, rev.tab_prefix, rev.latest_name), ("review", "hr", "rv", "latest"))
+        self.assertEqual(rev.phases, ("starting", "reviewing", "aggregating", "fixing", "disputed", "finished", "aborted"))
+        self.assertEqual(rev.closable_phases, ("finished", "aborted"))
+        self.assertFalse(rev.interactive_opencode)
+        self.assertTrue(rev.auto_close_allowed)
+
+        dr = spec_for({"run_kind": "design-review"})
+        self.assertEqual((dr.kind, dr.id_prefix, dr.tab_prefix, dr.latest_name),
+                         ("design-review", "dr", "dr", "latest-design-review"))
+        self.assertEqual(dr.phases, ("starting", "reviewing", "aggregating", "disputed", "finished", "aborted"))
+        self.assertEqual(dr.closable_phases, ("finished", "aborted"))
+        self.assertFalse(dr.interactive_opencode)
+        self.assertTrue(dr.auto_close_allowed)
+
+        dl = spec_for("delegate")
+        self.assertEqual((dl.kind, dl.id_prefix, dl.tab_prefix, dl.latest_name),
+                         ("delegate", "dl", "dl", "latest-delegate"))
+        self.assertEqual(dl.phases, ("starting", "delegated", "finished", "failed", "aborted"))
+        self.assertEqual(dl.closable_phases, ("finished", "failed", "aborted"))
+        self.assertTrue(dl.interactive_opencode)
+        self.assertFalse(dl.auto_close_allowed)
+
+        with self.assertRaises(SessionError):
+            spec_for("unknown-kind")
+        with self.assertRaises(SessionError):
+            spec_for({"run_kind": "unknown-kind"})
+
+    def test_resolve_workspace_refuses_home_and_root_outside_git(self):
+        users_dir = self.root / "users"
+        fake_home = users_dir / "fake-home"
+        fake_home.mkdir(parents=True)
+        environ = {"HOME": str(fake_home)}
+
+        # Unsafe roots outside git (explicit set, ancestors of $HOME, and top-level dirs) are refused.
+        with mock.patch("herdr_review.session.gitutil.try_repo_root", return_value=None):
+            for unsafe in (
+                fake_home,
+                users_dir,
+                self.root,
+                Path("/"),
+                Path("/tmp"),
+                Path("/var"),
+                Path("/etc"),
+                Path("/usr"),
+                Path("/opt"),
+                Path("/srv"),
+            ):
+                with self.subTest(unsafe=str(unsafe)):
+                    with self.assertRaisesRegex(SessionError, "refusing to run outside git"):
+                        resolve_workspace(unsafe, require_git=False, environ=environ)
+
+            # allow_unsafe_root=True permits status/close lookup in those directories.
+            for allowed in (fake_home, users_dir, Path("/"), Path("/tmp"), Path("/opt")):
+                with self.subTest(allowed=str(allowed)):
+                    workdir, is_git = resolve_workspace(allowed, require_git=False, allow_unsafe_root=True, environ=environ)
+                    self.assertEqual(workdir, allowed.resolve())
+                    self.assertFalse(is_git)
+
+        # Real non-git nested project directory (including under $HOME) succeeds with is_git=False.
+        for project in (self.root / "greenfield-app", fake_home / "project"):
+            with self.subTest(project=str(project)):
+                project.mkdir()
+                workdir, is_git = resolve_workspace(project, require_git=False, environ=environ)
+                self.assertEqual(workdir, project.resolve())
+                self.assertFalse(is_git)
+
+        # require_git=True still refuses a non-git directory.
+        with self.assertRaisesRegex(SessionError, "not inside a git repository"):
+            resolve_workspace(project, require_git=True, environ=environ)
+
+        # Real git repository succeeds with is_git=True and returns the repo root.
+        repo = make_repo(self.root)
+        sub = repo / "nested"
+        sub.mkdir()
+        workdir, is_git = resolve_workspace(sub, require_git=False, environ=environ)
+        self.assertEqual(workdir, repo.resolve())
+        self.assertTrue(is_git)
+
+    def test_resolve_workspace_propagates_real_git_error_when_non_git_allowed(self):
+        project = self.root / "dubious-repo"
+        project.mkdir()
+        with mock.patch("herdr_review.session.gitutil.try_repo_root", side_effect=GitError("fatal: detected dubious ownership")):
+            with self.assertRaisesRegex(SessionError, "dubious ownership"):
+                resolve_workspace(project, require_git=False)
+            with self.assertRaisesRegex(SessionError, "dubious ownership"):
+                resolve_workspace(project, require_git=False, allow_unsafe_root=True)
+
+    def test_stage_doc_keeps_in_repo_path_and_copies_external_by_role(self):
+        workdir = self.root / "work"
+        workdir.mkdir()
+        run_dir = self.root / "run"
+        run_dir.mkdir(mode=0o700)
+
+        # In-repo file stays at its resolved path without copying.
+        in_repo = workdir / "docs" / "spec.md"
+        in_repo.parent.mkdir()
+        in_repo.write_text("# Spec\n", encoding="utf-8")
+        path, staged = stage_doc(in_repo, "design", workdir, run_dir)
+        self.assertEqual(path, in_repo.resolve())
+        self.assertFalse(staged)
+        self.assertFalse((run_dir / "docs").exists())
+
+        # External .md file is copied to <run_dir>/docs/design.md with mode 0o600.
+        ext_design = self.root / "external" / "my-spec.md"
+        ext_design.parent.mkdir()
+        ext_design.write_text("# External Design\n", encoding="utf-8")
+        copy_path, staged = stage_doc(ext_design, "design", workdir, run_dir)
+        self.assertTrue(staged)
+        self.assertEqual(copy_path, run_dir / "docs" / "design.md")
+        self.assertEqual(copy_path.read_text(encoding="utf-8"), "# External Design\n")
+        self.assertEqual(stat.S_IMODE(copy_path.stat().st_mode), 0o600)
+
+        # Re-staging the already-staged file does not truncate its content.
+        copy_again, staged_again = stage_doc(copy_path, "design", workdir, run_dir)
+        self.assertTrue(staged_again)
+        self.assertEqual(copy_again, copy_path)
+        self.assertEqual(copy_again.read_text(encoding="utf-8"), "# External Design\n")
+
+        # External non-.md suffix is preserved; missing suffix defaults to .md.
+        ext_txt = self.root / "external" / "notes.txt"
+        ext_txt.write_text("notes\n", encoding="utf-8")
+        txt_copy, staged = stage_doc(ext_txt, "notes", workdir, run_dir)
+        self.assertTrue(staged)
+        self.assertEqual(txt_copy, run_dir / "docs" / "notes.txt")
+
+        ext_no_ext = self.root / "external" / "PLAN"
+        ext_no_ext.write_text("steps\n", encoding="utf-8")
+        plan_copy, staged = stage_doc(ext_no_ext, "plan", workdir, run_dir)
+        self.assertTrue(staged)
+        self.assertEqual(plan_copy, run_dir / "docs" / "plan.md")
+
+        # Missing source and unknown ~user raise SessionError.
+        with self.assertRaises(SessionError):
+            stage_doc(self.root / "external" / "missing.md", "context", workdir, run_dir)
+        with self.assertRaises(SessionError):
+            stage_doc(Path("~nosuchuser_herdr_review/doc.md"), "design", workdir, run_dir)
+
+        # stage_text writes UTF-8 with mode 0o600 and refuses path traversal outside run_dir.
+        written = stage_text("short notes\n", run_dir, "docs/context.md")
+        self.assertEqual(written, run_dir / "docs" / "context.md")
+        self.assertEqual(written.read_text(encoding="utf-8"), "short notes\n")
+        self.assertEqual(stat.S_IMODE(written.stat().st_mode), 0o600)
+
+        with self.assertRaises(SessionError):
+            stage_text("bad", run_dir, "../escape.md")
+
+    def test_atomic_symlink_replaces_existing_link_atomically(self):
+        project_dir = self.root / "runs" / "proj-123456"
+        r1 = project_dir / "20261203-100000-hr0001"
+        r2 = project_dir / "20261203-100100-hr0002"
+        d1 = project_dir / "20261203-100200-dr0001"
+        d2 = project_dir / "20261203-100300-dr0002"
+        l1 = project_dir / "20261203-100400-dl0001"
+        for d in (r1, r2, d1, d2, l1):
+            d.mkdir(parents=True)
+
+        self.assertIsNone(update_latest_link(project_dir, r1, "review"))
+        self.assertEqual((project_dir / "latest").resolve(), r1.resolve())
+        self.assertFalse((project_dir / "latest-design-review").exists())
+        self.assertFalse((project_dir / "latest-delegate").exists())
+
+        self.assertIsNone(update_latest_link(project_dir, d1, "design-review"))
+        self.assertEqual((project_dir / "latest").resolve(), r1.resolve())
+        self.assertEqual((project_dir / "latest-design-review").resolve(), d1.resolve())
+        self.assertFalse((project_dir / "latest-delegate").exists())
+
+        self.assertIsNone(update_latest_link(project_dir, l1, "delegate"))
+        self.assertEqual((project_dir / "latest").resolve(), r1.resolve())
+        self.assertEqual((project_dir / "latest-design-review").resolve(), d1.resolve())
+        self.assertEqual((project_dir / "latest-delegate").resolve(), l1.resolve())
+
+        # Replace existing links atomically without leaving temporary files behind.
+        self.assertIsNone(update_latest_link(project_dir, r2, "review"))
+        self.assertIsNone(update_latest_link(project_dir, d2, "design-review"))
+        self.assertEqual((project_dir / "latest").resolve(), r2.resolve())
+        self.assertEqual((project_dir / "latest-design-review").resolve(), d2.resolve())
+        self.assertEqual((project_dir / "latest-delegate").resolve(), l1.resolve())
+        self.assertEqual(list(project_dir.glob("*.tmp")), [])
+
+        # atomic_symlink cleans up its temporary link when os.replace fails.
+        with mock.patch("herdr_review.session.os.replace", side_effect=OSError("boom")):
+            warn = update_latest_link(project_dir, r1, "review")
+        self.assertIsNotNone(warn)
+        self.assertIn("cannot update", warn)
+        self.assertEqual((project_dir / "latest").resolve(), r2.resolve())
+        self.assertEqual(list(project_dir.glob("*.tmp")), [])
+
+    def test_unfinished_runs_worded_per_kind_and_skips_failed_delegate(self):
+        project_dir = self.root / "runs" / "proj-abcdef"
+        entries = [
+            ("01-rev-active", "review", "reviewing"),
+            ("02-rev-legacy", None, "disputed"),
+            ("03-rev-done", "review", "finished"),
+            ("04-rev-aborted", "review", "aborted"),
+            ("05-dr-active", "design-review", "aggregating"),
+            ("06-dr-done", "design-review", "finished"),
+            ("07-dr-aborted", "design-review", "aborted"),
+            ("08-dl-active", "delegate", "delegated"),
+            ("09-dl-done", "delegate", "finished"),
+            ("10-dl-failed", "delegate", "failed"),
+            ("11-dl-aborted", "delegate", "aborted"),
+        ]
+        for name, kind, phase in entries:
+            d = project_dir / name
+            d.mkdir(parents=True)
+            (d / "status.json").write_text(json.dumps({"agents": {}, "phase": phase}), encoding="utf-8")
+            if kind is not None:
+                (d / "run.json").write_text(json.dumps({"run_kind": kind}), encoding="utf-8")
+        # Symlinks such as latest* must be ignored.
+        atomic_symlink(project_dir / "latest", "01-rev-active")
+        atomic_symlink(project_dir / "latest-design-review", "05-dr-active")
+        atomic_symlink(project_dir / "latest-delegate", "08-dl-active")
+
+        warnings = unfinished_runs(project_dir)
+        self.assertEqual(len(warnings), 4)
+        by_name = {name: next(w for w in warnings if name in w) for name in ("01-rev-active", "02-rev-legacy", "05-dr-active", "08-dl-active")}
+        # Terminal phases (including failed delegate) do not warn.
+        for skipped in ("03-rev-done", "04-rev-aborted", "06-dr-done", "07-dr-aborted", "09-dl-done", "10-dl-failed", "11-dl-aborted"):
+            self.assertFalse(any(skipped in w for w in warnings), f"unexpected warning for {skipped}: {warnings}")
+        # Distinct wordings per kind, legacy matches review wording.
+        prefixes = {k: by_name[n].split(n)[0] for k, n in (("review", "01-rev-active"), ("legacy", "02-rev-legacy"),
+                                                            ("design-review", "05-dr-active"), ("delegate", "08-dl-active"))}
+        self.assertEqual(prefixes["review"], prefixes["legacy"])
+        self.assertEqual(len({prefixes["review"], prefixes["design-review"], prefixes["delegate"]}), 3)
+        self.assertIn("not finished", by_name["01-rev-active"])
+        self.assertIn("design-review", by_name["05-dr-active"])
+        self.assertIn("delegat", by_name["08-dl-active"].lower())
+
+    def test_start_single_tab_agent_refuses_codex_update_screen_without_prompting(self):
+        cases = (
+            ("mcp_check update menu", False, CODEX_UPDATE_MENU, None, "shows a startup update screen"),
+            ("mcp_check installer", False, CODEX_UPDATING, None, "is running or finished a startup update"),
+            ("mcp_check updated needs restart", False, CODEX_UPDATED, None, "is running or finished a startup update"),
+            ("agent_not_ready directly on update menu", True, CODEX_UPDATE_MENU, None, "shows a startup update screen"),
+            ("agent_not_ready trust then update menu", True, CODEX_TRUST_ON_QUIT, [CODEX_UPDATE_MENU], "shows a startup update screen"),
+        )
+        for idx, (label, not_ready, initial_screen, after_wait, expected_phrase) in enumerate(cases):
+            with self.subTest(case=label):
+                run_dir = self.root / f"codex-{idx}"
+                run_dir.mkdir(mode=0o700)
+                status = RunStatus.create(run_dir, run_id="dl0001", repo=str(self.root))
+                herdr = FakeHerdr()
+                agent_name = "dl0001-codex"
+                if not_ready:
+                    herdr.start_errors[agent_name] = ("agent_not_ready", "blocked during startup")
+                herdr.screens[agent_name] = initial_screen
+                if after_wait is not None:
+                    herdr.screens_after_wait[agent_name] = list(after_wait)
+                recorded: list[tuple[str, str]] = []
+                spec = {"name": agent_name, "profile": "codex", "kind": "codex", "args": ["-m", "gpt-5.5"], "env_keys": []}
+
+                with self.assertRaises(SessionError) as ctx:
+                    start_single_tab_agent(
+                        herdr=herdr,
+                        status=status,
+                        run_dir=run_dir,
+                        workspace_id="w1",
+                        workdir=self.root,
+                        spec=spec,
+                        tab_label="dl-dl0001: codex",
+                        env={},
+                        prompt_text="Read handoff.md",
+                        role_label="delegate",
+                        log=lambda _: None,
+                        status_record_cb=lambda t, p: recorded.append((t, p)),
+                    )
+
+                msg = str(ctx.exception)
+                self.assertIn("Codex", msg)
+                self.assertIn(expected_phrase, msg)
+                self.assertIn("w1:t2", msg)
+                self.assertIn(f"Run directory: {run_dir}", msg)
+                self.assertEqual(recorded, [("w1:t2", "w1:p2")])
+                self.assertEqual(herdr.calls_named("agent_prompt"), [])
+                self.assertEqual(herdr.calls_named("tab_close"), [])
+                disk = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+                self.assertEqual(disk["phase"], "aborted")
+                self.assertEqual(disk["abort_reason"], msg)
+
+    def test_start_single_tab_agent_rechecks_screen_before_stalled_prompt_retry(self):
+        mcp_dialog = (
+            "2 new MCP servers found in this project:\n"
+            "  • atlassian\n"
+            "  • context7\n"
+            "❯ 1. Use all project MCP servers\n"
+            "  2. Continue without\n"
+        )
+        blocked_cases = (
+            ("claude MCP dialog", "claude", "claude", ["idle\n", mcp_dialog], "a dialog the runner never answers"),
+            ("codex update menu", "codex", "codex", ["idle\n", CODEX_UPDATE_MENU], "Codex shows a startup update screen"),
+            ("codex updating", "codex", "codex", ["idle\n", CODEX_UPDATING], "Codex is running or finished a startup update"),
+            ("unreadable screen", "claude", "claude", ["idle\n", None, None], "the screen could not be read to check for a dialog"),
+        )
+        for idx, (label, profile, kind, reads, expected_phrase) in enumerate(blocked_cases):
+            with self.subTest(case=label):
+                run_dir = self.root / f"retry-block-{idx}"
+                run_dir.mkdir(mode=0o700)
+                status = RunStatus.create(run_dir, run_id="dl0001", repo=str(self.root))
+                herdr = FakeHerdr()
+                agent_name = f"dl0001-{profile}"
+                herdr.reads[agent_name] = list(reads)
+                herdr.prompt_errors[agent_name] = ("agent_prompt_stalled", "no activity")
+                spec = {"name": agent_name, "profile": profile, "kind": kind, "args": [], "env_keys": []}
+
+                with self.assertRaises(SessionError) as ctx:
+                    start_single_tab_agent(
+                        herdr=herdr,
+                        status=status,
+                        run_dir=run_dir,
+                        workspace_id="w1",
+                        workdir=self.root,
+                        spec=spec,
+                        tab_label=f"dl-dl0001: {profile}",
+                        env={},
+                        prompt_text="Read handoff.md",
+                        role_label="delegate",
+                        log=lambda _: None,
+                        status_record_cb=lambda t, p: None,
+                    )
+
+                msg = str(ctx.exception)
+                self.assertIn(expected_phrase, msg)
+                self.assertIn("no second prompt was sent", msg)
+                self.assertIn("w1:t2", msg)
+                self.assertIn(f"Run directory: {run_dir}", msg)
+                self.assertEqual(len(herdr.calls_named("agent_prompt")), 1)
+                self.assertEqual(herdr.calls_named("tab_close"), [])
+                disk = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+                self.assertEqual(disk["phase"], "aborted")
+                self.assertEqual(disk["abort_reason"], msg)
+
+        # (d) Clean screen still gets exactly one second prompt and succeeds.
+        clean_dir = self.root / "retry-clean"
+        clean_dir.mkdir(mode=0o700)
+        clean_status = RunStatus.create(clean_dir, run_id="dl0002", repo=str(self.root))
+        herdr_clean = FakeHerdr()
+        herdr_clean.reads["dl0002-codex"] = ["idle\n", "idle\n"]
+        herdr_clean.prompt_errors["dl0002-codex"] = ("agent_prompt_stalled", "no activity")
+        spec_clean = {"name": "dl0002-codex", "profile": "codex", "kind": "codex", "args": [], "env_keys": []}
+        tab_id, pane_id = start_single_tab_agent(
+            herdr=herdr_clean,
+            status=clean_status,
+            run_dir=clean_dir,
+            workspace_id="w1",
+            workdir=self.root,
+            spec=spec_clean,
+            tab_label="dl-dl0002: codex",
+            env={},
+            prompt_text="Read handoff.md",
+            role_label="delegate",
+            log=lambda _: None,
+            status_record_cb=lambda t, p: None,
+        )
+        self.assertEqual((tab_id, pane_id), ("w1:t2", "w1:p2"))
+        self.assertEqual(len(herdr_clean.calls_named("agent_prompt")), 2)
+        self.assertEqual(json.loads((clean_dir / "status.json").read_text(encoding="utf-8"))["phase"], "starting")
+
+    def test_check_herdr_env_validates_env_server_and_runner(self):
+        herdr = FakeHerdr()
+        runner = self.root / "herdr-review"
+        runner.write_text("#!/bin/sh\n", encoding="utf-8")
+
+        with self.assertRaisesRegex(SessionError, "HERDR_ENV"):
+            check_herdr_env(herdr, {}, runner)
+        with self.assertRaisesRegex(SessionError, "HERDR_WORKSPACE_ID"):
+            check_herdr_env(herdr, {"HERDR_ENV": "1"}, runner)
+        herdr.server_running = False
+        with self.assertRaisesRegex(SessionError, "herdr server is not running"):
+            check_herdr_env(herdr, {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w1"}, runner)
+        herdr.server_running = True
+        with self.assertRaisesRegex(SessionError, "runner not found"):
+            check_herdr_env(herdr, {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w1"}, self.root / "missing")
+        self.assertEqual(check_herdr_env(herdr, {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w7"}, runner), "w7")
+
+    def test_new_run_id_slugs_secrets_logger_and_profile_helpers(self):
+        self.assertRegex(new_run_id(), r"^hr[a-z0-9]{4}$")
+        self.assertRegex(new_run_id("dr", random.Random(1)), r"^dr[a-z0-9]{4}$")
+        self.assertEqual(new_run_id("dl", random.Random(42)), new_run_id("dl", random.Random(42)))
+        self.assertEqual(basename_slug(Path("/x/My Project")), "my-project")
+        self.assertEqual(basename_slug(Path("/")), "repo")
+        self.assertRegex(project_slug(Path("/x/My Project")), r"^my-project-[0-9a-f]{6}$")
+
+        raw = {
+            "profiles": {
+                "claude": {"kind": "claude", "args": ["--model", "opus"], "env": {"ANTHROPIC_AUTH_TOKEN": "Bearer ${RAW_TOKEN}", "ANTHROPIC_MODEL": "opus"}},
+                "agy-bad": {"kind": "agy", "args": ["--settings", "no-such-file.json"]},
+                "op": {"kind": "opencode", "args": []},
+            },
+        }
+        environ = {"RAW_TOKEN": "raw-secret-123"}
+        cfg = parse_config(raw, environ)
+        secrets = collect_secrets(cfg, environ)
+        self.assertIn("Bearer raw-secret-123", secrets)
+        self.assertIn("raw-secret-123", secrets)
+        self.assertNotIn("opus", secrets)
+
+        spec = profile_spec(cfg, "op", "dr0001-op", self.root / "runs", self.root)
+        self.assertEqual(spec, {"name": "dr0001-op", "profile": "op", "kind": "opencode", "args": ["--standalone"], "env_keys": []})
+
+        with self.assertRaisesRegex(SessionError, "profile 'agy-bad'"):
+            validate_agy_profiles(cfg, ["claude", "agy-bad"], self.root, self.root)
+
+        log_path = self.root / "runner.log"
+        log = make_logger(log_path, "delegate")
+        log("started worker")
+        self.assertIn(" delegate: started worker\n", log_path.read_text(encoding="utf-8"))
+
+    def test_write_opencode_config_respects_interactive_flag(self):
+        run_non = self.root / "run-non"
+        run_non.mkdir()
+        write_opencode_config(run_non, [{"kind": "claude"}])
+        self.assertFalse((run_non / OPENCODE_CONFIG_NAME).exists())
+
+        write_opencode_config(run_non, [{"kind": "opencode"}], interactive=False)
+        self.assertEqual(json.loads((run_non / OPENCODE_CONFIG_NAME).read_text(encoding="utf-8")), opencode_config(run_non, interactive=False))
+
+        run_int = self.root / "run-int"
+        run_int.mkdir()
+        write_opencode_config(run_int, [{"kind": "opencode"}], interactive=True)
+        self.assertEqual(json.loads((run_int / OPENCODE_CONFIG_NAME).read_text(encoding="utf-8")), opencode_config(run_int, interactive=True))
+
+    def test_launch_records_run_kind_and_is_git_in_run_json(self):
+        repo = make_repo(self.root, "RepoOne")
+        raw = {
+            "profiles": {
+                "claude": {"kind": "claude", "args": ["--model", "opus"]},
+                "codex": {"kind": "codex", "args": ["-m", "gpt-5.5"]},
+            },
+            "presets": {"default": {"reviewers": ["claude", "codex"], "orchestrator": "claude", "fixer": "codex"}},
+        }
+        cfg = parse_config(raw, {})
+        cfg.settings.runs_dir = self.root / "runs"
+        runner = self.root / "bin" / "herdr-review"
+        runner.parent.mkdir()
+        runner.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        res = launch(
+            LaunchOptions(),
+            cfg,
+            FakeHerdr(),
+            {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w1"},
+            repo,
+            runner,
+            which=lambda k: f"/usr/bin/{k}",
+            run_id="hrkind",
+        )
+        run_json = json.loads((Path(res["run_dir"]) / "run.json").read_text(encoding="utf-8"))
+        self.assertEqual(run_json["run_kind"], "review")
+        self.assertIs(run_json["is_git"], True)
+
+
+if __name__ == "__main__":
+    unittest.main()

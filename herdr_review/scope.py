@@ -95,11 +95,74 @@ def exclusive_rules(runner: Path | str) -> str:
     return render_file(PROMPTS_DIR / "exclusive.md", {"RUNNER": str(runner)}).strip()
 
 
+def orchestrator_fixer_dialog_rule(run_dir: Path | str, fixer_name: str) -> str:
+    """Fixer-specific permission dialog bullet embedded into `supervision_rules()` for code review."""
+    return (
+        "       - the fixer: changing repository files is its job, and so is everything else its task file asks for → "
+        f"confirm; deleting, moving or renaming a path from `{run_dir}/uncommitted.txt` → refuse. Committing follows "
+        "the scope. In scope `commits` committing its fixes is its job too → confirm, but staging or committing a path "
+        f"from `{run_dir}/uncommitted.txt` or from \"Files changed during the review\" in its task file (`git add "
+        "<path>`, `git commit … -- <path>`) → refuse. In scope `worktree` it commits nothing: any `git add` or `git "
+        "commit` → refuse with the dialog's own \"no\" option, then "
+        f"`herdr agent prompt {fixer_name} \"Stage nothing and commit nothing: nothing is committed in this scope, "
+        "as your task file says.\"`;"
+    )
+
+
+def supervision_rules(runner: Path | str, run_dir: Path | str, checkin_sec: int, *, fixer_rule: str = "") -> str:
+    """Shared Phase 1/Phase 2 reviewer-supervision rules rendered into both `orchestrator.md` and `design-caller.md`."""
+    fixer_block = ""
+    if fixer_rule.strip():
+        text = fixer_rule.strip("\n")
+        if text.lstrip().startswith("- "):
+            fixer_block = "\n" + (text if text.startswith("       - ") else f"       {text.lstrip()}")
+        else:
+            fixer_block = f"\n       - {text.lstrip()}"
+    return render_file(PROMPTS_DIR / "supervise-reviewers.md", {
+        "RUNNER": str(runner),
+        "RUN_DIR": str(run_dir),
+        "CHECKIN_SEC": str(checkin_sec),
+        "FIXER_DIALOG_RULE": fixer_block,
+    }).strip()
+
+
+def design_workspace_rules(is_git: bool, workdir: Path | str, scratch_dir: Path | str) -> str:
+    """Read-only workspace hard rules for `design-reviewer.md`, adapting to git vs non-git workspaces."""
+    if is_git:
+        return (
+            f"- `{workdir}` is a git repository. Do NOT modify, move, or delete any file in the working tree, "
+            "tracked or untracked, and do NOT create files in it. Reading files (committed or uncommitted), "
+            "`git diff`, `git log`, `git status`, and running the project's own tests — through the wrapper "
+            "that Heavy Commands below describes — are fine as long as they write only into gitignored paths. "
+            "Do NOT run `git add`, `git commit`, `git stash`, `git checkout`, `git reset`, or anything else "
+            "that changes the tree or the index.\n"
+            f"- If you need a writable copy of the repository, copy it with `git clone \"{workdir}\" "
+            f"\"{scratch_dir}/repo\"`. Never use `git worktree add`: it registers the copy in the repository "
+            "and can create a branch there. Never run git in a copy made with `cp` or `rsync`: in a linked "
+            "worktree `.git` is a file that points back at the repository, so such a copy shares its HEAD, "
+            "index and branches."
+        )
+    return (
+        f"- `{workdir}` is a plain directory (not a git repository). Do NOT modify, move, or delete any "
+        "file in it, and do NOT create files in it. Reading files and running read-only inspections or "
+        "the project's own tests — through the wrapper that Heavy Commands below describes — are fine as "
+        f"long as they leave `{workdir}` untouched.\n"
+        f"- If you need a writable copy for experiments, copy only what you need into `{scratch_dir}`."
+    )
+
+
 def kind_rules(kind: str, role: str, runner: Path | str) -> str:
     """What an agent of <kind> reads in its prompt beyond the rules every agent reads: for agy, its sandbox, its
-    background tasks and CLAUDE.md. <role> is "reviewer", "fixer" or "orchestrator"; only the fixer is told to run
-    `git add` and `git commit` outside the sandbox, which a reviewer never runs. "" for other kinds; otherwise the block
-    after a blank line, so a template ends a paragraph with it."""
+    background tasks and CLAUDE.md; for codex in the `delegate` role, sandbox escalation for runner socket calls.
+    <role> is "reviewer", "fixer", "orchestrator", or "delegate"; only the fixer and delegate are told to run
+    `git add` and `git commit` outside the sandbox, which a reviewer never runs. "" for other kinds; otherwise the
+    block after a blank line, so a template ends a paragraph with it."""
+    if role == "delegate":
+        if kind == "agy":
+            return "\n\n" + render_file(PROMPTS_DIR / "agy-delegate.md", {"RUNNER": str(runner)}).strip()
+        if kind == "codex":
+            return "\n\n" + render_file(PROMPTS_DIR / "codex-delegate.md", {"RUNNER": str(runner)}).strip()
+        return ""
     if kind != "agy":
         return ""
     if role == "orchestrator":

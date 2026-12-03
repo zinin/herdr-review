@@ -107,26 +107,31 @@ def left_out_add_dirs(kind: str, args: list[str], runs_dir: Path | str, agent_di
     return _startup(kind, args, runs_dir, agent_dir)[1]
 
 
-def startup_env(kind: str, run_dir: Path | str) -> dict[str, str]:
+def startup_env(kind: str, run_dir: Path | str, *, interactive: bool = False) -> dict[str, str]:
     """What an agent of <kind> takes into its environment from the run, under its profile's env: an opencode
-    agent's server reads the run's session config from OPENCODE_CONFIG, and none of the repository's own."""
+    agent's server reads the run's session config from OPENCODE_CONFIG, and none of the repository's own
+    unless <interactive> is True."""
     if kind == "opencode":
-        return {OPENCODE_CONFIG_ENV: str(Path(run_dir) / OPENCODE_CONFIG_NAME), OPENCODE_PROJECT_CONFIG_ENV: "1"}
+        env = {OPENCODE_CONFIG_ENV: str(Path(run_dir) / OPENCODE_CONFIG_NAME)}
+        if not interactive:
+            env[OPENCODE_PROJECT_CONFIG_ENV] = "1"
+        return env
     return {}
 
 
-def opencode_config(run_dir: Path | str) -> dict:
+def opencode_config(run_dir: Path | str, *, interactive: bool = False) -> dict:
     """The session config of a run's opencode agents. Every agent reads and writes its run directory, which lies
     outside the repository, where OpenCode asks first; the rule allows that directory alone, not the other runs
-    beside it: OpenCode checks `<directory>/*`, and its `*` crosses `/`. OpenCode also asks before it reads a
-    `.env` file, and an opencode orchestrator has nobody to answer: such reads are denied instead, the examples
-    still allowed, which OpenCode's last matching rule decides. The question tool's form would block an agent
-    nobody sits at. A denied tool answers the model with `Permission denied`."""
+    beside it: OpenCode checks `<directory>/*`, and its `*` crosses `/`. Unless <interactive> is True, OpenCode
+    also asks before it reads a `.env` file and an opencode orchestrator has nobody to answer, so such reads are
+    denied instead (the examples still allowed, which OpenCode's last matching rule decides) and the question
+    tool is denied because its form would block an agent nobody sits at. A denied tool answers the model with
+    `Permission denied`."""
+    permission: dict = {"external_directory": {f"{run_dir}/*": "allow"}}
+    if not interactive:
+        permission["read"] = {"*.env": "deny", "*.env.*": "deny", "*.env.example": "allow"}
+        permission["question"] = "deny"
     return {
         "$schema": "https://opencode.ai/config.json",
-        "permission": {
-            "external_directory": {f"{run_dir}/*": "allow"},
-            "read": {"*.env": "deny", "*.env.*": "deny", "*.env.example": "allow"},
-            "question": "deny",
-        },
+        "permission": permission,
     }

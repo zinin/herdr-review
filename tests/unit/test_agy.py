@@ -142,7 +142,7 @@ class SettingsTest(unittest.TestCase):
         prefixes = [re.fullmatch(r"command\((.*)\)", rule).group(1).split()
                     for rule in agy.orchestrator_rules(self.runner)]
         named = set()
-        for name in ("orchestrator.md", "agy-orchestrator.md"):
+        for name in ("orchestrator.md", "agy-orchestrator.md", "supervise-reviewers.md"):
             named |= set(re.findall(r"herdr agent ([a-z-]+)", (PROMPTS_DIR / name).read_text(encoding="utf-8")))
         self.assertTrue(named)
         for sub in sorted(named):
@@ -152,6 +152,39 @@ class SettingsTest(unittest.TestCase):
 
     def test_a_worker_gets_no_permission_rules(self):
         self.assertNotIn("permissions", self.prepare()[1])
+
+    def test_delegate_rules_and_extra_allow_merge_permissions_without_orchestrator(self):
+        rules = agy.delegate_rules("/opt/hr/bin/herdr-review")
+        self.assertIn('command("/opt/hr/bin/herdr-review" run finish)', rules)
+        self.assertIn('command("/opt/hr/bin/herdr-review" run fail)', rules)
+        self.assertIn('command("/opt/hr/bin/herdr-review" run notify)', rules)
+        self.assertIn('command("/opt/hr/bin/herdr-review" run phase)', rules)
+        self.assertIn("command(/opt/hr/bin/herdr-review run finish)", rules)
+        self.assertIn("command(/opt/hr/bin/herdr-review run fail)", rules)
+        self.assertIn("command(/opt/hr/bin/herdr-review run notify)", rules)
+        self.assertIn("command(/opt/hr/bin/herdr-review run phase)", rules)
+        self.assertEqual(len(rules), 8)
+        self.assertTrue(all("exclusive" not in r for r in rules))
+
+        user = self.home / ".gemini" / "antigravity-cli" / "settings.json"
+        user.write_text(json.dumps({"permissions": {"allow": ["mcp(x/y)"], "deny": ["command(rm -rf)"]}}))
+        before = user.read_text()
+        runner_rules = agy.delegate_rules(self.runner)
+        agy.prepare(
+            self.run_dir,
+            self.repo,
+            self.runner,
+            "hr-del",
+            ["--settings", '{"permissions": {"allow": ["command(git)"], "ask": ["command(curl)"]}}'],
+            self.home,
+            orchestrator=False,
+            extra_allow=runner_rules,
+        )
+        perms = json.loads(agy.settings_path(self.run_dir, "hr-del").read_text())["permissions"]
+        self.assertEqual(perms["allow"], ["mcp(x/y)", "command(git)", *runner_rules])
+        self.assertEqual((perms["ask"], perms["deny"]), (["command(curl)"], ["command(rm -rf)"]))
+        self.assertNotIn("command(herdr agent read)", perms["allow"])
+        self.assertEqual(user.read_text(), before)
 
     def test_a_secret_in_the_profiles_settings_stays_out_of_the_arguments(self):
         args, _ = self.prepare(["--settings", '{"env": {"API_KEY": "s3cret-value"}}'])
