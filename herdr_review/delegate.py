@@ -322,9 +322,14 @@ def launch_delegate(
     except SessionError as e:
         raise DelegateError(str(e)) from e
 
-    status.agent(worker["name"])["prompted"] = True
-    status.set_agent_state(worker["name"], "working")
-    status.set_phase("delegated", allowed_phases=kind_spec.phases)
+    found = status.transition_phase(
+        ("starting",),
+        "delegated",
+        allowed_phases=kind_spec.phases,
+        agents={worker["name"]: {"prompted": True, "state": "working"}},
+    )
+    if found is not None:
+        log(f"run moved to phase {found} before the launch finished; left as is")
 
     warn = update_latest_link(project_dir, run_dir, "delegate")
     if warn:
@@ -346,6 +351,7 @@ def launch_delegate(
         "kind": worker["kind"],
         "mode": opts.mode,
         "skill": skill_name,
+        "phase": found or "delegated",
         "tab": tab_id,
         "pane": pane_id,
         "docs": docs,
@@ -401,9 +407,9 @@ class DelegateWorkflow(AgentPool):
     def finish(self) -> dict:
         self._reload()
         phase = self.status.data.get("phase")
-        if phase not in ("delegated", "aborted"):
+        if phase not in ("starting", "delegated", "aborted"):
             raise RunnerError(
-                f"cannot finish delegate run {self.run_id} in phase '{phase}' (expected delegated or aborted)"
+                f"cannot finish delegate run {self.run_id} in phase '{phase}' (expected starting, delegated or aborted)"
             )
         if self.run.get("is_git"):
             if self.run.get("head") is None:
@@ -430,17 +436,21 @@ class DelegateWorkflow(AgentPool):
         else:
             recorded = []
 
-        self.status.set("commits", recorded)
-        self.status.set("waiting_for_user", False)
-        if phase == "aborted":
-            self.status.set("abort_reason", None)
         worker_name = self._worker_name()
-        if worker_name is not None:
-            self._set_state(worker_name, "done")
         try:
-            self.status.set_phase("finished", allowed_phases=self.spec.phases)
+            found = self.status.transition_phase(
+                ("starting", "delegated", "aborted"),
+                "finished",
+                allowed_phases=self.spec.phases,
+                fields={"commits": recorded, "waiting_for_user": False, "abort_reason": None},
+                agents={worker_name: {"state": "done", "background": None}} if worker_name is not None else None,
+            )
         except StatusError as e:
             raise RunnerError(str(e)) from e
+        if found is not None:
+            raise RunnerError(f"cannot finish delegate run {self.run_id}: it is in phase '{found}' now")
+        if worker_name is not None:
+            self._relabel(worker_name, "done")
 
         profile = self._worker_profile(worker_name)
         self.herdr.notification_show(
@@ -454,22 +464,25 @@ class DelegateWorkflow(AgentPool):
     def fail(self, name: str, reason: str) -> dict:
         self._reload()
         phase = self.status.data.get("phase")
-        if phase not in ("delegated", "aborted"):
+        if phase not in ("starting", "delegated", "aborted"):
             raise RunnerError(
-                f"cannot fail delegate run {self.run_id} in phase '{phase}' (expected delegated or aborted)"
+                f"cannot fail delegate run {self.run_id} in phase '{phase}' (expected starting, delegated or aborted)"
             )
         self._agent(name)
-        if not self._set_state(name, "failed", reason=reason, last_screen=self._last_screen(name)):
-            raise RunnerError(
-                f"{name} changed while failing; current state: {self.status.agent(name)['state']}; run fail again"
-            )
-        self.status.set("waiting_for_user", False)
-        if phase == "aborted":
-            self.status.set("abort_reason", None)
+        last_screen = self._last_screen(name)
         try:
-            self.status.set_phase("failed", allowed_phases=self.spec.phases)
+            found = self.status.transition_phase(
+                ("starting", "delegated", "aborted"),
+                "failed",
+                allowed_phases=self.spec.phases,
+                fields={"waiting_for_user": False, "abort_reason": None},
+                agents={name: {"state": "failed", "reason": reason, "last_screen": last_screen, "background": None}},
+            )
         except StatusError as e:
             raise RunnerError(str(e)) from e
+        if found is not None:
+            raise RunnerError(f"cannot fail delegate run {self.run_id}: it is in phase '{found}' now")
+        self._relabel(name, "failed")
 
         profile = self._worker_profile(name)
         self.herdr.notification_show(
@@ -493,10 +506,13 @@ class DelegateWorkflow(AgentPool):
             worker_name = self._worker_name()
             tab = self.status.agent(worker_name).get("tab") if worker_name else None
             if tab and self._check_tab(tab, "close") == "gone":
-                self.status.set_agent_state(worker_name, "gone", reason="tab already closed")
-                self.status.set("abort_reason", "tab already closed")
-                self.status.set("waiting_for_user", False)
-                self.status.set_phase("aborted", allowed_phases=self.spec.phases)
+                self.status.transition_phase(
+                    ("delegated",),
+                    "aborted",
+                    allowed_phases=self.spec.phases,
+                    fields={"abort_reason": "tab already closed", "waiting_for_user": False},
+                    agents={worker_name: {"state": "gone", "reason": "tab already closed"}},
+                )
         return super().close(force=force, environ=environ)
 
     def phase(self, name: str) -> dict:

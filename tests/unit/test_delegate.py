@@ -863,6 +863,115 @@ class DelegateTest(unittest.TestCase):
         fin3 = self.make_workflow(Path(res3["run_dir"]), herdr=herdr3).finish()
         self.assertEqual(fin3, {"phase": "finished", "commits": [], "closed": []})
 
+    def test_fail_during_launch_agent_prompt_is_accepted_and_preserved(self):
+        project_dir = self.runs_dir / project_slug(self.repo)
+        herdr = FakeHerdr()
+        orig_prompt = herdr.agent_prompt
+        fail_result: dict = {}
+
+        def prompt_triggers_fail(name, text, until=None, timeout_ms=None):
+            runs = [d for d in project_dir.iterdir() if not d.is_symlink() and d.name.endswith("-dlrf01")]
+            self.assertEqual(len(runs), 1)
+            run_dir = runs[0]
+            # Still in 'starting' phase when the agent runs `run fail` immediately after receiving the prompt.
+            self.assertEqual(json.loads((run_dir / "status.json").read_text(encoding="utf-8"))["phase"], "starting")
+            wf = self.make_workflow(run_dir, herdr=herdr)
+            fail_result.update(wf.fail(name, "superpowers unavailable: superpowers:subagent-driven-development"))
+            return orig_prompt(name, text, until=until, timeout_ms=timeout_ms)
+
+        herdr.agent_prompt = prompt_triggers_fail
+        res = launch_delegate(
+            DelegateOptions(profile="codex", mode="subagent", plan=str(self.plan)),
+            self.cfg, herdr, self.env, self.repo, self.runner, which=which_ok, run_id="dlrf01",
+        )
+        self.assertEqual(fail_result["phase"], "failed")
+        self.assertEqual(res["phase"], "failed")
+        run_dir = Path(res["run_dir"])
+        st = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(st["phase"], "failed")
+        self.assertEqual(st["agents"]["dlrf01-codex"]["state"], "failed")
+        self.assertEqual(st["agents"]["dlrf01-codex"]["reason"], "superpowers unavailable: superpowers:subagent-driven-development")
+        self.assertIsNotNone(st["finished_at"])
+        self.assertIn("run moved to phase failed before the launch finished; left as is", (run_dir / "runner.log").read_text(encoding="utf-8"))
+
+    def test_start_single_tab_agent_failure_after_run_fail_preserves_failed_phase(self):
+        project_dir = self.runs_dir / project_slug(self.repo)
+        herdr = FakeHerdr()
+
+        def prompt_fails_after_run_fail(name, text, until=None, timeout_ms=None):
+            herdr.calls.append(("agent_prompt", name, text, until, timeout_ms))
+            runs = [d for d in project_dir.iterdir() if not d.is_symlink() and d.name.endswith("-dlrf02")]
+            self.assertEqual(len(runs), 1)
+            wf = self.make_workflow(runs[0], herdr=herdr)
+            wf.fail(name, "superpowers unavailable: superpowers:subagent-driven-development")
+            return HerdrResult(False, 1, error_code="herdr_failed", message="agent exited early")
+
+        herdr.agent_prompt = prompt_fails_after_run_fail
+        with self.assertRaises(DelegateError):
+            launch_delegate(
+                DelegateOptions(profile="codex", mode="subagent", plan=str(self.plan)),
+                self.cfg, herdr, self.env, self.repo, self.runner, which=which_ok, run_id="dlrf02",
+            )
+        runs = [d for d in project_dir.iterdir() if not d.is_symlink() and d.name.endswith("-dlrf02")]
+        self.assertEqual(len(runs), 1)
+        st = json.loads((runs[0] / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(st["phase"], "failed")
+        self.assertIsNone(st["abort_reason"])
+        self.assertEqual(st["agents"]["dlrf02-codex"]["state"], "failed")
+
+    def test_finish_rejects_and_preserves_failed_when_concurrent_fail_lands(self):
+        res = launch_delegate(
+            DelegateOptions(profile="codex", mode="subagent", plan=str(self.plan)),
+            self.cfg, self.herdr, self.env, self.repo, self.runner, which=which_ok, run_id="dlrc01",
+        )
+        run_dir = Path(res["run_dir"])
+        wf_finish = self.make_workflow(run_dir)
+        wf_fail = self.make_workflow(run_dir)
+
+        def fail_mid_finish():
+            wf_fail.fail("dlrc01-codex", "superpowers unavailable")
+            return ["abc1234"]
+
+        with mock.patch.object(wf_finish, "_log_commits", side_effect=fail_mid_finish):
+            with self.assertRaisesRegex(RunnerError, "it is in phase 'failed' now"):
+                wf_finish.finish()
+
+        st = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(st["phase"], "failed")
+        self.assertEqual(st["agents"]["dlrc01-codex"]["state"], "failed")
+        self.assertEqual(st["commits"], [])
+        self.assertEqual(self.herdr.tab_labels[res["tab"]], "dl-dlrc01: codex ✗")
+
+    def test_close_on_gone_tab_preserves_concurrent_finish(self):
+        res = launch_delegate(
+            DelegateOptions(profile="codex", mode="subagent", plan=str(self.plan)),
+            self.cfg, self.herdr, self.env, self.repo, self.runner, which=which_ok, run_id="dlrc02",
+        )
+        run_dir = Path(res["run_dir"])
+        tab_id = res["tab"]
+        del self.herdr.tab_labels[tab_id]
+
+        wf_close = self.make_workflow(run_dir)
+        wf_finish = self.make_workflow(run_dir)
+        orig_check_tab = wf_close._check_tab
+        triggered = {"done": False}
+
+        def check_tab_with_concurrent_finish(ident, context):
+            state = orig_check_tab(ident, context)
+            if not triggered["done"] and ident == tab_id and state == "gone":
+                triggered["done"] = True
+                wf_finish.finish()
+            return state
+
+        with mock.patch.object(wf_close, "_check_tab", side_effect=check_tab_with_concurrent_finish):
+            closed = wf_close.close(force=False, environ=self.env)
+
+        self.assertEqual(closed["already_closed"], [tab_id])
+        st = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(st["phase"], "finished")
+        self.assertEqual(st["agents"]["dlrc02-codex"]["state"], "done")
+        self.assertIsNone(st["abort_reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

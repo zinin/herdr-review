@@ -872,11 +872,22 @@ class MultiKindCliTest(unittest.TestCase):
 
         out = io.StringIO()
         with mock.patch.dict(os.environ, self.base_env, clear=False), \
-                mock.patch("herdr_review.cli.launch_delegate", return_value={**dl_result, "is_git": True, "branch": None}), \
+                mock.patch("herdr_review.cli.launch_delegate", return_value={**dl_result, "is_git": True, "branch": None, "phase": "delegated"}), \
                 redirect_stdout(out), redirect_stderr(io.StringIO()):
             self.assertEqual(main(["delegate", "--profile", "codex", "--mode", "native", "--plan", "p.md"]), 0)
         self.assertIn("workdir:      /work/proj (git)", out.getvalue())
         self.assertNotIn("(не git)", out.getvalue())
+        self.assertNotIn("фаза:", out.getvalue())
+
+        # When delegate already moved out of 'delegated' before launch returned, print the extra phase line
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.base_env, clear=False), \
+                mock.patch("herdr_review.cli.launch_delegate", return_value={**dl_result, "phase": "failed"}), \
+                redirect_stdout(out), redirect_stderr(io.StringIO()):
+            self.assertEqual(main(["delegate", "--profile", "codex", "--mode", "native", "--plan", "p.md"]), 0)
+        lines = out.getvalue().splitlines()
+        mode_idx = next(i for i, l in enumerate(lines) if l.startswith("  режим:"))
+        self.assertEqual(lines[mode_idx + 1], "  фаза:         failed (агент уже завершил прогон)")
 
     def test_status_delegate_read_only_never_writes_runner_log_and_honors_environ(self):
         from herdr_review.cli import cmd_status

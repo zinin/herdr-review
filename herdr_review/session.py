@@ -516,7 +516,6 @@ def start_single_tab_agent(
             )
     except SessionError as e:
         # The directory stays for inspection, but the run must not be reported as unfinished forever.
-        status.set("abort_reason", str(e))
-        status.set_phase("aborted")
+        status.transition_phase(("starting",), "aborted", fields={"abort_reason": str(e)})
         raise
     return tab_id, pane_id

@@ -541,6 +541,79 @@ class RunStatusTest(unittest.TestCase):
         self.assertEqual(a["codex_launch_generation"], 1)
         self.assertEqual(a["codex_update_deadline"], 1_800_001_000.0)
 
+    def test_transition_phase_cas_succeeds_and_rejects_unexpected_disk_phase(self):
+        delegate_phases = ("starting", "delegated", "finished", "failed", "aborted")
+        s = RunStatus.create(self.run_dir, run_id="dl01", run_kind="delegate")
+        s.add_agent("dl01-codex", role="delegate", profile="codex", kind="codex", state="starting", tab="w1:t2", pane="w1:p2")
+        first_since = s.agent("dl01-codex")["state_since"]
+        stale = RunStatus.load(self.run_dir)
+
+        # Invalid phase or unknown agent raises StatusError without modifying disk.
+        before_bytes = (self.run_dir / "status.json").read_bytes()
+        with self.assertRaises(StatusError):
+            s.transition_phase(("starting",), "reviewing", allowed_phases=delegate_phases)
+        with self.assertRaises(StatusError):
+            s.transition_phase(("starting",), "delegated", allowed_phases=delegate_phases, agents={"no-such": {"state": "working"}})
+        self.assertEqual((self.run_dir / "status.json").read_bytes(), before_bytes)
+
+        # Expected disk phase matches: writes phase, fields, and agent updates atomically and updates state_since.
+        later = (datetime.fromisoformat(first_since) + timedelta(seconds=5)).isoformat(timespec="seconds")
+        with mock.patch("herdr_review.status.now_iso", return_value=later):
+            found = s.transition_phase(
+                ("starting",),
+                "delegated",
+                allowed_phases=delegate_phases,
+                fields={"waiting_for_user": False},
+                agents={"dl01-codex": {"prompted": True, "state": "working"}},
+            )
+        self.assertIsNone(found)
+        disk = json.loads((self.run_dir / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(disk["phase"], "delegated")
+        self.assertIsNone(disk["finished_at"])
+        self.assertTrue(disk["agents"]["dl01-codex"]["prompted"])
+        self.assertEqual(disk["agents"]["dl01-codex"]["state"], "working")
+        self.assertEqual(disk["agents"]["dl01-codex"]["state_since"], later)
+
+        # Unexpected disk phase: writes nothing, adopts disk state, clears dirty sets, and returns disk phase.
+        delegated_bytes = (self.run_dir / "status.json").read_bytes()
+        stale.set("abort_reason", "stale write")
+        stale.mark_agent("dl01-codex")
+        found_stale = stale.transition_phase(
+            ("starting",),
+            "aborted",
+            allowed_phases=delegate_phases,
+            fields={"abort_reason": "must not land"},
+            agents={"dl01-codex": {"state": "gone"}},
+        )
+        self.assertEqual(found_stale, "delegated")
+        self.assertEqual((self.run_dir / "status.json").read_bytes(), delegated_bytes)
+        self.assertEqual(stale.data["phase"], "delegated")
+        self.assertEqual(stale.agent("dl01-codex")["state"], "working")
+        self.assertEqual((stale._dirty, stale._dirty_agents, stale._dirty_generations), (set(), set(), {}))
+
+        # Terminal transition to 'failed' sets finished_at and updates fields/agent together.
+        done_at = (datetime.fromisoformat(later) + timedelta(seconds=10)).isoformat(timespec="seconds")
+        with mock.patch("herdr_review.status.now_iso", return_value=done_at):
+            found_fail = stale.transition_phase(
+                ("starting", "delegated", "aborted"),
+                "failed",
+                allowed_phases=delegate_phases,
+                fields={"waiting_for_user": False, "abort_reason": None},
+                agents={"dl01-codex": {"state": "failed", "reason": "missing skill", "background": None}},
+            )
+        self.assertIsNone(found_fail)
+        disk_failed = json.loads((self.run_dir / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(disk_failed["phase"], "failed")
+        self.assertEqual(disk_failed["finished_at"], done_at)
+        self.assertEqual(disk_failed["agents"]["dl01-codex"]["state"], "failed")
+        self.assertEqual(disk_failed["agents"]["dl01-codex"]["reason"], "missing skill")
+        self.assertEqual(disk_failed["agents"]["dl01-codex"]["state_since"], done_at)
+
+        # Missing status.json returns 'unknown' without writing.
+        (self.run_dir / "status.json").unlink()
+        self.assertEqual(s.transition_phase(("failed",), "aborted", allowed_phases=delegate_phases), "unknown")
+        self.assertFalse((self.run_dir / "status.json").exists())
+
     def test_now_iso_format(self):
         self.assertRegex(now_iso(), r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00$")
 

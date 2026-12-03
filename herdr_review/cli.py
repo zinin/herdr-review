@@ -414,6 +414,9 @@ def cmd_delegate(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
     print(f"  run dir:      {result['run_dir']}")
     print(f"  агент:        {result['profile']} ({result['agent']}, вкладка {result['tab']})")
     print(f"  режим:        {result['mode']} ({result['skill']})")
+    phase = result.get("phase")
+    if phase and phase != "delegated":
+        print(f"  фаза:         {phase} (агент уже завершил прогон)")
     where = f" (branch: {result['branch']})" if result.get("branch") else (" (git)" if result.get("is_git") else " (не git)")
     print(f"  workdir:      {result['workdir']}{where}")
     print(f"  смотреть:     {result['hints']['focus']}")
