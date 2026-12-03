@@ -1458,7 +1458,7 @@ class AgentPool:
                 targets.append((a["pane"], False))
         return targets
 
-    def _check_tab(self, tab: str, who: str) -> str:
+    def _check_tab(self, tab: str, who: str, *, what: str = "left open") -> str:
         """What herdr says of <tab>: "ours" while it still shows the tab under this run's label; "gone" when it
         no longer has it; "foreign" when the ID now names someone else's tab (a restarted server reissues IDs),
         which stays open; otherwise why herdr could not tell."""
@@ -1471,7 +1471,7 @@ class AgentPool:
         label = info.get("label")
         if isinstance(label, str) and label.startswith(f"{self.spec.tab_prefix}-{self.run_id}:"):
             return "ours"
-        self.log(f"{who}: {tab} is now labelled {label!r}, not a tab of this run; left open")
+        self.log(f"{who}: {tab} is now labelled {label!r}, not a tab of this run; {what}")
         return "foreign"
 
     def _close_all(self, targets: list[tuple[str, bool]], who: str) -> tuple[list[str], list[str], list[str], dict[str, str]]:

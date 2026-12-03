@@ -1032,6 +1032,69 @@ class DelegateTest(unittest.TestCase):
         self.assertEqual(reloaded.profiles["other-prof"].env["OPENAI_API_KEY"], "other-launch-secret-value-222")
         self.assertEqual(reloaded.profiles["other-prof"].env["SHARED_API_KEY"], "shared-launch-secret-value-333")
 
+    def test_relabel_checks_tab_ownership_before_renaming_or_closing(self):
+        # (a) & (b) Foreign tab (ID reused by another tab after herdr restart):
+        # notify --sound request, phase delegated, and finish must NOT rename it,
+        # and a following close must leave it open (`left_open`) without calling tab_close.
+        res = launch_delegate(
+            DelegateOptions(profile="codex", mode="subagent", plan=str(self.plan)),
+            self.cfg, self.herdr, self.env, self.repo, self.runner, which=which_ok, run_id="dlow01",
+        )
+        run_dir = Path(res["run_dir"])
+        tab_id = res["tab"]
+        self.herdr.tab_labels[tab_id] = "user vim session"
+        self.herdr.calls.clear()
+
+        wf = self.make_workflow(run_dir)
+        wf.notify("herdr-review: нужен ответ", body="Уточните", sound="request")
+        wf.phase("delegated")
+        fin = wf.finish()
+        self.assertEqual(fin["phase"], "finished")
+        self.assertEqual(self.herdr.calls_named("tab_rename"), [])
+        self.assertEqual(self.herdr.tab_labels[tab_id], "user vim session")
+
+        closed = wf.close(force=False, environ=self.env)
+        self.assertEqual(closed["closed"], [])
+        self.assertEqual(closed["left_open"], [tab_id])
+        self.assertEqual(self.herdr.calls_named("tab_close"), [])
+        self.assertEqual(self.herdr.tab_labels[tab_id], "user vim session")
+        log_text = (run_dir / "runner.log").read_text(encoding="utf-8")
+        self.assertIn(f"relabel: {tab_id} is now labelled 'user vim session', not a tab of this run; not renamed", log_text)
+        self.assertIn(f"close: {tab_id} is now labelled 'user vim session', not a tab of this run; left open", log_text)
+
+        # Also verify fail() on a foreign tab does not rename it, and herdr error logs and skips rename.
+        herdr_err = FakeHerdr()
+        res_err = launch_delegate(
+            DelegateOptions(profile="codex", mode="subagent", plan=str(self.plan)),
+            self.cfg, herdr_err, self.env, self.repo, self.runner, which=which_ok, run_id="dlow02",
+        )
+        run_dir_err = Path(res_err["run_dir"])
+        tab_err = res_err["tab"]
+        wf_err = self.make_workflow(run_dir_err, herdr=herdr_err)
+        herdr_err.calls.clear()
+        with mock.patch.object(herdr_err, "tab_get", return_value=HerdrResult(False, 1, error_code="herdr_failed", message="ipc timeout")):
+            wf_err.fail("dlow02-codex", "superpowers unavailable")
+        self.assertEqual(herdr_err.calls_named("tab_rename"), [])
+        self.assertIn(
+            f"relabel: cannot check {tab_err}: herdr_failed: ipc timeout; not renamed",
+            (run_dir_err / "runner.log").read_text(encoding="utf-8"),
+        )
+
+        # (c) On the run's own tab, notify --sound request -> ' ❓', phase delegated -> plain, finish -> ' ✓'.
+        herdr_own = FakeHerdr()
+        res_own = launch_delegate(
+            DelegateOptions(profile="codex", mode="subagent", plan=str(self.plan)),
+            self.cfg, herdr_own, self.env, self.repo, self.runner, which=which_ok, run_id="dlow03",
+        )
+        tab_own = res_own["tab"]
+        wf_own = self.make_workflow(Path(res_own["run_dir"]), herdr=herdr_own)
+        wf_own.notify("herdr-review: нужен ответ", body="Уточните", sound="request")
+        self.assertEqual(herdr_own.tab_labels[tab_own], "dl-dlow03: codex ❓")
+        wf_own.phase("delegated")
+        self.assertEqual(herdr_own.tab_labels[tab_own], "dl-dlow03: codex")
+        wf_own.finish()
+        self.assertEqual(herdr_own.tab_labels[tab_own], "dl-dlow03: codex ✓")
+
 
 if __name__ == "__main__":
     unittest.main()
