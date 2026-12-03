@@ -24,10 +24,10 @@ When `BypassSandbox` is available on the shell tool (Antigravity's terminal sand
 ## 2. Find the run
 
 ```bash
-"<runner>" status --json
+"<runner>" status --kind review --json
 ```
 
-Without `--run`, `status` checks `HERDR_REVIEW_RUN` and otherwise resolves `latest` per repository, so run this from the repository under review; if the user names a run directory, pass `--run "<dir>"` instead. Exit 1 → show stderr verbatim and stop; «no runs for this repository» usually means you are standing in the wrong checkout.
+Without `--run`, `status --kind review` checks `HERDR_REVIEW_RUN` (when it points to a code review) and otherwise resolves `latest` per repository, so run this from the repository under review; if the user names a run directory, pass `--run "<dir>"` instead. Exit 1 → show stderr verbatim and stop; «no runs of kind review for this workspace» usually means you are standing in the wrong checkout. (If this session is currently inside an active `/herdr-review:design-review` disputed loop, follow the `design-review` skill and call `"<runner>" run autodecide --run "<run_dir>"` on that run directly instead of waking a code-review orchestrator.)
 
 From the JSON take `run_dir`, `run_id`, `phase`, `autodecide`, `waiting_for_user` and
 `orchestrator.name`. `phase: finished` → tell the user the run is already over and stop.

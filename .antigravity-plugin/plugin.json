@@ -3,11 +3,11 @@
   "name": "herdr-review",
   "version": "0.8.0",
   "displayName": "Herdr Review",
-  "description": "Multi-agent code review orchestrated inside herdr: visible reviewers, an orchestrator agent, a fixer agent",
+  "description": "Multi-agent code review, parallel design/plan review, and superpowers plan delegation orchestrated inside herdr",
   "suggestedPrompts": [
     "/herdr-review:review default",
-    "/herdr-review:review",
-    "/herdr-review:auto-decide"
+    "/herdr-review:design-review",
+    "/herdr-review:delegate"
   ],
   "author": {
     "name": "Alexander V. Zinin",
