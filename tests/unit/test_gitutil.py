@@ -51,6 +51,28 @@ class GitUtilTest(unittest.TestCase):
         with self.assertRaises(gitutil.GitError):
             gitutil.repo_root(Path(self.tmp.name))
 
+    def test_try_repo_root_returns_path_in_repo_and_none_outside(self):
+        sub = self.repo / "sub"
+        sub.mkdir()
+        self.assertEqual(gitutil.try_repo_root(self.repo).resolve(), self.repo.resolve())
+        self.assertEqual(gitutil.try_repo_root(sub).resolve(), self.repo.resolve())
+        self.assertIsNone(gitutil.try_repo_root(Path(self.tmp.name)))
+        with mock.patch.dict(os.environ, {"LC_ALL": "ru_RU.UTF-8", "LANGUAGE": "ru"}):
+            self.assertIsNone(gitutil.try_repo_root(Path(self.tmp.name)))
+
+    def test_try_repo_root_raises_on_dubious_ownership_not_none(self):
+        fake = subprocess.CompletedProcess(
+            ["git", "-C", "/x", "rev-parse", "--show-toplevel"],
+            returncode=128,
+            stdout="",
+            stderr="fatal: detected dubious ownership in repository at '/x'\n",
+        )
+        with mock.patch.object(gitutil, "_run", return_value=fake) as run_mock:
+            with self.assertRaises(gitutil.GitError) as ctx:
+                gitutil.try_repo_root("/x")
+        self.assertIn("dubious ownership", str(ctx.exception))
+        self.assertEqual(run_mock.call_args.kwargs["env"]["LC_ALL"], "C")
+
     def test_detect_base_prefers_master_then_main(self):
         self.assertEqual(gitutil.detect_base(self.repo), "master")
         git(self.repo, "branch", "-m", "master", "main")

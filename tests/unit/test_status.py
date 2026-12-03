@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
-from herdr_review.status import RunStatus, StatusError, now_iso
+from herdr_review.status import PHASES, RunStatus, StatusError, now_iso
 
 
 class RunStatusTest(unittest.TestCase):
@@ -72,6 +72,32 @@ class RunStatusTest(unittest.TestCase):
         self.assertEqual(again.data["phase"], "reviewing")
         with self.assertRaises(StatusError):
             s.set_phase("bogus")
+
+    def test_set_phase_supports_delegated_failed_and_per_kind_allowed_phases(self):
+        self.assertIn("delegated", PHASES)
+        self.assertIn("failed", PHASES)
+        delegate_phases = ("starting", "delegated", "finished", "failed", "aborted")
+        s = RunStatus.create(self.run_dir)
+        s.set_phase("delegated", allowed_phases=delegate_phases)
+        self.assertEqual(RunStatus.load(self.run_dir).data["phase"], "delegated")
+        self.assertIsNone(RunStatus.load(self.run_dir).data["finished_at"])
+
+        s.set_phase("failed", allowed_phases=delegate_phases)
+        loaded = RunStatus.load(self.run_dir)
+        self.assertEqual(loaded.data["phase"], "failed")
+        self.assertIsNotNone(loaded.data["finished_at"])
+
+        with self.assertRaises(StatusError):
+            s.set_phase("delegated", allowed_phases=("starting", "reviewing", "finished", "aborted"))
+        self.assertEqual(RunStatus.load(self.run_dir).data["phase"], "failed")
+
+        s2 = RunStatus.create(self.run_dir)
+        s2.set_phase("delegated")
+        self.assertEqual(RunStatus.load(self.run_dir).data["phase"], "delegated")
+        s2.set_phase("failed")
+        loaded2 = RunStatus.load(self.run_dir)
+        self.assertEqual(loaded2.data["phase"], "failed")
+        self.assertIsNotNone(loaded2.data["finished_at"])
 
     def test_save_keeps_an_agent_another_process_added(self):
         first = RunStatus.create(self.run_dir, run_id="hrtest")

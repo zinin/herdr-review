@@ -50,12 +50,12 @@ def _git_env() -> dict[str, str]:
     return env
 
 
-def _run(repo: Path | str, *args: str) -> subprocess.CompletedProcess:
+def _run(repo: Path | str, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     try:
         return subprocess.run(
             ["git", "-C", str(repo), *args],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            env=_git_env(), timeout=GIT_TIMEOUT_SEC,
+            env=_git_env() if env is None else env, timeout=GIT_TIMEOUT_SEC,
         )
     except subprocess.TimeoutExpired as e:
         raise GitError(f"git {' '.join(args)} timed out after {GIT_TIMEOUT_SEC}s") from e
@@ -85,6 +85,21 @@ def repo_root(cwd: Path | str) -> Path:
     if p.returncode != 0:
         raise GitError(f"not inside a git repository: {cwd}")
     return Path(p.stdout.strip())
+
+
+def try_repo_root(cwd: Path | str) -> Path | None:
+    """Return the repository root containing <cwd>, or None when <cwd> is outside any git repository.
+
+    Other git errors (such as dubious ownership) raise GitError rather than returning None."""
+    env = _git_env()
+    env["LC_ALL"] = "C"
+    p = _run(cwd, "rev-parse", "--show-toplevel", env=env)
+    if p.returncode == 0:
+        return Path(p.stdout.strip())
+    stderr = p.stderr or ""
+    if "not a git repository" in stderr.lower():
+        return None
+    raise GitError(f"git rev-parse --show-toplevel failed: {stderr.strip()}")
 
 
 def current_branch(repo: Path | str) -> str:

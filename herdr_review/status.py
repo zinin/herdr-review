@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-PHASES = ("starting", "reviewing", "aggregating", "fixing", "disputed", "finished", "aborted")
+PHASES = ("starting", "reviewing", "aggregating", "fixing", "disputed", "delegated", "finished", "failed", "aborted")
 AGENT_STATES = ("starting", "prompt_stalled", "working", "idle", "done", "blocked", "blocked-start", "unknown", "gone", "failed", "collected")
 TERMINAL_STATES = {"failed", "gone", "collected"}
 
@@ -313,11 +313,12 @@ class RunStatus:
             raise StatusError(f"cannot read {p}: {e}") from e
 
     # ----- phases
-    def set_phase(self, phase: str) -> None:
-        if phase not in PHASES:
-            raise StatusError(f"unknown phase '{phase}' (allowed: {', '.join(PHASES)})")
+    def set_phase(self, phase: str, *, allowed_phases: tuple[str, ...] | None = None) -> None:
+        allowed = PHASES if allowed_phases is None else allowed_phases
+        if phase not in allowed:
+            raise StatusError(f"unknown phase '{phase}' (allowed: {', '.join(allowed)})")
         self.set("phase", phase)
-        if phase == "finished":
+        if phase in ("finished", "failed"):
             self.set("finished_at", now_iso())
         self.save()
 

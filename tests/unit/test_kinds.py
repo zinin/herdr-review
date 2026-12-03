@@ -138,6 +138,14 @@ class OpencodeConfigTest(unittest.TestCase):
         self.assertEqual(list(cfg["permission"]["read"]), ["*.env", "*.env.*", "*.env.example"])
         self.assertEqual(json.loads(json.dumps(cfg)), cfg)
 
+    def test_opencode_interactive_keeps_question_env_and_project_config(self):
+        cfg = opencode_config(Path("/runs/p/r1"), interactive=True)
+        self.assertEqual(cfg["$schema"], "https://opencode.ai/config.json")
+        self.assertEqual(cfg["permission"], {"external_directory": {"/runs/p/r1/*": "allow"}})
+        self.assertEqual(startup_env("opencode", Path("/runs/p/r1"), interactive=True),
+                         {"OPENCODE_CONFIG": "/runs/p/r1/opencode.json"})
+        self.assertEqual(startup_env("claude", Path("/runs/p/r1"), interactive=True), {})
+
 
 if __name__ == "__main__":
     unittest.main()
