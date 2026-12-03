@@ -235,8 +235,8 @@ Arguments, in any order: profile name (or `profile=<name>`), explicit execution 
 herdr-review launch --preset default --description "what was implemented" --plan docs/plan.md
 herdr-review launch --reviewers codex,grok --orchestrator claude-opus --fixer claude-opus --base develop --autodecide --layout grid
 herdr-review launch --preset default --scope worktree   # uncommitted work is part of the change
-herdr-review design-review --reviewers codex,grok --design docs/design.md --plan docs/plan.md --context-file /tmp/ctx.md --json
-herdr-review delegate --profile codex --mode subagent --plan docs/plan.md --design docs/design.md --context-file /tmp/ctx.md
+herdr-review design-review --reviewers codex,grok --design docs/design.md --plan docs/plan.md --context-file ~/.cache/herdr-review/ctx.md --json
+herdr-review delegate --profile codex --mode subagent --plan docs/plan.md --design docs/design.md --context-file ~/.cache/herdr-review/ctx.md
 herdr-review status                          # the latest code review of the repository you are in
 herdr-review status --kind design-review     # the latest design-review of this workspace
 herdr-review status --kind delegate          # live read-only status of the latest delegate run
