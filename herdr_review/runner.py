@@ -105,7 +105,7 @@ class Runner(AgentPool):
         self.herdr.notification_show("herdr-review: готово", body=f"{self.run_id}: отзывов {reviews}, коммитов {len(data['commits'])}", sound="done")
         stopped = self._stop_queue_holder()          # before scratch/ goes: the command may run there
         closed: list[str] = []
-        if self.run.get("close_agents_on_finish"):
+        if self.run.get("close_agents_on_finish") and self.spec.auto_close_allowed:
             closed, _, _, _ = self._close_all(self._agent_targets(), "finish")
         self._remove_scratch()
         self.status.save()

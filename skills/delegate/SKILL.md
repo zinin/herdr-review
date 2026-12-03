@@ -73,7 +73,7 @@ Include only the optional flags that apply (`--design`, `--context-file`, `--ins
 
 `delegate` typically takes 15–60 s while opening the tab and verifying the agent started working: if the shell tool moves it to the background (e.g. after 10 s in Antigravity), wait for its completion notification without polling, timers, or reporting early, then handle the exit code below.
 
-**Exit 0 →** Show the summary as printed (run dir, agent name, tab, profile, mode, skill, `herdr agent focus <name>`, `"<runner>" status --kind delegate`, `"<runner>" close --kind delegate`), note that if the user finishes manually without the agent running `run finish` they can record completion with `"<runner>" run finish --run "<run_dir>"`, remind the user in Russian that they can continue directly in the delegated tab or stay here and return once the completion notification arrives, and end your turn immediately.
+**Exit 0 →** Show the summary as printed (run dir, agent name, tab, profile, mode, skill, `herdr agent focus <name>`, `"<runner>" status --kind delegate`, `"<runner>" close --kind delegate`). If the output carries `warning:` lines (for example «a delegation is still running: …» for an earlier delegation in this workspace), show them to the user. Note that if the user finishes manually without the agent running `run finish` they can record completion with `"<runner>" run finish --run "<run_dir>"`, remind the user in Russian that they can continue directly in the delegated tab or stay here and return once the completion notification arrives, and end your turn immediately.
 
 **Exit 1 →** Show stderr verbatim. Two cases you can help with:
 

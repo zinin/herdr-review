@@ -87,11 +87,11 @@ Read the `content` field from the JSON output (using `run caller` avoids out-of-
    ```
 4. Report any unexpected git drift reported by `run collect` as a non-blocking Russian note.
 5. Deduplicate findings, verify every claim against the real codebase and session context, and classify into **AUTO** (edit the **original** design/plan files directly or update the in-chat draft — never edit staged copies under `<run_dir>/docs/` and never auto-commit), **DISMISSED** (with a concrete 1-line Russian justification), and **DISPUTED** (walk through **one at a time** with pros/cons and one clear recommendation).
-6. **Mid-review `/herdr-review:auto-decide`:** If the user says «авто» / «дальше сам» / «решай сам» OR invokes `/herdr-review:auto-decide` in this session while this `design-review` disputed loop is active, treat it as «авто» for this run: call
+6. **Mid-review `/herdr-review:auto-decide`:** If the user says «авто» / «дальше сам» / «решай сам» OR invokes `/herdr-review:auto-decide` in this session at any point while this `design-review` run is in progress, treat it as «авто» for this run: call
    ```bash
    "<runner>" run autodecide --run "<run_dir>"
    ```
-   and resolve the remaining disputed issues starting with the current one (with «Проверка решения» and «под вопросом» if unsure) — do not run the code-review orchestrator wake-up flow.
+   — do not run the code-review orchestrator wake-up flow. Before the disputed loop, the switch is only recorded and Phase 4 reads it from the runner's JSON; during the disputed loop, resolve the remaining disputed issues starting with the current one (with «Проверка решения» and «под вопросом» if unsure).
 7. Finish the run (optionally writing the final report via your file-write tool outside the repository and passing `--report-file "<report_file>"`) and print the concise Russian summary in chat:
    ```bash
    "<runner>" run finish --report-file "<report_file>" --run "<run_dir>"

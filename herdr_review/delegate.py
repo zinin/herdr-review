@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import shutil
 import time
@@ -20,10 +21,12 @@ from .session import (
     SessionError,
     check_herdr_env,
     collect_secrets,
+    doc_reference,
     make_logger,
     new_run_id,
     profile_spec,
     project_slug,
+    resolve_input_file,
     resolve_workspace,
     spec_for,
     stage_doc,
@@ -70,32 +73,6 @@ class DelegateOptions:
     focus: bool = False
 
 
-def _resolve_input_file(raw: str, label: str, cwd: Path) -> tuple[Path, Path]:
-    """Resolve an input file path relative to <cwd> after expanduser() and verify it is a regular file."""
-    text = raw.strip()
-    if not text:
-        raise DelegateError(f"{label} path cannot be empty")
-    try:
-        candidate = Path(text).expanduser()
-        if not candidate.is_absolute():
-            candidate = Path(cwd) / candidate
-        resolved = candidate.resolve()
-        is_file = resolved.is_file()
-    except (OSError, RuntimeError) as e:
-        raise DelegateError(f"cannot access {label} file {raw}: {e}") from e
-    if not is_file:
-        raise DelegateError(f"{label} file not found or not a regular file: {raw}")
-    return candidate, resolved
-
-
-def _doc_reference(entry: Mapping[str, str | None]) -> str:
-    if entry.get("staged"):
-        if entry.get("original"):
-            return f"{entry['staged']} (staged copy of {entry['original']})"
-        return str(entry["staged"])
-    return str(entry["original"])
-
-
 def launch_delegate(
     opts: DelegateOptions,
     cfg: Config,
@@ -130,15 +107,18 @@ def launch_delegate(
     if opts.instructions is not None and opts.instructions_file is not None:
         raise DelegateError("--instructions and --instructions-file are mutually exclusive")
 
-    plan_input = _resolve_input_file(opts.plan, "plan", cwd)
-    optional_inputs: dict[str, tuple[Path, Path]] = {}
-    for role, raw in (
-        ("design", opts.design),
-        ("context", opts.context_file),
-        ("instructions", opts.instructions_file),
-    ):
-        if raw is not None:
-            optional_inputs[role] = _resolve_input_file(raw, role, cwd)
+    try:
+        plan_input = resolve_input_file(opts.plan, "plan", cwd)
+        optional_inputs: dict[str, tuple[Path, Path]] = {}
+        for role, raw in (
+            ("design", opts.design),
+            ("context", opts.context_file),
+            ("instructions", opts.instructions_file),
+        ):
+            if raw is not None:
+                optional_inputs[role] = resolve_input_file(raw, role, cwd)
+    except SessionError as e:
+        raise DelegateError(str(e)) from e
 
     kind = cfg.profiles[opts.profile].kind
     if not which(kind):
@@ -182,7 +162,7 @@ def launch_delegate(
         raw_plan, resolved_plan = plan_input
         plan_staged_path, plan_was_staged = stage_doc(raw_plan, "plan", workdir, run_dir)
         if plan_was_staged:
-            plan_canonical = str(resolved_plan)
+            plan_canonical = os.path.abspath(raw_plan)
             plan_fallback = str(plan_staged_path)
         else:
             plan_canonical = resolved_plan.relative_to(workdir.resolve()).as_posix()
@@ -249,9 +229,9 @@ def launch_delegate(
         (run_dir / "run.json").write_text(json.dumps(run_json, indent=2, ensure_ascii=False), encoding="utf-8")
         write_opencode_config(run_dir, [worker], interactive=kind_spec.interactive_opencode)
 
-        design_ref = _doc_reference(docs["design"]) if "design" in docs else "(not provided)"
-        context_ref = _doc_reference(docs["context"]) if "context" in docs else "(not provided)"
-        instructions_ref = _doc_reference(docs["instructions"]) if "instructions" in docs else "(not provided)"
+        design_ref = doc_reference(docs["design"]) if "design" in docs else "(not provided)"
+        context_ref = doc_reference(docs["context"]) if "context" in docs else "(not provided)"
+        instructions_ref = doc_reference(docs["instructions"]) if "instructions" in docs else "(not provided)"
 
         handoff_path = run_dir / "handoff.md"
         handoff_text = render_file(PROMPTS_DIR / "delegate.md", {
@@ -452,6 +432,8 @@ class DelegateWorkflow(AgentPool):
 
         self.status.set("commits", recorded)
         self.status.set("waiting_for_user", False)
+        if phase == "aborted":
+            self.status.set("abort_reason", None)
         worker_name = self._worker_name()
         if worker_name is not None:
             self._set_state(worker_name, "done")
@@ -466,7 +448,7 @@ class DelegateWorkflow(AgentPool):
             body=f"{self.run_id} ({profile}): готово, коммитов {len(recorded)}",
             sound="done",
         )
-        # Never close the delegated tab even when close_agents_on_finish is True.
+        # Never close the delegated tab even when close_agents_on_finish is True (spec.auto_close_allowed is False).
         return {"phase": "finished", "commits": list(recorded), "closed": []}
 
     def fail(self, name: str, reason: str) -> dict:
@@ -482,6 +464,8 @@ class DelegateWorkflow(AgentPool):
                 f"{name} changed while failing; current state: {self.status.agent(name)['state']}; run fail again"
             )
         self.status.set("waiting_for_user", False)
+        if phase == "aborted":
+            self.status.set("abort_reason", None)
         try:
             self.status.set_phase("failed", allowed_phases=self.spec.phases)
         except StatusError as e:
@@ -509,6 +493,7 @@ class DelegateWorkflow(AgentPool):
             worker_name = self._worker_name()
             tab = self.status.agent(worker_name).get("tab") if worker_name else None
             if tab and self._check_tab(tab, "close") == "gone":
+                self.status.set_agent_state(worker_name, "gone", reason="tab already closed")
                 self.status.set("abort_reason", "tab already closed")
                 self.status.set("waiting_for_user", False)
                 self.status.set_phase("aborted", allowed_phases=self.spec.phases)

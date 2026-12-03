@@ -158,10 +158,12 @@ class SettingsTest(unittest.TestCase):
         self.assertIn('command("/opt/hr/bin/herdr-review" run finish)', rules)
         self.assertIn('command("/opt/hr/bin/herdr-review" run fail)', rules)
         self.assertIn('command("/opt/hr/bin/herdr-review" run notify)', rules)
+        self.assertIn('command("/opt/hr/bin/herdr-review" run phase)', rules)
         self.assertIn("command(/opt/hr/bin/herdr-review run finish)", rules)
         self.assertIn("command(/opt/hr/bin/herdr-review run fail)", rules)
         self.assertIn("command(/opt/hr/bin/herdr-review run notify)", rules)
-        self.assertEqual(len(rules), 6)
+        self.assertIn("command(/opt/hr/bin/herdr-review run phase)", rules)
+        self.assertEqual(len(rules), 8)
         self.assertTrue(all("exclusive" not in r for r in rules))
 
         user = self.home / ".gemini" / "antigravity-cli" / "settings.json"

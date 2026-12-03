@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
 import shlex
 import shutil
 import time
@@ -20,11 +19,15 @@ from .scope import design_workspace_rules, exclusive_rules, kind_rules, supervis
 from .session import (
     SessionError,
     check_herdr_env,
+    copy_private_file,
+    doc_reference,
     make_logger,
     new_run_id,
     profile_spec,
     project_slug,
+    resolve_input_file,
     resolve_workspace,
+    reviewers_table,
     spec_for,
     stage_doc,
     unfinished_runs,
@@ -73,30 +76,6 @@ def _resolve_reviewers(cfg: Config, opts: DesignReviewOptions) -> list[str]:
     return reviewers
 
 
-def _resolve_input_file(raw: str, label: str, cwd: Path) -> tuple[Path, Path]:
-    """Resolve an input file path relative to <cwd> after expanduser() and verify it is a regular file."""
-    text = raw.strip()
-    if not text:
-        raise DesignReviewError(f"{label} path cannot be empty")
-    try:
-        candidate = Path(text).expanduser()
-        if not candidate.is_absolute():
-            candidate = Path(cwd) / candidate
-        resolved = candidate.resolve()
-        is_file = resolved.is_file()
-    except (OSError, RuntimeError) as e:
-        raise DesignReviewError(f"cannot access {label} file {raw}: {e}") from e
-    if not is_file:
-        raise DesignReviewError(f"{label} file not found or not a regular file: {raw}")
-    return candidate, resolved
-
-
-def _doc_reference(entry: Mapping[str, str | None]) -> str:
-    if entry.get("staged"):
-        return f"{entry['staged']} (staged copy of {entry['original']})"
-    return str(entry["original"])
-
-
 def _docs_block(docs: Mapping[str, Mapping[str, str | None]]) -> str:
     lines: list[str] = []
     for role in ("design", "plan", "draft", "context", "notes"):
@@ -129,27 +108,6 @@ def _docs_block(docs: Mapping[str, Mapping[str, str | None]]) -> str:
     return "\n".join(lines)
 
 
-def _reviewers_table(reviewers: list[dict], run_dir: Path) -> str:
-    return "\n".join(
-        f"  - `{rv['name']}` — profile `{rv['profile']}` ({rv['kind']}); prompt `{run_dir}/prompts/{rv['profile']}.md`; "
-        f"result `{run_dir}/reviews/{rv['profile']}.md`; scratch `{run_dir}/scratch/{rv['profile']}/`"
-        for rv in reviewers
-    )
-
-
-def _copy_private_file(src: Path, dest: Path) -> None:
-    if dest.exists() and os.path.samefile(src, dest):
-        return
-    with open(src, "rb") as fin:
-        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-        except OSError:
-            pass
-        with os.fdopen(fd, "wb") as fout:
-            shutil.copyfileobj(fin, fout)
-
-
 def prepare_design_review(
     opts: DesignReviewOptions,
     cfg: Config,
@@ -180,15 +138,18 @@ def prepare_design_review(
         raise DesignReviewError("--notes and --notes-file are mutually exclusive")
 
     input_files: dict[str, tuple[Path, Path]] = {}
-    for role, raw in (
-        ("design", opts.design),
-        ("plan", opts.plan),
-        ("draft", opts.draft_file),
-        ("context", opts.context_file),
-        ("notes", opts.notes_file),
-    ):
-        if raw is not None:
-            input_files[role] = _resolve_input_file(raw, role, cwd)
+    try:
+        for role, raw in (
+            ("design", opts.design),
+            ("plan", opts.plan),
+            ("draft", opts.draft_file),
+            ("context", opts.context_file),
+            ("notes", opts.notes_file),
+        ):
+            if raw is not None:
+                input_files[role] = resolve_input_file(raw, role, cwd)
+    except SessionError as e:
+        raise DesignReviewError(str(e)) from e
 
     if "notes" in input_files:
         try:
@@ -303,15 +264,15 @@ def prepare_design_review(
 
         # ----- prompts
         if "design" in docs and "draft" in docs:
-            design_ref = f"{_doc_reference(docs['design'])}; draft: {_doc_reference(docs['draft'])}"
+            design_ref = f"{doc_reference(docs['design'])}; draft: {doc_reference(docs['draft'])}"
         elif "design" in docs:
-            design_ref = _doc_reference(docs["design"])
+            design_ref = doc_reference(docs["design"])
         elif "draft" in docs:
-            design_ref = _doc_reference(docs["draft"])
+            design_ref = doc_reference(docs["draft"])
         else:
             design_ref = "(not provided)"
-        plan_ref = _doc_reference(docs["plan"]) if "plan" in docs else "(not provided)"
-        context_ref = _doc_reference(docs["context"]) if "context" in docs else "(not provided)"
+        plan_ref = doc_reference(docs["plan"]) if "plan" in docs else "(not provided)"
+        context_ref = doc_reference(docs["context"]) if "context" in docs else "(not provided)"
 
         heavy = exclusive_rules(runner_path)
         for rv in reviewers_spec:
@@ -339,7 +300,7 @@ def prepare_design_review(
             "WORKDIR": str(workdir),
             "IS_GIT": "true" if is_git else "false",
             "DOCS_BLOCK": _docs_block(docs),
-            "REVIEWERS": _reviewers_table(reviewers_spec, run_dir),
+            "REVIEWERS": reviewers_table(reviewers_spec, run_dir),
             "AUTODECIDE": "true" if autodecide else "false",
             "CHECKIN_SEC": cfg.settings.checkin_sec,
             "SUPERVISION_RULES": supervision_rules(runner_path, run_dir, cfg.settings.checkin_sec),
@@ -483,7 +444,7 @@ class DesignReviewWorkflow(AgentPool):
             src = self._resolve_report_file(report_file)
             dest = self.run_dir / "report.md"
             try:
-                _copy_private_file(src, dest)
+                copy_private_file(src, dest)
             except OSError as e:
                 raise RunnerError(f"cannot copy report file {src} to {dest}: {e}") from e
             report_dest = dest
@@ -501,7 +462,7 @@ class DesignReviewWorkflow(AgentPool):
         )
         stopped = self._stop_queue_holder()
         closed: list[str] = []
-        if self.run.get("close_agents_on_finish"):
+        if self.run.get("close_agents_on_finish") and self.spec.auto_close_allowed:
             closed, _, _, _ = self._close_all(self._agent_targets(), "finish")
         self._remove_scratch()
         self.status.save()

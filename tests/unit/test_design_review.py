@@ -494,6 +494,35 @@ class DesignReviewTest(unittest.TestCase):
         self.assertEqual(fin_same["report"], str(report_dest))
         self.assertEqual(report_dest.read_text(encoding="utf-8"), "# Final Report\nAll clear.\n")
 
+    def test_finish_report_file_replaces_symlink_without_touching_target(self):
+        design = self.repo / "design.md"
+        design.write_text("# Design\n", encoding="utf-8")
+        res = prepare_design_review(
+            DesignReviewOptions(design=str(design), reviewers=["codex"]),
+            self.cfg, self.herdr, ENV, self.repo, self.runner, which=which_ok, run_id="drsy01",
+        )
+        run_dir = Path(res["run_dir"])
+        wf = self.make_workflow(run_dir)
+        wf.start_reviewers()
+
+        outside = self.root / "outside-victim.txt"
+        outside.write_text("original secret content\n", encoding="utf-8")
+        outside.chmod(0o644)
+        report_dest = run_dir / "report.md"
+        report_dest.symlink_to(outside)
+
+        report_src = self.root / "new-report.md"
+        report_src.write_text("# Design Review Report\nOK.\n", encoding="utf-8")
+
+        fin = wf.finish(report_file=str(report_src))
+        self.assertEqual(fin["report"], str(report_dest))
+        self.assertEqual(outside.read_text(encoding="utf-8"), "original secret content\n")
+        self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o644)
+        self.assertFalse(report_dest.is_symlink())
+        self.assertTrue(report_dest.is_file())
+        self.assertEqual(report_dest.read_text(encoding="utf-8"), "# Design Review Report\nOK.\n")
+        self.assertEqual(stat.S_IMODE(report_dest.stat().st_mode), 0o600)
+
     def test_start_reviewers_placement_failure_rolls_back_and_aborts(self):
         design = self.repo / "design.md"
         design.write_text("# Design\n", encoding="utf-8")

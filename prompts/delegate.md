@@ -5,7 +5,7 @@ You are executing an approved implementation plan in an interactive herdr tab de
 ## Run facts
 
 - Run directory: `{RUN_DIR}`
-- Runner: `{RUNNER}` — always pass `--run "{RUN_DIR}"` explicitly on every runner command (`run finish`, `run fail`, `run notify`).
+- Runner: `{RUNNER}` — always pass `--run "{RUN_DIR}"` explicitly on every runner command (`run finish`, `run fail`, `run notify`, `run phase`).
 - Workspace: `{WORKDIR}` (branch: `{BRANCH}`)
 - Profile: `{PROFILE}` (agent name: `{AGENT_NAME}`)
 - Execution mode: `{MODE}`
@@ -51,7 +51,9 @@ Work directly in `{WORKDIR}` (on branch `{BRANCH}` when inside a git repository)
 2. Invoke `{SKILL_NAME}` (or `{SKILL_BARE_NAME}`) immediately and execute the entire plan continuously without pausing to ask whether to start or continue between tasks.
 3. If you encounter a genuine blocker or design decision that requires user input, notify the user first with:
    `"{RUNNER}" run notify --title "herdr-review: нужен ответ" --body "<краткое описание вопроса>" --sound request --run "{RUN_DIR}"`
-   and then ask in Russian in this tab.
+   and then ask in Russian in this tab. Once the user has answered, run:
+   `"{RUNNER}" run phase delegated --run "{RUN_DIR}"`
+   (it clears the waiting marker and the ` ❓` label) before continuing.
 4. This is an ordinary interactive session (`HERDR_REVIEW_RUN` and `HERDR_REVIEW_AGENT` are intentionally unset): do NOT wrap builds or tests in `herdr-review exclusive`.
 
 ## 5. Completion Boundary (Explicit Override)

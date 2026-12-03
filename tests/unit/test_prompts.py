@@ -541,6 +541,8 @@ class PromptTemplatesTest(unittest.TestCase):
             "Never press Enter or any other key in such a tab — unless `run wait` reports the agent `blocked`",
             # Stuck-agent double-esc for OpenCode
             "(an OpenCode agent: two such calls, one right after the other — its first `esc` only arms the interrupt)",
+            # Final collect after settled
+            "When `wait` reports `settled: true`, run `collect` once more, whatever states the reviewers are in",
         )
         for phrase in shared_safety_phrases:
             with self.subTest(phrase=phrase):
@@ -702,9 +704,11 @@ class PromptTemplatesTest(unittest.TestCase):
             # Canonical plan path + fallback
             "/external/plan.md",
             "/run/docs/plan.md",
-            # Stop boundary before finishing-a-development-branch + run finish
+            # Stop boundary before finishing-a-development-branch + run finish + run phase clear
             "superpowers:finishing-a-development-branch",
             "git rm", "docs/superpowers/",
+            "`run phase`",
+            f'"{runner}" run phase delegated --run "{run_dir}"',
             f'"{runner}" run finish --run "{run_dir}"',
         ):
             self.assertIn(phrase, text)
@@ -837,6 +841,7 @@ class AgyRulesTest(unittest.TestCase):
         codex_text = kind_rules("codex", "delegate", runner)
         self.assertTrue(codex_text.startswith("\n\n## Codex CLI\n"))
         self.assertIn(f'"{runner}" run', codex_text)
+        self.assertIn("`run phase`", codex_text)
         self.assertRegex(codex_text, r"(?i)escalat|outside.*sandbox")
         self.assertIn("socket", codex_text)
         self.assertNotIn("{", codex_text)

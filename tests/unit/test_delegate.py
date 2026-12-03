@@ -356,8 +356,8 @@ class DelegateTest(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(staged_instr.stat().st_mode), 0o600)
 
         ext_handoff = (ext_dir / "handoff.md").read_text(encoding="utf-8")
-        self.assertIn(f"**Canonical plan path:** `{ext_plan.resolve()}`", ext_handoff)
-        self.assertIn(f"Always use `{ext_plan.resolve()}` as the canonical plan path identifier", ext_handoff)
+        self.assertIn(f"**Canonical plan path:** `{os.path.abspath(ext_plan)}`", ext_handoff)
+        self.assertIn(f"Always use `{os.path.abspath(ext_plan)}` as the canonical plan path identifier", ext_handoff)
         self.assertIn(f"**Plan read fallback:** {staged_plan}", ext_handoff)
         self.assertNotIn(f"**Plan read fallback:** `{staged_plan}`", ext_handoff)
         self.assertIn(f"**Design document:** {ext_dir / 'docs' / 'design.md'} (staged copy of {ext_design.resolve()})", ext_handoff)
@@ -366,9 +366,35 @@ class DelegateTest(unittest.TestCase):
         self.assertNotIn("{", ext_handoff)
 
         run_meta = json.loads((ext_dir / "run.json").read_text(encoding="utf-8"))
-        self.assertEqual(run_meta["docs"]["plan"]["canonical"], str(ext_plan.resolve()))
+        self.assertEqual(run_meta["docs"]["plan"]["canonical"], os.path.abspath(ext_plan))
         self.assertEqual(run_meta["docs"]["plan"]["original"], str(ext_plan.resolve()))
         self.assertEqual(run_meta["docs"]["plan"]["staged"], str(staged_plan))
+
+        # External plan reached through a symlinked directory keeps the symlinked path as canonical
+        real_dir = self.root / "real-claude-plans"
+        real_dir.mkdir()
+        real_plan = real_dir / "sym-plan.md"
+        real_plan.write_text("# Symlinked Plan\n", encoding="utf-8")
+        link_dir = self.root / "symlinked-claude"
+        link_dir.symlink_to(real_dir)
+        sym_plan = link_dir / "sym-plan.md"
+
+        herdr_sym = FakeHerdr()
+        res_sym = launch_delegate(
+            DelegateOptions(profile="codex", mode="subagent", plan=str(sym_plan)),
+            self.cfg, herdr_sym, self.env, self.repo, self.runner, which=which_ok, run_id="dlsy01",
+        )
+        sym_dir = Path(res_sym["run_dir"])
+        sym_meta = json.loads((sym_dir / "run.json").read_text(encoding="utf-8"))
+        expected_canonical = os.path.abspath(sym_plan)
+        self.assertEqual(sym_meta["docs"]["plan"]["canonical"], expected_canonical)
+        self.assertIn("symlinked-claude", sym_meta["docs"]["plan"]["canonical"])
+        self.assertNotIn("real-claude-plans", sym_meta["docs"]["plan"]["canonical"])
+        self.assertEqual(sym_meta["docs"]["plan"]["original"], str(real_plan.resolve()))
+        self.assertEqual(sym_meta["docs"]["plan"]["staged"], str(sym_dir / "docs" / "plan.md"))
+        self.assertEqual((sym_dir / "docs" / "plan.md").read_text(encoding="utf-8"), "# Symlinked Plan\n")
+        sym_handoff = (sym_dir / "handoff.md").read_text(encoding="utf-8")
+        self.assertIn(f"**Canonical plan path:** `{expected_canonical}`", sym_handoff)
 
         # In-repo plan: canonical path is repo-relative POSIX string, NOT staged, fallback explicitly says none
         herdr2 = FakeHerdr()
@@ -510,7 +536,9 @@ class DelegateTest(unittest.TestCase):
         herdr2.agent_prompt = orig_prompt
         project_dir = self.runs_dir / project_slug(self.repo)
         aborted_dir = [d for d in project_dir.iterdir() if not d.is_symlink() and d.name.endswith("-dlfn02")][0]
-        self.assertEqual(json.loads((aborted_dir / "status.json").read_text(encoding="utf-8"))["phase"], "aborted")
+        aborted_st_before = json.loads((aborted_dir / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(aborted_st_before["phase"], "aborted")
+        self.assertIsNotNone(aborted_st_before["abort_reason"])
 
         (self.repo / "feat3.txt").write_text("three\n", encoding="utf-8")
         git(self.repo, "add", "feat3.txt")
@@ -522,6 +550,9 @@ class DelegateTest(unittest.TestCase):
         self.assertEqual(fin2, {"phase": "finished", "commits": [h3], "closed": []})
         self.assertEqual(herdr2.calls_named("tab_close"), [])
         self.assertEqual(herdr2.tab_labels["w1:t2"], "dl-dlfn02: codex ✓")
+        aborted_st_after = json.loads((aborted_dir / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(aborted_st_after["phase"], "finished")
+        self.assertIsNone(aborted_st_after["abort_reason"])
 
         # 3) Non-git workspace finish skips _log_commits and never closes tab
         plain_dir = self.root / "plain-app"
@@ -601,6 +632,9 @@ class DelegateTest(unittest.TestCase):
         out2 = wf2.fail("dlfl02-codex", "superpowers unavailable: superpowers:executing-plans")
         self.assertEqual(out2["phase"], "failed")
         self.assertEqual(herdr2.tab_labels[res2["tab"]], "dl-dlfl02: codex ✗")
+        st2 = json.loads((run_dir2 / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(st2["phase"], "failed")
+        self.assertIsNone(st2["abort_reason"])
 
     def test_status_refresh_does_not_overwrite_finish_or_fail(self):
         res = launch_delegate(
@@ -675,15 +709,20 @@ class DelegateTest(unittest.TestCase):
             wf.close(force=False, environ={"HERDR_SESSION": "other", "HERDR_SOCKET_PATH": "/tmp/other.sock"})
         self.assertEqual(json.loads((run_dir / "status.json").read_text(encoding="utf-8"))["phase"], "delegated")
 
-        # Same herdr session: marks aborted cleanly without --force and reports already_closed: [tab_id]
+        # Same herdr session: marks aborted cleanly without --force, marks worker gone without renaming vanished tab,
+        # and reports already_closed: [tab_id]
+        self.herdr.calls.clear()
         closed = wf.close(force=False, environ=self.env)
         self.assertEqual(closed["closed"], [])
         self.assertEqual(closed["already_closed"], [tab_id])
         self.assertEqual(closed["failed"], {})
+        self.assertEqual(self.herdr.calls_named("tab_rename"), [])
         st = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
         self.assertEqual(st["phase"], "aborted")
         self.assertEqual(st["abort_reason"], "tab already closed")
         self.assertFalse(st["waiting_for_user"])
+        self.assertEqual(st["agents"]["dlcl01-codex"]["state"], "gone")
+        self.assertEqual(st["agents"]["dlcl01-codex"]["reason"], "tab already closed")
 
         # 2) Closing a failed run preserves phase == "failed" even with force=True
         herdr2 = FakeHerdr()

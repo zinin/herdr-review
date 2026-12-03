@@ -137,9 +137,9 @@ def orchestrator_rules(runner: Path | str) -> list[str]:
 
 
 def delegate_rules(runner: Path | str) -> list[str]:
-    """Allow rules for an agy delegate's runner commands — finish, fail and notify — quoted as the prompts
+    """Allow rules for an agy delegate's runner commands — finish, fail, notify and phase — quoted as the prompts
     write them and unquoted. Never `exclusive`, which runs any command."""
-    return [f"command({r} run {sub})" for r in (f'"{runner}"', str(runner)) for sub in ("finish", "fail", "notify")]
+    return [f"command({r} run {sub})" for r in (f'"{runner}"', str(runner)) for sub in ("finish", "fail", "notify", "phase")]
 
 
 def _permissions(user: object, own: object, allow: list[str]) -> dict:

@@ -493,6 +493,33 @@ class MultiKindCliTest(unittest.TestCase):
         self.assertEqual(resolve_status_run_dir("latest", self.base_env, repo, kind="design-review"), design_dir)
         self.assertEqual(resolve_status_run_dir("latest", self.base_env, repo, kind="delegate"), delegate_dir)
 
+        # Explicit path checked against --kind: matching kind succeeds, mismatching kind raises RunnerError
+        self.assertEqual(resolve_status_run_dir(str(delegate_dir), self.base_env, repo, kind="delegate"), delegate_dir)
+        self.assertEqual(resolve_status_run_dir(str(design_dir), self.base_env, repo, kind="design-review"), design_dir)
+        self.assertEqual(resolve_status_run_dir(str(review_dir), self.base_env, repo, kind="review"), review_dir)
+        with self.assertRaisesRegex(RunnerError, f"{delegate_dir} is a delegate run, not review"):
+            resolve_status_run_dir(str(delegate_dir), self.base_env, repo, kind="review")
+        with self.assertRaisesRegex(RunnerError, f"{design_dir} is a design-review run, not delegate"):
+            resolve_status_run_dir(str(design_dir), self.base_env, repo, kind="delegate")
+
+        # `status --kind review <delegate_dir>` and `close --kind review <delegate_dir>` both fail with zero closes
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, self.base_env, clear=False), redirect_stdout(out), redirect_stderr(err):
+            rc = main(["status", "--kind", "review", str(delegate_dir)])
+        self.assertEqual(rc, 1)
+        self.assertIn(f"{delegate_dir} is a delegate run, not review", err.getvalue())
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, self.base_env, clear=False), \
+                mock.patch("herdr_review.cli.DelegateWorkflow") as mock_wf, \
+                mock.patch("herdr_review.herdr.Herdr.tab_close") as mock_tab_close, \
+                redirect_stdout(out), redirect_stderr(err):
+            rc = main(["close", "--kind", "review", str(delegate_dir)])
+        self.assertEqual(rc, 1)
+        self.assertIn(f"{delegate_dir} is a delegate run, not review", err.getvalue())
+        mock_wf.assert_not_called()
+        mock_tab_close.assert_not_called()
+
         # Non-git directory resolves <runs_dir>/<project_slug(cwd)>/latest-design-review
         nongit = (self.root / "notes-workspace").resolve()
         nongit.mkdir()
@@ -637,10 +664,13 @@ class MultiKindCliTest(unittest.TestCase):
         self.assertIn("ожидает ответа пользователя во вкладке делегата", text)
         self.assertIn("blocked", text)
         self.assertIn("agy waits for a confirmation", text)
+        # Overlay changed state (working -> blocked): text table shows '-' in the 6-char since column
+        dl_row = next(l for l in text.splitlines() if l.startswith("dl0001-codex"))
+        self.assertIn(f"{'blocked':<15} {'-':>6}  -   ", dl_row)
         # status.json on disk MUST NOT be modified!
         self.assertEqual((dl_dir / "status.json").read_text(encoding="utf-8"), before_status_text)
 
-        # JSON output also gets run_kind and the live overlay without mutating status.json
+        # JSON output also gets run_kind and the live overlay (with since_sec: null) without mutating status.json
         out = io.StringIO()
         with mock.patch("herdr_review.cli.DelegateWorkflow") as mock_wf, redirect_stdout(out):
             mock_wf.return_value.live_agent_view.return_value = live_view
@@ -649,7 +679,22 @@ class MultiKindCliTest(unittest.TestCase):
         self.assertEqual(payload["run_kind"], "delegate")
         self.assertEqual(payload["agents"]["dl0001-codex"]["state"], "blocked")
         self.assertEqual(payload["agents"]["dl0001-codex"]["reason"], "agy waits for a confirmation")
+        self.assertIsNone(payload["agents"]["dl0001-codex"]["since_sec"])
         self.assertEqual((dl_dir / "status.json").read_text(encoding="utf-8"), before_status_text)
+
+        # When live overlay keeps the stored state (working -> working), since_sec stays an int / '<N>s'
+        same_view = {"state": "working", "reason": None, "background": None}
+        out_txt, out_json = io.StringIO(), io.StringIO()
+        with mock.patch("herdr_review.cli.DelegateWorkflow") as mock_wf, redirect_stdout(out_txt):
+            mock_wf.return_value.live_agent_view.return_value = same_view
+            self.assertEqual(main(["status", "--run", str(dl_dir)]), 0)
+        same_row = next(l for l in out_txt.getvalue().splitlines() if l.startswith("dl0001-codex"))
+        self.assertRegex(same_row, r"working\s+\d+s  -")
+        with mock.patch("herdr_review.cli.DelegateWorkflow") as mock_wf, redirect_stdout(out_json):
+            mock_wf.return_value.live_agent_view.return_value = same_view
+            self.assertEqual(main(["status", "--run", str(dl_dir), "--json"]), 0)
+        same_payload = json.loads(out_json.getvalue())
+        self.assertIsInstance(same_payload["agents"]["dl0001-codex"]["since_sec"], int)
 
         # 3. review unchanged
         rv_dir = self._make_run(
@@ -733,6 +778,12 @@ class MultiKindCliTest(unittest.TestCase):
                 cmd_run(p.parse_args(["run", "finish", "--run", str(dl_dir)]), self.base_env)
             mock_dl_fin.assert_called_once_with()
 
+        # `run finish --commits` is rejected for design-review and delegate runs
+        with self.assertRaisesRegex(RunnerError, "--commits is only supported for code review runs"):
+            cmd_run(p.parse_args(["run", "finish", "--commits", "abc123", "--run", str(dr_dir)]), self.base_env)
+        with self.assertRaisesRegex(RunnerError, "--commits is only supported for code review runs"):
+            cmd_run(p.parse_args(["run", "finish", "--commits", "abc123", "--run", str(dl_dir)]), self.base_env)
+
     def test_main_catches_design_review_and_delegate_errors(self):
         from herdr_review.delegate import DelegateError
         from herdr_review.design_review import DesignReviewError
@@ -809,6 +860,23 @@ class MultiKindCliTest(unittest.TestCase):
         self.assertIn("Запущено делегирование dl1234", out.getvalue())
         self.assertIn("(не git)", out.getvalue())
         self.assertIn("warning: another warning", err.getvalue())
+
+        # Git workspace with branch=None prints `(git)`, not `(не git)`, in both commands
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.base_env, clear=False), \
+                mock.patch("herdr_review.cli.prepare_design_review", return_value={**dr_result, "is_git": True, "branch": None}), \
+                redirect_stdout(out), redirect_stderr(io.StringIO()):
+            self.assertEqual(main(["design-review", "--design", "d.md"]), 0)
+        self.assertIn("workdir:      /work/proj (git)", out.getvalue())
+        self.assertNotIn("(не git)", out.getvalue())
+
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.base_env, clear=False), \
+                mock.patch("herdr_review.cli.launch_delegate", return_value={**dl_result, "is_git": True, "branch": None}), \
+                redirect_stdout(out), redirect_stderr(io.StringIO()):
+            self.assertEqual(main(["delegate", "--profile", "codex", "--mode", "native", "--plan", "p.md"]), 0)
+        self.assertIn("workdir:      /work/proj (git)", out.getvalue())
+        self.assertNotIn("(не git)", out.getvalue())
 
     def test_status_delegate_read_only_never_writes_runner_log_and_honors_environ(self):
         from herdr_review.cli import cmd_status

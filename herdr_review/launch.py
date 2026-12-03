@@ -37,6 +37,7 @@ from .session import (
     profile_spec,
     project_slug,
     resolve_workspace,
+    reviewers_table,
     spec_for,
     start_single_tab_agent,
     unfinished_run_entries,
@@ -93,14 +94,6 @@ def resolve_selection(cfg: Config, opts: LaunchOptions) -> tuple[list[str], str,
         if name not in cfg.profiles:
             raise LaunchError(f"unknown profile '{name}' (have: {', '.join(cfg.profiles)})")
     return reviewers, orchestrator, fixer
-
-
-def _reviewers_table(reviewers: list[dict], run_dir: Path) -> str:
-    return "\n".join(
-        f"  - `{rv['name']}` — profile `{rv['profile']}` ({rv['kind']}); prompt `{run_dir}/prompts/{rv['profile']}.md`; "
-        f"result `{run_dir}/reviews/{rv['profile']}.md`; scratch `{run_dir}/scratch/{rv['profile']}/`"
-        for rv in reviewers
-    )
 
 
 def plan_reference(plan: str | None, repo: Path, cwd: Path, run_dir: Path) -> str:
@@ -272,7 +265,7 @@ def launch(
             "START_HEAD": head,
             "SCOPE": orchestrator_scope(scope, mb),
             "UNCOMMITTED_COUNT": len(uncommitted),
-            "REVIEWERS": _reviewers_table(reviewers_spec, run_dir),
+            "REVIEWERS": reviewers_table(reviewers_spec, run_dir),
             "ORCH_NAME": orch["name"],
             "FIXER_NAME": fixer["name"],
             "FIXER_PROFILE": fixer_profile,

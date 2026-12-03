@@ -254,7 +254,14 @@ def resolve_status_run_dir(
     else:
         spec = spec_for("review")
     if arg and arg != "latest":
-        return Path(arg).expanduser()
+        path = Path(arg).expanduser()
+        if kind is not None:
+            data = _read_run_json(path)
+            if data is not None:
+                actual = _run_kind_from_data(data)
+                if actual != kind:
+                    raise RunnerError(f"{path} is a {actual} run, not {kind}")
+        return path
     if not arg and environ.get("HERDR_REVIEW_RUN"):
         env_dir = Path(environ["HERDR_REVIEW_RUN"])
         if kind is None or _env_run_kind(env_dir) == kind:
@@ -373,7 +380,7 @@ def cmd_design_review(args: argparse.Namespace, environ: Mapping[str, str]) -> i
         return 0
     print(f"Подготовлено дизайн-ревью {result['run_id']}")
     print(f"  run dir:      {result['run_dir']}")
-    where = f" (branch: {result['branch']})" if result.get("branch") else " (не git)"
+    where = f" (branch: {result['branch']})" if result.get("branch") else (" (git)" if result.get("is_git") else " (не git)")
     print(f"  workdir:      {result['workdir']}{where}")
     print(f"  ревьюеры:     {', '.join(result['reviewers'])}")
     if result["skipped"]:
@@ -407,7 +414,7 @@ def cmd_delegate(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
     print(f"  run dir:      {result['run_dir']}")
     print(f"  агент:        {result['profile']} ({result['agent']}, вкладка {result['tab']})")
     print(f"  режим:        {result['mode']} ({result['skill']})")
-    where = f" (branch: {result['branch']})" if result.get("branch") else " (не git)"
+    where = f" (branch: {result['branch']})" if result.get("branch") else (" (git)" if result.get("is_git") else " (не git)")
     print(f"  workdir:      {result['workdir']}{where}")
     print(f"  смотреть:     {result['hints']['focus']}")
     print(f"  статус:       {result['hints']['status']}")
@@ -479,12 +486,15 @@ def cmd_status(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
     run_json = _read_run_json(run_dir)
     run_kind = _run_kind_from_data(run_json)
     data = copy.deepcopy(st.data)
+    live_changed: set[str] = set()
     if run_kind == "delegate" and data.get("phase") == "delegated":
         wf = DelegateWorkflow(run_dir, read_only=True, environ=environ)
         for name, agent in data.get("agents", {}).items():
             if agent.get("role") == "delegate":
                 view = wf.live_agent_view(name, environ)
                 if view:
+                    if view["state"] != agent.get("state"):
+                        live_changed.add(name)
                     agent["state"] = view["state"]
                     agent["reason"] = view.get("reason")
                     agent["background"] = view.get("background")
@@ -495,7 +505,7 @@ def cmd_status(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
         out["run_kind"] = run_kind
         out["exclusive"] = queue
         for n in data.get("agents", {}):
-            out["agents"][n]["since_sec"] = st.since_sec(n)
+            out["agents"][n]["since_sec"] = None if n in live_changed else st.since_sec(n)
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
     print(_status_header(run_kind, data, run_json))
@@ -516,7 +526,8 @@ def cmd_status(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
         busy = a.get("background") and a["state"] == "working"
         reason = (f"фон: {a['background']}" if busy else a.get("reason") or "")[:60]
         file_ok = "yes" if a.get("result_ok") else "-"
-        print(f"{n:<28} {a.get('role', ''):<9} {a['state']:<15} {st.since_sec(n):>5}s  {file_ok:<4}  {reason}")
+        since = f"{'-':>6}" if n in live_changed else f"{st.since_sec(n):>5}s"
+        print(f"{n:<28} {a.get('role', ''):<9} {a['state']:<15} {since}  {file_ok:<4}  {reason}")
     if data.get("commits"):
         print("commits: " + ", ".join(data["commits"]))
     return 0
@@ -602,10 +613,14 @@ def cmd_run(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
         result = workflow.phase(args.name)
     elif sub == "finish":
         if isinstance(workflow, DesignReviewWorkflow):
+            if args.commits.strip():
+                raise RunnerError("--commits is only supported for code review runs")
             result = workflow.finish(report_file=args.report_file)
         elif isinstance(workflow, DelegateWorkflow):
             if args.report_file is not None:
                 raise RunnerError("--report-file is only supported for design-review runs")
+            if args.commits.strip():
+                raise RunnerError("--commits is only supported for code review runs")
             result = workflow.finish()
         else:
             if args.report_file is not None:

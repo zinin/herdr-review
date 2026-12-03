@@ -105,30 +105,43 @@ class SessionTest(unittest.TestCase):
             spec_for({"run_kind": "unknown-kind"})
 
     def test_resolve_workspace_refuses_home_and_root_outside_git(self):
-        fake_home = self.root / "fake-home"
-        fake_home.mkdir()
+        users_dir = self.root / "users"
+        fake_home = users_dir / "fake-home"
+        fake_home.mkdir(parents=True)
         environ = {"HOME": str(fake_home)}
 
-        # Unsafe roots outside git are refused when allow_unsafe_root=False.
+        # Unsafe roots outside git (explicit set, ancestors of $HOME, and top-level dirs) are refused.
         with mock.patch("herdr_review.session.gitutil.try_repo_root", return_value=None):
-            for unsafe in (fake_home, Path("/"), Path("/tmp"), Path("/var"), Path("/etc"), Path("/usr")):
+            for unsafe in (
+                fake_home,
+                users_dir,
+                self.root,
+                Path("/"),
+                Path("/tmp"),
+                Path("/var"),
+                Path("/etc"),
+                Path("/usr"),
+                Path("/opt"),
+                Path("/srv"),
+            ):
                 with self.subTest(unsafe=str(unsafe)):
-                    with self.assertRaises(SessionError):
+                    with self.assertRaisesRegex(SessionError, "refusing to run outside git"):
                         resolve_workspace(unsafe, require_git=False, environ=environ)
 
             # allow_unsafe_root=True permits status/close lookup in those directories.
-            for allowed in (fake_home, Path("/"), Path("/tmp")):
+            for allowed in (fake_home, users_dir, Path("/"), Path("/tmp"), Path("/opt")):
                 with self.subTest(allowed=str(allowed)):
                     workdir, is_git = resolve_workspace(allowed, require_git=False, allow_unsafe_root=True, environ=environ)
                     self.assertEqual(workdir, allowed.resolve())
                     self.assertFalse(is_git)
 
-        # Real non-git nested project directory succeeds with is_git=False.
-        project = self.root / "greenfield-app"
-        project.mkdir()
-        workdir, is_git = resolve_workspace(project, require_git=False, environ=environ)
-        self.assertEqual(workdir, project.resolve())
-        self.assertFalse(is_git)
+        # Real non-git nested project directory (including under $HOME) succeeds with is_git=False.
+        for project in (self.root / "greenfield-app", fake_home / "project"):
+            with self.subTest(project=str(project)):
+                project.mkdir()
+                workdir, is_git = resolve_workspace(project, require_git=False, environ=environ)
+                self.assertEqual(workdir, project.resolve())
+                self.assertFalse(is_git)
 
         # require_git=True still refuses a non-git directory.
         with self.assertRaisesRegex(SessionError, "not inside a git repository"):

@@ -6,6 +6,7 @@ import json
 import os
 import random
 import re
+import secrets
 import shutil
 import string
 import time
@@ -117,8 +118,9 @@ def resolve_workspace(
     """Resolve the workspace root and whether it is a git repository.
 
     Real git errors (e.g. dubious ownership, timeout) always raise SessionError even when require_git=False.
-    Outside git, unsafe directories (/, $HOME, /tmp, /var, /etc, /usr) are refused unless allow_unsafe_root=True
-    so startup trust dialogs can never permanently trust them.
+    Outside git, unsafe directories (/, $HOME and its ancestors, and any top-level directory such as
+    /tmp, /var, /etc, /usr) are refused unless allow_unsafe_root=True so startup trust dialogs can never
+    permanently trust them.
     """
     try:
         repo = gitutil.try_repo_root(cwd)
@@ -139,7 +141,7 @@ def resolve_workspace(
             Path("/etc").resolve(),
             Path("/usr").resolve(),
         }
-        if workdir in unsafe:
+        if workdir in unsafe or home.is_relative_to(workdir) or len(workdir.parts) <= 2:
             raise SessionError(
                 f"refusing to run outside git in {workdir}: startup trust dialogs would permanently trust this "
                 f"directory; run from a project directory instead"
@@ -164,18 +166,77 @@ def project_slug(root: Path) -> str:
     return f"{basename_slug(root)}-{digest}"
 
 
-def _write_private_bytes(dest: Path, src_path: Path) -> None:
-    if dest.exists() and os.path.samefile(dest, src_path):
-        os.chmod(dest, 0o600)
+def resolve_input_file(raw: str, label: str, cwd: Path) -> tuple[Path, Path]:
+    """Resolve an input file path relative to <cwd> after expanduser() and verify it is a regular file."""
+    text = raw.strip()
+    if not text:
+        raise SessionError(f"{label} path cannot be empty")
+    try:
+        candidate = Path(text).expanduser()
+        if not candidate.is_absolute():
+            candidate = Path(cwd) / candidate
+        resolved = candidate.resolve()
+        is_file = resolved.is_file()
+    except (OSError, RuntimeError) as e:
+        raise SessionError(f"cannot access {label} file {raw}: {e}") from e
+    if not is_file:
+        raise SessionError(f"{label} file not found or not a regular file: {raw}")
+    return candidate, resolved
+
+
+def doc_reference(entry: Mapping[str, str | None]) -> str:
+    if entry.get("staged"):
+        if entry.get("original"):
+            return f"{entry['staged']} (staged copy of {entry['original']})"
+        return str(entry["staged"])
+    return str(entry["original"])
+
+
+def reviewers_table(reviewers: list[dict], run_dir: Path) -> str:
+    return "\n".join(
+        f"  - `{rv['name']}` — profile `{rv['profile']}` ({rv['kind']}); prompt `{run_dir}/prompts/{rv['profile']}.md`; "
+        f"result `{run_dir}/reviews/{rv['profile']}.md`; scratch `{run_dir}/scratch/{rv['profile']}/`"
+        for rv in reviewers
+    )
+
+
+def copy_private_file(src: Path, dest: Path) -> None:
+    """Copy <src> to <dest> with mode 0o600 without following a symlink at <dest>."""
+    src = Path(src)
+    dest = Path(dest)
+    if dest.exists() and os.path.samefile(src, dest):
+        if not dest.is_symlink():
+            os.chmod(dest, 0o600)
         return
-    with open(src_path, "rb") as src:
-        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    with open(src, "rb") as fin:
+        fd = -1
+        tmp: Path | None = None
+        for _ in range(16):
+            candidate = dest.parent / f".{dest.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+            try:
+                fd = os.open(candidate, flags, 0o600)
+                tmp = candidate
+                break
+            except FileExistsError:
+                continue
+        if tmp is None:
+            raise FileExistsError(f"cannot create temporary file in {dest.parent}")
         try:
-            os.fchmod(fd, 0o600)
-        except OSError:
-            pass
-        with os.fdopen(fd, "wb") as dst:
-            shutil.copyfileobj(src, dst)
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "wb") as fout:
+                fd = -1
+                shutil.copyfileobj(fin, fout)
+            os.replace(tmp, dest)
+            tmp = None
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
 
 
 def stage_doc(path: Path, role_name: str, workdir: Path, run_dir: Path) -> tuple[Path, bool]:
@@ -198,7 +259,7 @@ def stage_doc(path: Path, role_name: str, workdir: Path, run_dir: Path) -> tuple
     copy_path = docs_dir / f"{role_name}{suffix}"
     try:
         docs_dir.mkdir(parents=True, exist_ok=True)
-        _write_private_bytes(copy_path, source)
+        copy_private_file(source, copy_path)
     except OSError as e:
         raise SessionError(f"cannot stage {role_name} file {path}: {e}") from e
     return copy_path, True
