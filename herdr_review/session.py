@@ -186,7 +186,7 @@ def stage_doc(path: Path, role_name: str, workdir: Path, run_dir: Path) -> tuple
     try:
         source = Path(path).expanduser().resolve()
         is_file = source.is_file()
-    except OSError as e:
+    except (OSError, RuntimeError) as e:
         raise SessionError(f"cannot access {role_name} file {path}: {e}") from e
     if not is_file:
         raise SessionError(f"{role_name} file not found: {path}")
@@ -414,7 +414,7 @@ def start_single_tab_agent(
                 f"Run directory: {run_dir}"
             )
         if outcome is not None and spec["kind"] == "codex" and (outcome.codex_update or outcome.codex_updating):
-            what = "is running a startup update" if outcome.codex_updating else "shows a startup update screen"
+            what = "is running or finished a startup update" if outcome.codex_updating else "shows a startup update screen"
             raise SessionError(
                 f"{role_label} '{profile}' failed to start: Codex {what} in tab {tab_id}; "
                 f"finish or wait for the update, close with `herdr-review close {run_dir}`, and launch again.\n"

@@ -73,6 +73,20 @@ class GitUtilTest(unittest.TestCase):
         self.assertIn("dubious ownership", str(ctx.exception))
         self.assertEqual(run_mock.call_args.kwargs["env"]["LC_ALL"], "C")
 
+    def test_try_repo_root_raises_git_error_on_timeout(self):
+        with mock.patch("herdr_review.gitutil.subprocess.run", side_effect=subprocess.TimeoutExpired(["git"], 30)):
+            with self.assertRaises(gitutil.GitError) as ctx:
+                gitutil.try_repo_root(self.repo)
+        self.assertIn("timed out", str(ctx.exception))
+
+    def test_unborn_branch_reads_symbolic_head_and_returns_none_when_detached(self):
+        unborn = Path(self.tmp.name) / "unborn"
+        unborn.mkdir()
+        git(unborn, "init", "-q", "-b", "main")
+        self.assertEqual(gitutil.unborn_branch(unborn), "main")
+        git(self.repo, "checkout", "-q", "--detach", "HEAD")
+        self.assertIsNone(gitutil.unborn_branch(self.repo))
+
     def test_detect_base_prefers_master_then_main(self):
         self.assertEqual(gitutil.detect_base(self.repo), "master")
         git(self.repo, "branch", "-m", "master", "main")

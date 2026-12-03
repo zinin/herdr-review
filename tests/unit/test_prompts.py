@@ -651,10 +651,11 @@ class PromptTemplatesTest(unittest.TestCase):
             "--report-file",
             # Drift & triage & disputed
             "drift",
+            "non-blocking",
             "Deduplicate",
             "AUTO", "DISMISSED", "DISPUTED",
             "original", "staged",
-            "never", "commit",
+            "Never run `git add` or `git commit` automatically — leave committing to the user.",
             "one at a time",
             "--sound request",
             "Плюсы", "Минусы", "Рекомендация",
@@ -694,7 +695,7 @@ class PromptTemplatesTest(unittest.TestCase):
             "never silently degrade",
             "Do NOT implement any part of the plan",
             f'"{runner}" run fail dl01-codex --reason "superpowers unavailable: superpowers:subagent-driven-development" --run "{run_dir}"',
-            "run notify --sound request",
+            "do NOT call `run notify --sound request`",
             # Workspace declaration skipping using-git-worktrees
             "/repo", "feat/x",
             "superpowers:using-git-worktrees",

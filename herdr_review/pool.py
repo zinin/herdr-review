@@ -207,6 +207,8 @@ class AgentPool:
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         wall_clock: Callable[[], float] = time.time,
+        read_only: bool = False,
+        environ: Mapping[str, str] | None = None,
     ):
         self.run_dir = Path(run_dir)
         try:
@@ -219,8 +221,10 @@ class AgentPool:
         self.log_path = self.run_dir / "runner.log"
         self._config = None
         self._config_error: str | None = None
+        self._read_only = read_only
+        self._environ = environ
         self.herdr = herdr if herdr is not None else Herdr()
-        self.herdr.log = self.log
+        self.herdr.log = (lambda line: None) if read_only else self.log
         self.herdr.mask_values = self._secret_values()
         self.poll_sec = poll_sec
         self.clock = clock
@@ -245,10 +249,12 @@ class AgentPool:
     def _load_config(self):
         if self._config is None and self._config_error is None:
             try:
-                self._config = self._call_load_config(launch_environ(os.environ))
+                env = os.environ if self._environ is None else self._environ
+                self._config = self._call_load_config(launch_environ(env))
             except ConfigError as e:
                 self._config_error = str(e)
-                self.log(f"config unavailable, profile env not applied: {e}")
+                if not self._read_only:
+                    self.log(f"config unavailable, profile env not applied: {e}")
         return self._config
 
     def _spec_env_keys(self, profile: str) -> list[str]:
@@ -1160,6 +1166,8 @@ class AgentPool:
             text = self._terminal_text(self._prompt_file(file))
         elif a.get("role") == "fixer":
             raise RunnerError("the fixer takes its task from a file: run prompt <fixer> --file <task.md>")
+        elif a.get("role") == "delegate":
+            text = self._terminal_text(self._prompt_file(self.run_dir / "handoff.md"))
         else:
             text = self._terminal_text(self._prompt_file(self.run_dir / "prompts" / f"{a['profile']}.md"))
         exited = False
@@ -1402,13 +1410,14 @@ class AgentPool:
         branch = self.run.get("branch")
         if not since or not branch:
             return None
+        fallback = "recording no commits" if self.run_kind == "delegate" else "recording the orchestrator's --commits"
         try:
             now = gitutil.current_branch(self.repo)
             if now != branch:
-                self.log(f"finish: the branch was switched during the run (launched on {branch}, now on {now}); recording the orchestrator's --commits")
+                self.log(f"finish: the branch was switched during the run (launched on {branch}, now on {now}); {fallback}")
                 return None
             if not gitutil.is_ancestor(self.repo, since):
-                self.log(f"finish: the branch was rewritten or switched during the run ({since} is no longer an ancestor of HEAD); recording the orchestrator's --commits")
+                self.log(f"finish: the branch was rewritten or switched during the run ({since} is no longer an ancestor of HEAD); {fallback}")
                 return None
             return gitutil.commit_hashes(self.repo, f"{since}..HEAD")
         except gitutil.GitError as e:

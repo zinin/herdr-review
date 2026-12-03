@@ -1,5 +1,4 @@
 import json
-import os
 import random
 import stat
 import subprocess
@@ -196,9 +195,11 @@ class SessionTest(unittest.TestCase):
         self.assertTrue(staged)
         self.assertEqual(plan_copy, run_dir / "docs" / "plan.md")
 
-        # Missing source raises SessionError.
+        # Missing source and unknown ~user raise SessionError.
         with self.assertRaises(SessionError):
             stage_doc(self.root / "external" / "missing.md", "context", workdir, run_dir)
+        with self.assertRaises(SessionError):
+            stage_doc(Path("~nosuchuser_herdr_review/doc.md"), "design", workdir, run_dir)
 
         # stage_text writes UTF-8 with mode 0o600 and refuses path traversal outside run_dir.
         written = stage_text("short notes\n", run_dir, "docs/context.md")
@@ -293,15 +294,15 @@ class SessionTest(unittest.TestCase):
 
     def test_start_single_tab_agent_refuses_codex_update_screen_without_prompting(self):
         cases = (
-            ("mcp_check update menu", False, CODEX_UPDATE_MENU, None),
-            ("mcp_check installer", False, CODEX_UPDATING, None),
-            ("mcp_check updated needs restart", False, CODEX_UPDATED, None),
-            ("agent_not_ready directly on update menu", True, CODEX_UPDATE_MENU, None),
-            ("agent_not_ready trust then update menu", True, CODEX_TRUST_ON_QUIT, [CODEX_UPDATE_MENU]),
+            ("mcp_check update menu", False, CODEX_UPDATE_MENU, None, "shows a startup update screen"),
+            ("mcp_check installer", False, CODEX_UPDATING, None, "is running or finished a startup update"),
+            ("mcp_check updated needs restart", False, CODEX_UPDATED, None, "is running or finished a startup update"),
+            ("agent_not_ready directly on update menu", True, CODEX_UPDATE_MENU, None, "shows a startup update screen"),
+            ("agent_not_ready trust then update menu", True, CODEX_TRUST_ON_QUIT, [CODEX_UPDATE_MENU], "shows a startup update screen"),
         )
-        for label, not_ready, initial_screen, after_wait in cases:
+        for idx, (label, not_ready, initial_screen, after_wait, expected_phrase) in enumerate(cases):
             with self.subTest(case=label):
-                run_dir = self.root / f"codex-{abs(hash(label)) % 100000}"
+                run_dir = self.root / f"codex-{idx}"
                 run_dir.mkdir(mode=0o700)
                 status = RunStatus.create(run_dir, run_id="dl0001", repo=str(self.root))
                 herdr = FakeHerdr()
@@ -332,7 +333,7 @@ class SessionTest(unittest.TestCase):
 
                 msg = str(ctx.exception)
                 self.assertIn("Codex", msg)
-                self.assertIn("update", msg.lower())
+                self.assertIn(expected_phrase, msg)
                 self.assertIn("w1:t2", msg)
                 self.assertIn(f"Run directory: {run_dir}", msg)
                 self.assertEqual(recorded, [("w1:t2", "w1:p2")])

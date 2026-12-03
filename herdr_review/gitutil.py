@@ -106,6 +106,12 @@ def current_branch(repo: Path | str) -> str:
     return _out(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
 
 
+def unborn_branch(repo: Path | str) -> str | None:
+    """Return the branch name pointed to by an unborn HEAD, or None if HEAD is detached or unreadable."""
+    p = _run(repo, "symbolic-ref", "--quiet", "--short", "HEAD")
+    return p.stdout.strip() or None if p.returncode == 0 else None
+
+
 def ref_exists(repo: Path | str, ref: str) -> bool:
     if not ref or ref.startswith("-"):
         return False

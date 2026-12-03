@@ -78,16 +78,16 @@ def _resolve_input_file(raw: str, label: str, cwd: Path) -> tuple[Path, Path]:
     text = raw.strip()
     if not text:
         raise DesignReviewError(f"{label} path cannot be empty")
-    candidate = Path(text).expanduser()
-    if not candidate.is_absolute():
-        candidate = Path(cwd) / candidate
     try:
+        candidate = Path(text).expanduser()
+        if not candidate.is_absolute():
+            candidate = Path(cwd) / candidate
         resolved = candidate.resolve()
         is_file = resolved.is_file()
-    except OSError as e:
+    except (OSError, RuntimeError) as e:
         raise DesignReviewError(f"cannot access {label} file {raw}: {e}") from e
     if not is_file:
-        raise DesignReviewError(f"{label} file not found: {raw}")
+        raise DesignReviewError(f"{label} file not found or not a regular file: {raw}")
     return candidate, resolved
 
 
@@ -218,10 +218,16 @@ def prepare_design_review(
 
     branch: str | None = None
     uncommitted: list[str] | None = None
+    has_head = False
     if is_git:
         try:
-            branch = gitutil.current_branch(workdir)
-            uncommitted = gitutil.status_lines(workdir)
+            has_head = gitutil.ref_exists(workdir, "HEAD")
+            if has_head:
+                branch = gitutil.current_branch(workdir)
+                uncommitted = gitutil.status_lines(workdir)
+            else:
+                branch = gitutil.unborn_branch(workdir)
+                uncommitted = []
         except gitutil.GitError as e:
             raise DesignReviewError(str(e)) from e
 
@@ -271,6 +277,7 @@ def prepare_design_review(
             "version": __version__,
             "run_kind": "design-review",
             "is_git": is_git,
+            "has_head": has_head,
             "run_id": run_id,
             "run_dir": str(run_dir),
             "runs_dir": str(runs_dir),
@@ -391,16 +398,19 @@ def prepare_design_review(
 class DesignReviewWorkflow(AgentPool):
     """Design/plan review workflow facade over the shared AgentPool engine."""
 
+    def _track_drift(self) -> bool:
+        return bool(self.run.get("is_git")) and bool(self.run.get("has_head", True))
+
     def start_reviewers(self) -> dict:
         return self.start_reviewers_pool(
-            record_tree_hash=bool(self.run.get("is_git")),
+            record_tree_hash=self._track_drift(),
             abort_on_place_error=True,
         )
 
     def collect(self) -> dict:
         return self.collect_reviewers(
             template_name="design-reviewer.md",
-            check_drift=bool(self.run.get("is_git")),
+            check_drift=self._track_drift(),
         )
 
     def reviews(self) -> dict:
@@ -453,15 +463,15 @@ class DesignReviewWorkflow(AgentPool):
         text = report_file.strip()
         if not text:
             raise RunnerError("report file path cannot be empty")
-        p = Path(text).expanduser()
-        if not p.is_absolute():
-            candidate = p if p.exists() else Path(self.repo) / p
-        else:
-            candidate = p
         try:
+            p = Path(text).expanduser()
+            if not p.is_absolute():
+                candidate = p if p.is_file() else Path(self.repo) / p
+            else:
+                candidate = p
             resolved = candidate.resolve()
             is_file = resolved.is_file()
-        except OSError as e:
+        except (OSError, RuntimeError) as e:
             raise RunnerError(f"cannot access report file {report_file}: {e}") from e
         if not is_file:
             raise RunnerError(f"report file not found or not a regular file: {report_file}")

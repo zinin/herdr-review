@@ -358,10 +358,11 @@ class DelegateTest(unittest.TestCase):
         ext_handoff = (ext_dir / "handoff.md").read_text(encoding="utf-8")
         self.assertIn(f"**Canonical plan path:** `{ext_plan.resolve()}`", ext_handoff)
         self.assertIn(f"Always use `{ext_plan.resolve()}` as the canonical plan path identifier", ext_handoff)
-        self.assertIn(f"**Plan read fallback:** `{staged_plan}`", ext_handoff)
-        self.assertIn(str(ext_dir / "docs" / "design.md"), ext_handoff)
-        self.assertIn(str(ext_dir / "docs" / "context.md"), ext_handoff)
-        self.assertIn(str(staged_instr), ext_handoff)
+        self.assertIn(f"**Plan read fallback:** {staged_plan}", ext_handoff)
+        self.assertNotIn(f"**Plan read fallback:** `{staged_plan}`", ext_handoff)
+        self.assertIn(f"**Design document:** {ext_dir / 'docs' / 'design.md'} (staged copy of {ext_design.resolve()})", ext_handoff)
+        self.assertIn(f"**Session context:** {ext_dir / 'docs' / 'context.md'} (staged copy of {ext_context.resolve()})", ext_handoff)
+        self.assertIn(f"**Additional instructions:** {staged_instr} (staged copy of {ext_instr.resolve()})", ext_handoff)
         self.assertNotIn("{", ext_handoff)
 
         run_meta = json.loads((ext_dir / "run.json").read_text(encoding="utf-8"))
@@ -379,7 +380,10 @@ class DelegateTest(unittest.TestCase):
         self.assertFalse((in_dir / "docs" / "plan.md").exists())
         in_handoff = (in_dir / "handoff.md").read_text(encoding="utf-8")
         self.assertIn("**Canonical plan path:** `docs/superpowers/plans/2026-12-03-demo.md`", in_handoff)
-        self.assertIn("**Plan read fallback:** `(none — plan is inside the workspace)`", in_handoff)
+        self.assertIn("**Plan read fallback:** (none — plan is inside the workspace)", in_handoff)
+        self.assertIn("**Design document:** (not provided)", in_handoff)
+        self.assertIn("**Session context:** (not provided)", in_handoff)
+        self.assertIn("**Additional instructions:** (not provided)", in_handoff)
 
     def test_startup_failure_aborts_leaves_tab_open_and_preserves_latest_delegate(self):
         project_dir = self.runs_dir / project_slug(self.repo)
@@ -720,6 +724,105 @@ class DelegateTest(unittest.TestCase):
         for bad_phase in ("failed", "finished", "aborted", "reviewing", "fixing"):
             with self.subTest(phase=bad_phase), self.assertRaises(RunnerError):
                 wf.phase(bad_phase)
+
+    def test_prompt_without_file_reads_handoff_md(self):
+        res = launch_delegate(
+            DelegateOptions(profile="codex", mode="subagent", plan=str(self.plan)),
+            self.cfg, self.herdr, self.env, self.repo, self.runner, which=which_ok, run_id="dlpr01",
+        )
+        run_dir = Path(res["run_dir"])
+        wf = self.make_workflow(run_dir)
+        self.herdr.calls.clear()
+        wf.prompt("dlpr01-codex")
+        prompts = self.herdr.calls_named("agent_prompt")
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(prompts[0][1], "dlpr01-codex")
+        self.assertEqual(prompts[0][2], f"Read {run_dir / 'handoff.md'} and follow it exactly.")
+
+    def test_phase_clears_waiting_question_mark_label(self):
+        res = launch_delegate(
+            DelegateOptions(profile="codex", mode="subagent", plan=str(self.plan)),
+            self.cfg, self.herdr, self.env, self.repo, self.runner, which=which_ok, run_id="dlph01",
+        )
+        run_dir = Path(res["run_dir"])
+        wf = self.make_workflow(run_dir)
+        wf.notify("herdr-review: нужен ответ", body="Уточните", sound="request")
+        self.assertEqual(self.herdr.tab_labels[res["tab"]], "dl-dlph01: codex ❓")
+        self.assertTrue(json.loads((run_dir / "status.json").read_text(encoding="utf-8"))["waiting_for_user"])
+
+        out = wf.phase("delegated")
+        self.assertEqual(out, {"phase": "delegated"})
+        self.assertEqual(self.herdr.tab_labels[res["tab"]], "dl-dlph01: codex")
+        self.assertFalse(json.loads((run_dir / "status.json").read_text(encoding="utf-8"))["waiting_for_user"])
+
+    def test_unborn_head_git_repo_launch_and_finish_with_and_without_commits(self):
+        # 1) Unborn HEAD repo: launch succeeds (branch="main", head=None), commits made on main are listed by finish().
+        unborn1 = self.root / "unborn-commits"
+        unborn1.mkdir()
+        git(unborn1, "init", "-q", "-b", "main")
+        git(unborn1, "config", "user.email", "t@example.com")
+        git(unborn1, "config", "user.name", "T")
+        plan1 = unborn1 / "plan.md"
+        plan1.write_text("# Plan\n", encoding="utf-8")
+
+        res1 = launch_delegate(
+            DelegateOptions(profile="codex", mode="subagent", plan=str(plan1)),
+            self.cfg, self.herdr, self.env, unborn1, self.runner, which=which_ok, run_id="dlub01",
+        )
+        run_dir1 = Path(res1["run_dir"])
+        meta1 = json.loads((run_dir1 / "run.json").read_text(encoding="utf-8"))
+        self.assertTrue(meta1["is_git"])
+        self.assertEqual(meta1["branch"], "main")
+        self.assertIsNone(meta1["head"])
+
+        (unborn1 / "f1.txt").write_text("1\n", encoding="utf-8")
+        git(unborn1, "add", "f1.txt")
+        git(unborn1, "commit", "-q", "-m", "initial")
+        h1 = git(unborn1, "rev-parse", "--short", "HEAD")
+
+        (unborn1 / "f2.txt").write_text("2\n", encoding="utf-8")
+        git(unborn1, "add", "f2.txt")
+        git(unborn1, "commit", "-q", "-m", "second")
+        h2 = git(unborn1, "rev-parse", "--short", "HEAD")
+
+        fin1 = self.make_workflow(run_dir1).finish()
+        self.assertEqual(fin1, {"phase": "finished", "commits": [h2, h1], "closed": []})
+
+        # 2) Unborn HEAD repo with still 0 commits at finish() -> commits: []
+        unborn2 = self.root / "unborn-empty"
+        unborn2.mkdir()
+        git(unborn2, "init", "-q", "-b", "main")
+        plan2 = unborn2 / "plan.md"
+        plan2.write_text("# Plan 2\n", encoding="utf-8")
+
+        herdr2 = FakeHerdr()
+        res2 = launch_delegate(
+            DelegateOptions(profile="codex", mode="native", plan=str(plan2)),
+            self.cfg, herdr2, self.env, unborn2, self.runner, which=which_ok, run_id="dlub02",
+        )
+        fin2 = self.make_workflow(Path(res2["run_dir"]), herdr=herdr2).finish()
+        self.assertEqual(fin2, {"phase": "finished", "commits": [], "closed": []})
+
+        # 3) Unborn HEAD repo where branch was switched before finish() -> commits: []
+        unborn3 = self.root / "unborn-switched"
+        unborn3.mkdir()
+        git(unborn3, "init", "-q", "-b", "main")
+        git(unborn3, "config", "user.email", "t@example.com")
+        git(unborn3, "config", "user.name", "T")
+        plan3 = unborn3 / "plan.md"
+        plan3.write_text("# Plan 3\n", encoding="utf-8")
+
+        herdr3 = FakeHerdr()
+        res3 = launch_delegate(
+            DelegateOptions(profile="codex", mode="native", plan=str(plan3)),
+            self.cfg, herdr3, self.env, unborn3, self.runner, which=which_ok, run_id="dlub03",
+        )
+        git(unborn3, "checkout", "-q", "-b", "other")
+        (unborn3 / "x.txt").write_text("x\n", encoding="utf-8")
+        git(unborn3, "add", "x.txt")
+        git(unborn3, "commit", "-q", "-m", "on other branch")
+        fin3 = self.make_workflow(Path(res3["run_dir"]), herdr=herdr3).finish()
+        self.assertEqual(fin3, {"phase": "finished", "commits": [], "closed": []})
 
 
 if __name__ == "__main__":

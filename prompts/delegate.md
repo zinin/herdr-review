@@ -39,11 +39,11 @@ Work directly in `{WORKDIR}` (on branch `{BRANCH}` when inside a git repository)
 
 - **Canonical plan path:** `{PLAN_CANONICAL}`
   Always use `{PLAN_CANONICAL}` as the canonical plan path identifier (for example in the SDD ledger/workspace key) so the ledger matches if the user later returns to the originating session.
-- **Plan read fallback:** `{PLAN_FALLBACK}`
+- **Plan read fallback:** {PLAN_FALLBACK}
   (If the canonical plan resides outside `{WORKDIR}` and sandbox rules block reading `{PLAN_CANONICAL}`, read the fallback copy noted here while still keying SDD ledger state by `{PLAN_CANONICAL}`.)
-- **Design document:** `{DESIGN_REFERENCE}`
-- **Session context:** `{CONTEXT_REFERENCE}`
-- **Additional instructions:** `{INSTRUCTIONS_REFERENCE}`
+- **Design document:** {DESIGN_REFERENCE}
+- **Session context:** {CONTEXT_REFERENCE}
+- **Additional instructions:** {INSTRUCTIONS_REFERENCE}
 
 ## 4. Continuous Execution
 

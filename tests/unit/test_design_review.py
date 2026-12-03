@@ -127,7 +127,7 @@ class DesignReviewTest(unittest.TestCase):
             )
         self.assertIn("mutually exclusive", str(ctx.exception).lower())
 
-        # 3. Missing files for every file option (and directory instead of regular file)
+        # 3. Missing files for every file option (and directory / unknown ~user instead of regular file)
         missing = str(self.root / "does-not-exist.md")
         as_dir = str(self.root / "a-dir")
         Path(as_dir).mkdir()
@@ -137,11 +137,18 @@ class DesignReviewTest(unittest.TestCase):
             DesignReviewOptions(draft_file=missing),
             DesignReviewOptions(design=str(design), context_file=missing),
             DesignReviewOptions(design=str(design), notes_file=missing),
-            DesignReviewOptions(design=as_dir),
+            DesignReviewOptions(design="~nosuchuser_herdr_review/design.md"),
         ]
         for opts in bad_cases:
             with self.subTest(opts=opts), self.assertRaises(DesignReviewError):
                 prepare_design_review(opts, self.cfg, self.herdr, ENV, self.repo, self.runner, which=which_ok)
+
+        with self.assertRaises(DesignReviewError) as ctx:
+            prepare_design_review(
+                DesignReviewOptions(design=as_dir),
+                self.cfg, self.herdr, ENV, self.repo, self.runner, which=which_ok,
+            )
+        self.assertIn("not found or not a regular file", str(ctx.exception))
 
         # 4. Non-git $HOME is refused
         fake_home = self.root / "fake_home"
@@ -452,13 +459,26 @@ class DesignReviewTest(unittest.TestCase):
         wf = self.make_workflow(run_dir)
         wf.start_reviewers()
 
-        # Invalid report_file (missing or directory) must fail BEFORE transitioning phase or removing scratch
+        # Invalid report_file (missing, directory, or unknown ~user) must fail BEFORE transitioning phase or removing scratch
         with self.assertRaises(RunnerError):
             wf.finish(report_file=str(self.root / "no-such-report.md"))
         with self.assertRaises(RunnerError):
             wf.finish(report_file=str(self.root))
+        with self.assertRaises(RunnerError):
+            wf.finish(report_file="~nosuchuser_herdr_review/report.md")
         self.assertEqual(json.loads((run_dir / "status.json").read_text(encoding="utf-8"))["phase"], "reviewing")
         self.assertTrue((run_dir / "scratch").exists())
+
+        # A directory in cwd with the same relative name must NOT shadow a regular report file in self.repo
+        other_cwd = self.root / "other-cwd"
+        (other_cwd / "rel-report.md").mkdir(parents=True)
+        (self.repo / "rel-report.md").write_text("# Repo Relative Report\n", encoding="utf-8")
+        prev_cwd = Path.cwd()
+        os.chdir(other_cwd)
+        try:
+            self.assertEqual(wf._resolve_report_file("rel-report.md"), (self.repo / "rel-report.md").resolve())
+        finally:
+            os.chdir(prev_cwd)
 
         # Copying from inside scratch/ must happen BEFORE scratch/ is deleted
         scratch_report = run_dir / "scratch" / "final-report.md"
@@ -584,6 +604,42 @@ class DesignReviewTest(unittest.TestCase):
         closed = wf.close(force=False, environ=ENV)
         self.assertEqual(len(closed["closed"]), 1)
         self.assertEqual(closed["failed"], {})
+
+    def test_unborn_head_git_repo_prepare_start_collect_finish(self):
+        unborn = self.root / "fresh-repo"
+        unborn.mkdir()
+        git(unborn, "init", "-q", "-b", "main")
+        design = unborn / "design.md"
+        design.write_text("# Fresh Repo Design\n", encoding="utf-8")
+
+        res = prepare_design_review(
+            DesignReviewOptions(design=str(design), reviewers=["codex"]),
+            self.cfg, self.herdr, ENV, unborn, self.runner, which=which_ok, run_id="drub01",
+        )
+        run_dir = Path(res["run_dir"])
+        run_meta = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+        self.assertTrue(run_meta["is_git"])
+        self.assertFalse(run_meta["has_head"])
+        self.assertEqual(run_meta["branch"], "main")
+        self.assertEqual(run_meta["uncommitted"], [])
+
+        wf = self.make_workflow(run_dir)
+        with mock.patch("herdr_review.pool.gitutil.tree_hash", side_effect=AssertionError("must not call tree_hash on unborn HEAD")):
+            wf.start_reviewers()
+            st = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+            self.assertIsNone(st["tree_hash_before"])
+
+            (run_dir / "reviews" / "codex.md").write_text(VALID_DESIGN_REVIEW, encoding="utf-8")
+            self.herdr.agent_status["drub01-codex"] = ["done"]
+            wf.wait()
+            col = wf.collect()
+            self.assertEqual(col["collected"], ["drub01-codex"])
+            self.assertFalse(col["drift"])
+            self.assertEqual(col["drift_status"], "")
+
+            fin = wf.finish()
+            self.assertEqual(fin["phase"], "finished")
+            self.assertEqual(fin["reviews"], 1)
 
 
 if __name__ == "__main__":

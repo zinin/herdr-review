@@ -526,16 +526,37 @@ class MultiKindCliTest(unittest.TestCase):
         env = {**self.base_env, "HERDR_REVIEW_RUN": str(delegate_dir)}
         close_result = {"closed": ["w1:t2"], "already_closed": [], "left_open": [], "failed": {}}
 
-        # Implicit `close` with HERDR_REVIEW_RUN pointing at delegate run MUST fail with zero tab_close calls
+        # Implicit `close` (bare, empty string, or latest) with HERDR_REVIEW_RUN pointing at delegate run MUST fail
+        # with zero tab_close calls.
+        for argv in (["close"], ["close", ""], ["close", "--run", ""], ["close", "latest"]):
+            with self.subTest(argv=argv):
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.dict(os.environ, env, clear=False), \
+                        mock.patch("herdr_review.cli.Path.cwd", return_value=repo), \
+                        mock.patch("herdr_review.cli.DelegateWorkflow") as mock_wf, \
+                        mock.patch("herdr_review.herdr.Herdr.tab_close") as mock_tab_close, \
+                        redirect_stdout(out), redirect_stderr(err):
+                    mock_wf.return_value.close.return_value = close_result
+                    rc = main(argv)
+                self.assertEqual(rc, 1)
+                if argv != ["close", "latest"]:
+                    self.assertIn("--kind delegate", err.getvalue())
+                    self.assertIn("run directory", err.getvalue())
+                mock_wf.assert_not_called()
+                mock_tab_close.assert_not_called()
+
+        # Even if a stray `latest` symlink points at the delegate run, `close latest` refuses implicitly.
+        (delegate_dir.parent / "latest").symlink_to(delegate_dir.name)
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch("herdr_review.cli.Path.cwd", return_value=repo), \
                 mock.patch("herdr_review.cli.DelegateWorkflow") as mock_wf, \
                 mock.patch("herdr_review.herdr.Herdr.tab_close") as mock_tab_close, \
                 redirect_stdout(out), redirect_stderr(err):
-            rc = main(["close"])
+            mock_wf.return_value.close.return_value = close_result
+            rc = main(["close", "latest"])
         self.assertEqual(rc, 1)
         self.assertIn("--kind delegate", err.getvalue())
-        self.assertIn("run directory", err.getvalue())
         mock_wf.assert_not_called()
         mock_tab_close.assert_not_called()
 
@@ -700,6 +721,12 @@ class MultiKindCliTest(unittest.TestCase):
 
         with self.assertRaises(RunnerError):
             cmd_run(p.parse_args(["run", "finish", "--report-file", "rep.md", "--run", str(rv_dir)]), self.base_env)
+        with self.assertRaises(RunnerError):
+            cmd_run(p.parse_args(["run", "finish", "--report-file", "", "--run", str(rv_dir)]), self.base_env)
+        with self.assertRaises(RunnerError):
+            cmd_run(p.parse_args(["run", "finish", "--report-file", "rep.md", "--run", str(dl_dir)]), self.base_env)
+        with self.assertRaises(RunnerError):
+            cmd_run(p.parse_args(["run", "finish", "--report-file", "", "--run", str(dl_dir)]), self.base_env)
 
         with mock.patch.object(DelegateWorkflow, "finish", return_value={"phase": "finished", "commits": [], "closed": []}) as mock_dl_fin:
             with redirect_stdout(io.StringIO()):
@@ -782,6 +809,100 @@ class MultiKindCliTest(unittest.TestCase):
         self.assertIn("Запущено делегирование dl1234", out.getvalue())
         self.assertIn("(не git)", out.getvalue())
         self.assertIn("warning: another warning", err.getvalue())
+
+    def test_status_delegate_read_only_never_writes_runner_log_and_honors_environ(self):
+        from herdr_review.cli import cmd_status
+        from herdr_review.herdr import HerdrResult
+        from tests.unit.test_runner_wait import LiveWrappers, register_wrapper
+
+        workdir = (self.root / "roproj").resolve()
+        workdir.mkdir()
+        slug = project_slug(workdir)
+        dl_dir = self._make_run(
+            slug,
+            "20261203-100009-dl0009",
+            run_kind="delegate",
+            repo=workdir,
+            phase="delegated",
+            extra_run={
+                "is_git": False,
+                "branch": None,
+                "mode": "subagent",
+                "herdr_session": "sess-ro",
+                "herdr_socket_path": "/tmp/ro.sock",
+                "worker": {"name": "dl0009-codex", "profile": "codex", "kind": "codex"},
+            },
+            extra_status={"is_git": False, "branch": None, "mode": "subagent"},
+        )
+        st = RunStatus.load(dl_dir)
+        st.add_agent("dl0009-codex", role="delegate", profile="codex", kind="codex", state="working", tab="w1:t2", pane="w1:p2")
+        status_before = (dl_dir / "status.json").read_bytes()
+        log_path = dl_dir / "runner.log"
+        self.assertFalse(log_path.exists())
+
+        p = build_parser()
+        args = p.parse_args(["status", "--run", str(dl_dir), "--json"])
+
+        # 1) When load_config raises ConfigError, cmd_status must NOT create runner.log or modify status.json.
+        broken_env = {
+            "HERDR_REVIEW_CONFIG": str(self.root / "missing-config.yaml"),
+            "HERDR_SESSION": "sess-ro",
+            "HERDR_SOCKET_PATH": "/tmp/ro.sock",
+        }
+        fake_done = HerdrResult(True, 0, {"agent": {"agent_status": "done"}})
+        out = io.StringIO()
+        with mock.patch("herdr_review.herdr.Herdr.agent_get", return_value=fake_done), redirect_stdout(out):
+            self.assertEqual(cmd_status(args, broken_env), 0)
+        self.assertFalse(log_path.exists(), "read-only status must not create runner.log on ConfigError")
+        self.assertEqual((dl_dir / "status.json").read_bytes(), status_before)
+        self.assertEqual(json.loads(out.getvalue())["agents"]["dl0009-codex"]["state"], "done")
+
+        # 2) Existing runner.log must also remain byte-for-byte untouched on ConfigError.
+        log_path.write_text("existing-line\n", encoding="utf-8")
+        log_before = log_path.read_bytes()
+        out = io.StringIO()
+        with mock.patch("herdr_review.herdr.Herdr.agent_get", return_value=fake_done), redirect_stdout(out):
+            self.assertEqual(cmd_status(args, broken_env), 0)
+        self.assertEqual(log_path.read_bytes(), log_before)
+        self.assertEqual((dl_dir / "status.json").read_bytes(), status_before)
+
+        # 3) Custom environ passed to cmd_status is honored (even when os.environ points to a broken config),
+        #    so secrets from the custom config are masked in live background output.
+        secret_val = "super-secret-custom-env-token-999"
+        custom_cfg = self.root / "custom-ro-config.yaml"
+        custom_cfg.write_text(
+            "profiles:\n"
+            "  codex:\n"
+            "    kind: codex\n"
+            "    args: []\n"
+            "    env:\n"
+            f"      OPENAI_API_KEY: {secret_val}\n"
+            "presets:\n"
+            "  default:\n"
+            "    reviewers: [codex]\n"
+            "    orchestrator: codex\n"
+            "    fixer: codex\n",
+            encoding="utf-8",
+        )
+        custom_env = {
+            "HERDR_REVIEW_CONFIG": str(custom_cfg),
+            "HERDR_SESSION": "sess-ro",
+            "HERDR_SOCKET_PATH": "/tmp/ro.sock",
+        }
+        live_wrappers = LiveWrappers(self)
+        live_wrappers.hold(register_wrapper(dl_dir, "dl0009-codex", 6161, command=f"env KEY={secret_val} pytest"))
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"HERDR_REVIEW_CONFIG": str(self.root / "os-missing.yaml")}, clear=False), \
+                mock.patch("herdr_review.herdr.Herdr.agent_get", return_value=fake_done), \
+                redirect_stdout(out):
+            self.assertEqual(cmd_status(args, custom_env), 0)
+        payload = json.loads(out.getvalue())
+        bg = payload["agents"]["dl0009-codex"]["background"]
+        self.assertIsNotNone(bg)
+        self.assertNotIn(secret_val, bg)
+        self.assertIn("***", bg)
+        self.assertEqual(log_path.read_bytes(), log_before)
+        self.assertEqual((dl_dir / "status.json").read_bytes(), status_before)
 
 
 if __name__ == "__main__":

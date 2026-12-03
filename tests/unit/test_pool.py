@@ -4,8 +4,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from herdr_review import agy
-from herdr_review.config import parse_config
+from herdr_review.config import ConfigError, parse_config
 from herdr_review.herdr import HerdrResult
 from herdr_review.pool import AgentPool, RunnerError, check_review_file, template_filler_lines
 from herdr_review.status import RunStatus
@@ -402,6 +401,36 @@ class AgentPoolTest(unittest.TestCase):
         run["head"] = gitutil.head_commit(self.repo)
         (dl_git / "run.json").write_text(json.dumps(run), encoding="utf-8")
         self.assertEqual(self.make_pool(dl_git)._log_commits(), [])
+
+        # Delegate run whose branch switched or was rewritten logs "recording no commits", not "--commits".
+        run["branch"] = "other-branch"
+        (dl_git / "run.json").write_text(json.dumps(run), encoding="utf-8")
+        self.assertIsNone(self.make_pool(dl_git)._log_commits())
+        log_text = (dl_git / "runner.log").read_text(encoding="utf-8")
+        self.assertIn("recording no commits", log_text)
+        self.assertNotIn("--commits", log_text)
+
+        # Also check the rewritten-branch path for delegate.
+        (dl_git / "runner.log").unlink()
+        run["branch"] = gitutil.current_branch(self.repo)
+        (dl_git / "run.json").write_text(json.dumps(run), encoding="utf-8")
+        with mock.patch("herdr_review.pool.gitutil.is_ancestor", return_value=False):
+            self.assertIsNone(self.make_pool(dl_git)._log_commits())
+        log_text2 = (dl_git / "runner.log").read_text(encoding="utf-8")
+        self.assertIn("recording no commits", log_text2)
+        self.assertNotIn("--commits", log_text2)
+
+    def test_read_only_pool_skips_config_error_logging_and_honors_environ(self):
+        dl_dir = make_pool_run(self.root / "dl_ro", self.repo, run_kind="delegate", reviewers=("codex",), with_orchestrator=False)
+        log_path = dl_dir / "runner.log"
+        custom_env = {"HERDR_REVIEW_CONFIG": "/custom/config.yaml", "HERDR_REVIEW_LAUNCH_ENV_FOO": "bar"}
+        with mock.patch("herdr_review.pool.load_config", side_effect=ConfigError(["broken config"])) as load_mock:
+            pool = AgentPool(dl_dir, herdr=self.herdr, poll_sec=0, sleep=lambda s: None, read_only=True, environ=custom_env)
+        self.assertFalse(log_path.exists())
+        self.assertEqual(pool.herdr.mask_values, [])
+        passed_env = load_mock.call_args.kwargs["environ"]
+        self.assertEqual(passed_env["HERDR_REVIEW_CONFIG"], "/custom/config.yaml")
+        self.assertEqual(passed_env["FOO"], "bar")
 
     def test_runner_inherits_agent_pool_and_reexports_legacy_symbols(self):
         from herdr_review import pool as pool_mod

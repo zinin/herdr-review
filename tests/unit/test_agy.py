@@ -142,7 +142,7 @@ class SettingsTest(unittest.TestCase):
         prefixes = [re.fullmatch(r"command\((.*)\)", rule).group(1).split()
                     for rule in agy.orchestrator_rules(self.runner)]
         named = set()
-        for name in ("orchestrator.md", "agy-orchestrator.md"):
+        for name in ("orchestrator.md", "agy-orchestrator.md", "supervise-reviewers.md"):
             named |= set(re.findall(r"herdr agent ([a-z-]+)", (PROMPTS_DIR / name).read_text(encoding="utf-8")))
         self.assertTrue(named)
         for sub in sorted(named):

@@ -480,7 +480,7 @@ def cmd_status(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
     run_kind = _run_kind_from_data(run_json)
     data = copy.deepcopy(st.data)
     if run_kind == "delegate" and data.get("phase") == "delegated":
-        wf = DelegateWorkflow(run_dir)
+        wf = DelegateWorkflow(run_dir, read_only=True, environ=environ)
         for name, agent in data.get("agents", {}).items():
             if agent.get("role") == "delegate":
                 view = wf.live_agent_view(name, environ)
@@ -526,7 +526,7 @@ def cmd_close(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
     run_spec = status_run_spec(args)
     run_dir = resolve_status_run_dir(run_spec, environ, Path.cwd(), kind=args.kind)
     run_kind = _run_kind_of(run_dir)
-    if run_kind == "delegate" and args.kind != "delegate" and run_spec in (None, "latest"):
+    if run_kind == "delegate" and args.kind != "delegate" and (not run_spec or run_spec == "latest"):
         raise RunnerError("refusing to close a delegate run implicitly; pass --kind delegate or its run directory")
     result = workflow_for(run_dir).close(force=args.force, environ=environ)
     if args.json:
@@ -604,11 +604,11 @@ def cmd_run(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
         if isinstance(workflow, DesignReviewWorkflow):
             result = workflow.finish(report_file=args.report_file)
         elif isinstance(workflow, DelegateWorkflow):
-            if args.report_file:
+            if args.report_file is not None:
                 raise RunnerError("--report-file is only supported for design-review runs")
             result = workflow.finish()
         else:
-            if args.report_file:
+            if args.report_file is not None:
                 raise RunnerError("--report-file is only supported for design-review runs")
             result = workflow.finish(args.commits.split(","))
     else:

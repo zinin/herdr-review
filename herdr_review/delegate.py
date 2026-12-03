@@ -154,8 +154,12 @@ def launch_delegate(
     head: str | None = None
     if is_git:
         try:
-            branch = gitutil.current_branch(workdir)
-            head = gitutil.head_commit(workdir)
+            if gitutil.ref_exists(workdir, "HEAD"):
+                branch = gitutil.current_branch(workdir)
+                head = gitutil.head_commit(workdir)
+            else:
+                branch = gitutil.unborn_branch(workdir)
+                head = None
         except gitutil.GitError as e:
             raise DelegateError(str(e)) from e
 
@@ -422,8 +426,27 @@ class DelegateWorkflow(AgentPool):
                 f"cannot finish delegate run {self.run_id} in phase '{phase}' (expected delegated or aborted)"
             )
         if self.run.get("is_git"):
-            computed = self._log_commits()
-            recorded = [] if computed is None else computed
+            if self.run.get("head") is None:
+                try:
+                    if gitutil.ref_exists(self.repo, "HEAD"):
+                        launched_branch = self.run.get("branch")
+                        now_branch = gitutil.current_branch(self.repo)
+                        if not launched_branch or now_branch == launched_branch:
+                            recorded = gitutil.commit_hashes(self.repo, "HEAD")
+                        else:
+                            self.log(
+                                f"finish: the branch was switched during the run "
+                                f"(launched on {launched_branch}, now on {now_branch}); recording no commits"
+                            )
+                            recorded = []
+                    else:
+                        recorded = []
+                except gitutil.GitError as e:
+                    self.log(f"finish: cannot read the commit list from git: {e}")
+                    recorded = []
+            else:
+                computed = self._log_commits()
+                recorded = [] if computed is None else computed
         else:
             recorded = []
 
@@ -494,7 +517,9 @@ class DelegateWorkflow(AgentPool):
     def phase(self, name: str) -> dict:
         if name == "failed":
             raise RunnerError("use run fail, not run phase failed")
-        return super().phase(name)
+        out = super().phase(name)
+        self._relabel_worker("")
+        return out
 
     def start_reviewers(self) -> dict:
         raise RunnerError("start-reviewers is not supported for delegate runs")
