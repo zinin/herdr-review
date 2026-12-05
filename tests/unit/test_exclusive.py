@@ -478,10 +478,36 @@ class TurnTest(ExclusiveBase):
         self.assertEqual(queue_state(self.runs), {"held": False})
         self.assertIsNone(read_holder(self.runs))
 
+    def test_a_collected_reviewer_runs_nothing(self):
+        marker = self.root / "ran"
+        self.mark("collected")
+        p = self.exclusive("--", "touch", str(marker))
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertFalse(marker.exists())
+        self.assertIn("herdr-review exclusive: hrtest-codex already has its review collected; nothing was run", p.stderr)
+        self.assertEqual(queue_state(self.runs), {"held": False})
+        self.assertIn(" exclusive: hrtest-codex refused: review already collected\n", (self.run_dir / "runner.log").read_text())
+
+    def test_a_reviewer_collected_while_waiting_runs_nothing_when_its_turn_comes(self):
+        marker = self.root / "ran"
+        self.mark("working")
+        held = self.hold(pid=42, agent="hrtest-gemini", run_id="hrtest", command="mvn test", started_at=iso_ago(5))
+        p = subprocess.Popen(exclusive_cmd("--wait", "30", "--", "touch", str(marker)), env=self.env,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(stop_quietly, p)
+        first = p.stderr.readline()                  # the waiting notice: the wrapper found the queue held
+        self.assertIn("waiting —", first)
+        self.mark("collected")                       # run collect, while the wrapper waits
+        held.release()
+        _, err = p.communicate(timeout=30)
+        self.assertEqual(p.returncode, 1, first + err)
+        self.assertFalse(marker.exists())
+        self.assertIn("herdr-review exclusive: hrtest-codex already has its review collected; nothing was run", err)
+        self.assertEqual(queue_state(self.runs), {"held": False})
+
     def test_an_agent_still_in_its_run_or_an_unreadable_status_runs_the_command(self):
         writes = {
             "working": lambda: self.mark("working"),
-            "collected": lambda: self.mark("collected"),
             "unreadable": lambda: (self.run_dir / "status.json").write_text("{not json"),
         }
         for label, write in writes.items():

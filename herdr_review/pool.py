@@ -1322,6 +1322,7 @@ class AgentPool:
                 if ok:
                     a["result_ok"] = True
                     if self._set_state(n, "collected", generation=generation):
+                        self._stop_queue_holder(agent=n)
                         collected.append(n)
                     else:
                         pending.append(n)
@@ -1336,6 +1337,7 @@ class AgentPool:
                 if ok:
                     a["result_ok"] = True
                     if self._set_state(n, "collected", generation=generation):
+                        self._stop_queue_holder(agent=n)
                         collected.append(n)
                     else:
                         pending.append(n)
