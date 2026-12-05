@@ -39,7 +39,7 @@ EXPECTED = {
     "fixer-commit-none.md": {"RUN_DIR"},
     "scope-commits.md": {"MERGE_BASE", "UNCOMMITTED"},
     "scope-worktree.md": {"MERGE_BASE", "UNTRACKED"},
-    "supervise-reviewers.md": {"RUNNER", "RUN_DIR", "CHECKIN_SEC", "FIXER_DIALOG_RULE"},
+    "supervise-reviewers.md": {"RUNNER", "RUNNER_DQUOTED", "RUN_DIR", "CHECKIN_SEC", "FIXER_DIALOG_RULE"},
     "design-reviewer.md": {
         "WORKDIR", "REVIEWER", "DESIGN_REFERENCE", "PLAN_REFERENCE", "CONTEXT_REFERENCE", "NOTES",
         "WORKSPACE_RULES", "RESULT_PATH", "SCRATCH_DIR", "EXCLUSIVE_RULES", "KIND_RULES",
@@ -654,6 +654,7 @@ class PromptTemplatesTest(unittest.TestCase):
             f'{runner} run autodecide --run "{run_dir}"',
             f'{runner} run finish',
             "do not add quotes around",
+            "`agy`'s trust or login screens",
             "--report-file",
             # Drift & triage & disputed
             "drift",
@@ -732,27 +733,43 @@ class PromptTemplatesTest(unittest.TestCase):
         self.assertNotIn("{", native_text)
 
     def test_runner_with_spaces_is_single_quoted_safely_in_prompts_and_herdr_agent_prompt(self):
-        runner = "/opt/my hr/bin/herdr-review"
-        quoted = f"'{runner}'"
-        self.assertEqual(runner_cmd(runner), quoted)
         self.assertEqual(runner_cmd("/opt/hr/bin/herdr-review"), "/opt/hr/bin/herdr-review")
+        tricky_paths = (
+            "/opt/my hr/bin/herdr-review",
+            "/opt/a)b/herdr-review",
+            "/opt/$x/herdr-review",
+            "/opt/a'b/herdr-review",
+            '/opt/a"b/herdr-review',
+            "/opt/a\\b/herdr-review",
+        )
+        for runner in tricky_paths:
+            with self.subTest(runner=runner):
+                quoted = runner_cmd(runner)
+                sup = supervision_rules(runner, "/my runs/r1", 300)
+                self.assertIn(f'{quoted} run start-reviewers --run "/my runs/r1"', sup)
+                # Parse and evaluate the double-quoted herdr agent prompt command from supervise-reviewers.md:26 in bash.
+                match = re.search(r'`(herdr agent prompt <name> "Run builds,[^`]+)`', sup)
+                self.assertIsNotNone(match)
+                cmd = match.group(1)
+                eval_cmd = cmd.replace("herdr agent prompt <name> ", "printf '%s' ", 1)
+                done = subprocess.run(
+                    ["bash", "-c", eval_cmd],
+                    env={**os.environ, "x": "EXPANDED"},
+                    capture_output=True, text=True, check=True,
+                )
+                inner_match = re.search(r"through (.+) exclusive -- <command>, as your prompt says\.$", done.stdout)
+                self.assertIsNotNone(inner_match, done.stdout)
+                self.assertEqual(shlex.split(inner_match.group(1)), [runner])
 
-        sup = supervision_rules(runner, "/my runs/r1", 300)
-        self.assertIn(f"{quoted} run start-reviewers --run \"/my runs/r1\"", sup)
-        # Parse the double-quoted herdr agent prompt command from supervise-reviewers.md:26.
-        match = re.search(r'`(herdr agent prompt <name> "Run builds,[^`]+)`', sup)
-        self.assertIsNotNone(match)
-        argv = shlex.split(match.group(1))
-        self.assertEqual(argv[:4], ["herdr", "agent", "prompt", "<name>"])
-        self.assertIn(f"{quoted} exclusive -- <command>", argv[4])
-
-        self.assertIn(f"`{quoted} exclusive -- <command> [args…]`", exclusive_rules(runner))
-        self.assertIn(f"`{quoted} …`", kind_rules("agy", "orchestrator", runner))
-        orch = render_orchestrator(RUNNER=runner, RUN_DIR="/my runs/r1")
-        self.assertIn(f'`{quoted} run finish --commits <hash1>,<hash2> --run "/my runs/r1"`', orch)
-        for kind in ("auto", "decision"):
-            text = fixer_skeleton(kind, "commits", "/my runs/r1", runner)
-            self.assertIn(f"{quoted} exclusive -- git commit --only", text)
+                self.assertIn(f"`{quoted} exclusive -- <command> [args…]`", exclusive_rules(runner))
+                self.assertIn(f"`{quoted} …`", kind_rules("agy", "orchestrator", runner))
+                orch = render_orchestrator(RUNNER=runner, RUN_DIR="/my runs/r1")
+                self.assertIn(f'`{quoted} run finish --commits <hash1>,<hash2> --run "/my runs/r1"`', orch)
+                for kind in ("auto", "decision"):
+                    text = fixer_skeleton(kind, "commits", "/my runs/r1", runner)
+                    commit_cmds = re.findall(r"`([^`]*git commit --only -F [^`]*)`", text)
+                    self.assertEqual(len(commit_cmds), 1)
+                    self.assertEqual(shlex.split(commit_cmds[0])[:6], [runner, "exclusive", "--", "git", "commit", "--only"])
 
 
 # a global config under which a plain `git diff HEAD | git apply` fails

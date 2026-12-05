@@ -94,7 +94,7 @@ Rules: every variant gets pros and cons (`Плюсы` / `Минусы`); recomme
 | Editing staged copies under `{RUN_DIR}/docs/` | Edit the original design/plan files (or in-chat draft). |
 | Running `git add` or `git commit` automatically | Leave committing to the user. |
 | Presenting multiple disputed issues in one message | Present one at a time with pros/cons and one recommendation. |
-| Answering Claude Code's MCP or `--add-dir` dialogs, or `agy`'s trust dialog | `run fail` that reviewer with the reason. |
+| Answering Claude Code's MCP or `--add-dir` dialogs, or `agy`'s trust or login screens | `run fail` that reviewer with the reason. |
 | Selecting `Always allow` in OpenCode or an "always allow" option in `agy` | Use `Allow once` / first option, or refuse with `esc` / `No`. |
 | Polling a backgrounded `run wait` with a timer or running parallel runner calls on `agy` | End your turn and wait for the background wakeup notification. |
 | Skipping `run finish` | Always finish with `run finish` so status, notification, and cleanup run. |

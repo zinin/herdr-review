@@ -1375,6 +1375,7 @@ class AgentPool:
                     continue
                 reason = f"no valid review file: {why}"
                 if self._set_state(n, "failed", reason=reason, last_screen=self._last_screen(n), generation=generation):
+                    self._stop_queue_holder(agent=n)
                     failed[n] = reason
                 else:
                     pending.append(n)

@@ -600,6 +600,28 @@ class AgyLoginAndScopingTest(unittest.TestCase):
         herdr.screens["a"] = MCP_MANY
         self.assertEqual(mcp_check(herdr, "a", kind="codex"), DialogOutcome(resolved=True))
 
+    def test_codex_outcome_flags_are_gated_by_kind(self):
+        screens = (
+            "Update available · 0.159.2 → 0.160.0\n› 1. Update now (runs installer)\n",
+            "Updating Codex via `installer`...\n",
+            "OpenAI Codex (v0.160.0)\n› Ask Codex to do anything\n",
+        )
+        for screen in screens:
+            with self.subTest(screen=screen.splitlines()[0]):
+                for foreign in ("agy", "claude", "grok"):
+                    h = FakeHerdr()
+                    h.screens["a"] = screen
+                    out = mcp_check(h, "a", kind=foreign)
+                    self.assertEqual((out.codex_update, out.codex_updating, out.codex_ready), (False, False, False))
+                    out2 = resolve_startup_dialog(h, "a", kind=foreign)
+                    self.assertEqual((out2.codex_update, out2.codex_updating, out2.codex_ready), (False, False, False))
+                h_codex = FakeHerdr()
+                h_codex.screens["a"] = screen
+                out_codex = mcp_check(h_codex, "a", kind="codex")
+                out_none = mcp_check(h_codex, "a")
+                self.assertEqual(out_codex, out_none)
+                self.assertTrue(out_codex.codex_update or out_codex.codex_updating or out_codex.codex_ready)
+
 
 class ScreenChangedMateriallyTest(unittest.TestCase):
     def test_minor_or_blank_startup_updates_are_not_material(self):

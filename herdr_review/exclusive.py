@@ -696,7 +696,7 @@ def run(command: list[str], *, wait_sec: float = DEFAULT_WAIT_SEC, timeout_sec: 
         except OSError as e:
             raise ExclusiveError(f"cannot write {where.runs_dir / HOLDER_NAME}: {e}") from e
         try:
-            # Taken off, gone or over while it waited for its turn. Looked at once the holder file names this wrapper:
+            # Taken off, gone, collected or over while it waited for its turn. Looked at once the holder file names this wrapper:
             # the runner saves the agent's state or the run's phase before it stops the holder the file names, so it
             # finds this wrapper there, or this look finds what it saved.
             why = _taken_off(where, agent)

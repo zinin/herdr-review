@@ -227,6 +227,7 @@ class SkillAgyContractTest(unittest.TestCase):
             self.assertRegex(text, r"(?i)when\s+`?BypassSandbox`?\s+is\s+available|if\s+`?BypassSandbox`?\s+is\s+available")
             self.assertRegex(text, r"(?i)without\s+`?\$\(")
             self.assertRegex(text, r"(?i)without quotes|quotes around `<runner>`")
+            self.assertNotIn('"<runner>"', text, f"{skill}: skill text must not quote <runner>")
             blocks = self._bash_blocks(text)
             self.assertTrue(blocks, f"{skill}: expected fenced bash blocks")
             for block in blocks:

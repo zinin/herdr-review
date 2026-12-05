@@ -6,7 +6,7 @@ from pathlib import Path
 from . import PROMPTS_DIR, RUNNER_PATH
 from .config import SCOPES
 from .gitutil import NESTED_REPO, UntrackedFile, quote_path
-from .render import render_file, runner_cmd
+from .render import dquote_escape, render_file, runner_cmd
 
 # How many entries a reviewer prompt inlines before it points at the full list.
 UNCOMMITTED_INLINE = 50
@@ -118,8 +118,10 @@ def supervision_rules(runner: Path | str, run_dir: Path | str, checkin_sec: int,
             fixer_block = "\n" + (text if text.startswith("       - ") else f"       {text.lstrip()}")
         else:
             fixer_block = f"\n       - {text.lstrip()}"
+    cmd = runner_cmd(runner)
     return render_file(PROMPTS_DIR / "supervise-reviewers.md", {
-        "RUNNER": runner_cmd(runner),
+        "RUNNER": cmd,
+        "RUNNER_DQUOTED": dquote_escape(cmd),
         "RUN_DIR": str(run_dir),
         "CHECKIN_SEC": str(checkin_sec),
         "FIXER_DIALOG_RULE": fixer_block,

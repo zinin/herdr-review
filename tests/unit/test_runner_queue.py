@@ -111,6 +111,27 @@ class RunnerStopsItsQueueHolderTest(RunnerBase):
         self.assertEqual(queue_state(runs_b), {"held": False})
         self.assertIn("exclusive: stopped hrtest-codex: sleep 30", (run_b / "runner.log").read_text())
 
+    def test_collect_stops_a_second_miss_failed_reviewers_command(self):
+        run_dir = make_run(self.root, self.repo, reviewers=("codex",))
+        r = self.runner(run_dir)
+        r.start_reviewers()
+        r.status.agent("hrtest-codex")["collect_retries"] = 1
+        r.status.set_agent_state("hrtest-codex", "done")
+        self.herdr.agent_status["hrtest-codex"] = ["done"]
+        spawned: list[subprocess.Popen] = []
+
+        def miss_and_grab(*args, **kwargs):
+            spawned.append(self.holding(run_dir, "hrtest-codex"))
+            return False, "file missing"
+
+        with mock.patch("herdr_review.pool.check_review_file", side_effect=miss_and_grab):
+            out = r.collect()
+        self.assertIn("hrtest-codex", out["failed"])
+        self.assertEqual(len(spawned), 1)
+        self.assertEqual(spawned[0].wait(timeout=3), 143)
+        self.assertEqual(queue_state(self.runs), {"held": False})
+        self.assertIn("exclusive: stopped hrtest-codex: sleep 30", (run_dir / "runner.log").read_text())
+
     def test_finish_stops_a_command_of_its_run(self):
         run_dir = make_run(self.root, self.repo, reviewers=("codex",))
         r = self.runner(run_dir)

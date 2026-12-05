@@ -237,8 +237,11 @@ def mcp_check(herdr, name: str, *, kind: str | None = None) -> DialogOutcome:
     found = recognize(screen, kind=kind)
     if found is not None and found[0] in REFUSALS:
         return DialogOutcome(resolved=False, refusal=REFUSALS[found[0]], screen=screen)
-    return DialogOutcome(resolved=True, codex_update=codex_update_started(screen),
-                         codex_updating=codex_update_running(screen), codex_ready=codex_session_ready(screen),
+    check_codex = kind in (None, "codex")
+    return DialogOutcome(resolved=True,
+                         codex_update=check_codex and codex_update_started(screen),
+                         codex_updating=check_codex and codex_update_running(screen),
+                         codex_ready=check_codex and codex_session_ready(screen),
                          screen=screen)
 
 
@@ -286,6 +289,9 @@ def resolve_startup_dialog(herdr, name: str, *, kind: str | None = None) -> Dial
         answered.add(dialog)
         found, idle, screen = _settle(herdr, name, kind=kind)
     text = screen or ""
-    return DialogOutcome(resolved=idle, codex_update=codex_update_started(text),
-                         codex_updating=codex_update_running(text), codex_ready=codex_session_ready(text),
+    check_codex = kind in (None, "codex")
+    return DialogOutcome(resolved=idle,
+                         codex_update=check_codex and codex_update_started(text),
+                         codex_updating=check_codex and codex_update_running(text),
+                         codex_ready=check_codex and codex_session_ready(text),
                          screen=screen)

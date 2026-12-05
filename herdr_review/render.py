@@ -31,3 +31,8 @@ def render_file(path: Path, values: Mapping[str, object]) -> str:
 def runner_cmd(runner: Path | str) -> str:
     """Shell-safe executable token for <runner>: unquoted when safe (so agy prefix rules match), else single-quoted."""
     return shlex.quote(str(runner))
+
+
+def dquote_escape(text: str) -> str:
+    """Escape characters that stay active inside a POSIX double-quoted string (\\, \", $, `)."""
+    return re.sub(r'([\\"$`])', r"\\\1", text)
