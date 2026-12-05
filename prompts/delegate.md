@@ -23,7 +23,7 @@ In `subagent` mode, if subagent dispatch is unavailable in this harness, the gat
 
 - Do NOT implement any part of the plan. Do NOT edit, create, or delete any repository files. Do NOT fall back to manual execution or another skill.
 - Run:
-  `"{RUNNER}" run fail {AGENT_NAME} --reason "superpowers unavailable: {SKILL_NAME}" --run "{RUN_DIR}"`
+  `{RUNNER} run fail {AGENT_NAME} --reason "superpowers unavailable: {SKILL_NAME}" --run "{RUN_DIR}"`
   (`run fail` marks the run `failed`, keeps the `✗` tab label, and sends the failure herdr notification itself — do NOT call `run notify --sound request`.)
 - Print a clear error message in Russian explaining that execution was aborted because `{SKILL_NAME}` (or the required capability for mode `{MODE}`) is not available in this harness, and end your turn immediately.
 
@@ -50,9 +50,9 @@ Work directly in `{WORKDIR}` (on branch `{BRANCH}` when inside a git repository)
 1. Read the design document (if provided), plan document, session context (if provided), and additional instructions (if provided) in full.
 2. Invoke `{SKILL_NAME}` (or `{SKILL_BARE_NAME}`) immediately and execute the entire plan continuously without pausing to ask whether to start or continue between tasks.
 3. If you encounter a genuine blocker or design decision that requires user input, notify the user first with:
-   `"{RUNNER}" run notify --title "herdr-review: нужен ответ" --body "<краткое описание вопроса>" --sound request --run "{RUN_DIR}"`
+   `{RUNNER} run notify --title "herdr-review: нужен ответ" --body "<краткое описание вопроса>" --sound request --run "{RUN_DIR}"`
    and then ask in Russian in this tab. Once the user has answered, run:
-   `"{RUNNER}" run phase delegated --run "{RUN_DIR}"`
+   `{RUNNER} run phase delegated --run "{RUN_DIR}"`
    (it clears the waiting marker and the ` ❓` label) before continuing.
 4. This is an ordinary interactive session (`HERDR_REVIEW_RUN` and `HERDR_REVIEW_AGENT` are intentionally unset): do NOT wrap builds or tests in `herdr-review exclusive`.
 
@@ -66,5 +66,5 @@ Work directly in `{WORKDIR}` (on branch `{BRANCH}` when inside a git repository)
    - Do **NOT** delete any branch or worktree.
    - Do **NOT** run `git rm` on `docs/superpowers/` (leave design and plan documents intact for the user).
 3. Once all tasks and full verification pass, run:
-   `"{RUNNER}" run finish --run "{RUN_DIR}"`
+   `{RUNNER} run finish --run "{RUN_DIR}"`
 4. Print a concise completion summary in Russian (implemented scope, commits created, verification results, and any rulings or deferred minor findings) and wait for the user. This tab stays open so the user can continue directly here or return to their originating session.{KIND_RULES}

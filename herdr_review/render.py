@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import shlex
 from pathlib import Path
 from typing import Mapping
 
@@ -25,3 +26,8 @@ def render(template: str, values: Mapping[str, object]) -> str:
 
 def render_file(path: Path, values: Mapping[str, object]) -> str:
     return render(Path(path).read_text(encoding="utf-8"), values)
+
+
+def runner_cmd(runner: Path | str) -> str:
+    """Shell-safe executable token for <runner>: unquoted when safe (so agy prefix rules match), else single-quoted."""
+    return shlex.quote(str(runner))

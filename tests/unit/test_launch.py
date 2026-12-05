@@ -112,7 +112,8 @@ class LaunchTest(unittest.TestCase):
         self.assertIn("Added the thing", prompt)
         self.assertIn(run_json["merge_base"], prompt)
         orch = (run_dir / "orchestrator.md").read_text()
-        self.assertIn(f'"{self.runner}" run wait', orch)
+        self.assertIn(f"{self.runner} run wait", orch)
+        self.assertNotIn(f'"{self.runner}"', orch)
         self.assertIn("hrtest-codex", orch)
         self.assertIn("autodecide: false", orch)
         self.assertIn("Scope: commits — the change is `git diff", orch)
@@ -278,7 +279,7 @@ class LaunchTest(unittest.TestCase):
     def test_the_reviewers_and_the_fixer_run_heavy_commands_through_this_runner(self):
         res = self.do_launch()
         run_dir = Path(res["run_dir"])
-        wrapped = f'"{self.runner}" exclusive -- <command> [args…]'
+        wrapped = f"{self.runner} exclusive -- <command> [args…]"
         self.assertIn(wrapped, (run_dir / "prompts" / "codex.md").read_text())
         self.assertEqual((run_dir / "orchestrator.md").read_text().count(wrapped), 2)    # both fixer skeletons
 
@@ -761,8 +762,10 @@ class LaunchTest(unittest.TestCase):
         settings = json.loads((run_dir / "agy" / "hrtest-orch.settings.json").read_text())
         self.assertIn(str(self.repo.resolve()), settings["trustedWorkspaces"])
         allow = settings["permissions"]["allow"]
-        for rule in ("command(herdr agent read)", "command(herdr agent send-keys)", "command(herdr agent prompt)"):
+        for rule in ("command(herdr agent read)", "command(herdr agent send-keys)", "command(herdr agent prompt)",
+                     f"command({self.runner} run)", f"command({self.runner} status)"):
             self.assertIn(rule, allow)
+        self.assertFalse(any('command("' in rule for rule in allow))
         self.assertNotIn("command(herdr agent)", allow)
         for name in ("hrtest-agy-rv", "hrtest-fixer"):
             self.assertNotIn("permissions", json.loads((run_dir / "agy" / f"{name}.settings.json").read_text()))

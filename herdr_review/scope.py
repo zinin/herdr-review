@@ -6,7 +6,7 @@ from pathlib import Path
 from . import PROMPTS_DIR, RUNNER_PATH
 from .config import SCOPES
 from .gitutil import NESTED_REPO, UntrackedFile, quote_path
-from .render import render_file
+from .render import render_file, runner_cmd
 
 # How many entries a reviewer prompt inlines before it points at the full list.
 UNCOMMITTED_INLINE = 50
@@ -92,7 +92,7 @@ def reviewer_steps(scope: str, merge_base: str, uncommitted: list[str], untracke
 def exclusive_rules(runner: Path | str) -> str:
     """The rules for heavy commands that the reviewer and the fixer prompts share: run them through <runner>'s
     `exclusive`, one at a time on this machine."""
-    return render_file(PROMPTS_DIR / "exclusive.md", {"RUNNER": str(runner)}).strip()
+    return render_file(PROMPTS_DIR / "exclusive.md", {"RUNNER": runner_cmd(runner)}).strip()
 
 
 def orchestrator_fixer_dialog_rule(run_dir: Path | str, fixer_name: str) -> str:
@@ -119,7 +119,7 @@ def supervision_rules(runner: Path | str, run_dir: Path | str, checkin_sec: int,
         else:
             fixer_block = f"\n       - {text.lstrip()}"
     return render_file(PROMPTS_DIR / "supervise-reviewers.md", {
-        "RUNNER": str(runner),
+        "RUNNER": runner_cmd(runner),
         "RUN_DIR": str(run_dir),
         "CHECKIN_SEC": str(checkin_sec),
         "FIXER_DIALOG_RULE": fixer_block,
@@ -157,18 +157,19 @@ def kind_rules(kind: str, role: str, runner: Path | str) -> str:
     <role> is "reviewer", "fixer", "orchestrator", or "delegate"; only the fixer and delegate are told to run
     `git add` and `git commit` outside the sandbox, which a reviewer never runs. "" for other kinds; otherwise the
     block after a blank line, so a template ends a paragraph with it."""
+    cmd = runner_cmd(runner)
     if role == "delegate":
         if kind == "agy":
-            return "\n\n" + render_file(PROMPTS_DIR / "agy-delegate.md", {"RUNNER": str(runner)}).strip()
+            return "\n\n" + render_file(PROMPTS_DIR / "agy-delegate.md", {"RUNNER": cmd}).strip()
         if kind == "codex":
-            return "\n\n" + render_file(PROMPTS_DIR / "codex-delegate.md", {"RUNNER": str(runner)}).strip()
+            return "\n\n" + render_file(PROMPTS_DIR / "codex-delegate.md", {"RUNNER": cmd}).strip()
         return ""
     if kind != "agy":
         return ""
     if role == "orchestrator":
-        return "\n\n" + render_file(PROMPTS_DIR / "agy-orchestrator.md", {"RUNNER": str(runner)}).strip()
+        return "\n\n" + render_file(PROMPTS_DIR / "agy-orchestrator.md", {"RUNNER": cmd}).strip()
     git = ", `git add`, `git commit`" if role == "fixer" else ""
-    return "\n\n" + render_file(PROMPTS_DIR / "agy.md", {"RUNNER": str(runner), "GIT_COMMANDS": git}).strip()
+    return "\n\n" + render_file(PROMPTS_DIR / "agy.md", {"RUNNER": cmd, "GIT_COMMANDS": git}).strip()
 
 
 def fixer_skeleton(kind: str, scope: str, run_dir: Path | str, runner: Path | str = RUNNER_PATH, agent_kind: str = "") -> str:
@@ -179,7 +180,7 @@ def fixer_skeleton(kind: str, scope: str, run_dir: Path | str, runner: Path | st
     values = {"RUN_DIR": str(run_dir)}
     rules = f"fixer-commit-{kind}.md" if scope == "commits" else "fixer-commit-none.md"
     return render_file(PROMPTS_DIR / f"fixer-{kind}.md", {
-        **values, "COMMIT_RULES": render_file(PROMPTS_DIR / rules, {**values, "RUNNER": str(runner)}).strip(),
+        **values, "COMMIT_RULES": render_file(PROMPTS_DIR / rules, {**values, "RUNNER": runner_cmd(runner)}).strip(),
         "EXCLUSIVE_RULES": exclusive_rules(runner),
         "KIND_RULES": kind_rules(agent_kind, "fixer", runner),
     })

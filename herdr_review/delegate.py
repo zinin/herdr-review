@@ -15,7 +15,7 @@ from .config import LAUNCH_ENV_PREFIX, Config
 from .herdr import Herdr
 from .kinds import left_out_add_dirs, startup_env
 from .pool import AgentPool, RunnerError
-from .render import render_file
+from .render import render_file, runner_cmd
 from .scope import kind_rules
 from .session import (
     SessionError,
@@ -237,7 +237,7 @@ def launch_delegate(
         handoff_text = render_file(PROMPTS_DIR / "delegate.md", {
             "RUN_ID": run_id,
             "RUN_DIR": str(run_dir),
-            "RUNNER": str(runner_path),
+            "RUNNER": runner_cmd(runner_path),
             "WORKDIR": str(workdir),
             "BRANCH": branch if branch is not None else "none — not a git repository",
             "PROFILE": opts.profile,
