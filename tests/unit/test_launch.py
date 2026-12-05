@@ -877,5 +877,15 @@ class LaunchTest(unittest.TestCase):
         self.assertIn("`run wait` always does", orch)
         self.assertNotIn("keeps `.git` read-only", orch)
 
+    def test_hints_quote_runner_path_only_when_needed(self):
+        safe = self.do_launch()
+        self.assertEqual(safe["hints"]["status"], f"{self.runner} status latest")
+
+        spaced = self.root / "my plugin" / "herdr-review"
+        spaced.parent.mkdir()
+        spaced.write_text("#!/bin/sh\nexit 0\n")
+        res = launch(LaunchOptions(), self.cfg, FakeHerdr(), ENV, self.repo, spaced, which=which_ok, run_id="hrsp01")
+        self.assertEqual(res["hints"]["status"], f"'{spaced}' status latest")
+
 if __name__ == "__main__":
     unittest.main()

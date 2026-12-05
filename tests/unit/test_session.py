@@ -383,6 +383,7 @@ class SessionTest(unittest.TestCase):
                 herdr.prompt_errors[agent_name] = ("agent_prompt_stalled", "no activity")
                 spec = {"name": agent_name, "profile": profile, "kind": kind, "args": [], "env_keys": []}
 
+                logs: list[str] = []
                 with self.assertRaises(SessionError) as ctx:
                     start_single_tab_agent(
                         herdr=herdr,
@@ -395,7 +396,7 @@ class SessionTest(unittest.TestCase):
                         env={},
                         prompt_text="Read handoff.md",
                         role_label="delegate",
-                        log=lambda _: None,
+                        log=logs.append,
                         status_record_cb=lambda t, p: None,
                     )
 
@@ -406,6 +407,8 @@ class SessionTest(unittest.TestCase):
                 self.assertIn(f"Run directory: {run_dir}", msg)
                 self.assertEqual(len(herdr.calls_named("agent_prompt")), 1)
                 self.assertEqual(herdr.calls_named("tab_close"), [])
+                self.assertIn("delegate prompt stalled; checking screen before retry", logs)
+                self.assertFalse(any("retrying once" in line for line in logs), logs)
                 disk = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
                 self.assertEqual(disk["phase"], "aborted")
                 self.assertEqual(disk["abort_reason"], msg)
@@ -418,6 +421,7 @@ class SessionTest(unittest.TestCase):
         herdr_clean.reads["dl0002-codex"] = ["idle\n", "idle\n"]
         herdr_clean.prompt_errors["dl0002-codex"] = ("agent_prompt_stalled", "no activity")
         spec_clean = {"name": "dl0002-codex", "profile": "codex", "kind": "codex", "args": [], "env_keys": []}
+        clean_logs: list[str] = []
         tab_id, pane_id = start_single_tab_agent(
             herdr=herdr_clean,
             status=clean_status,
@@ -429,11 +433,13 @@ class SessionTest(unittest.TestCase):
             env={},
             prompt_text="Read handoff.md",
             role_label="delegate",
-            log=lambda _: None,
+            log=clean_logs.append,
             status_record_cb=lambda t, p: None,
         )
         self.assertEqual((tab_id, pane_id), ("w1:t2", "w1:p2"))
         self.assertEqual(len(herdr_clean.calls_named("agent_prompt")), 2)
+        self.assertIn("delegate prompt stalled; checking screen before retry", clean_logs)
+        self.assertIn("delegate prompt stalled, retrying once", clean_logs)
         self.assertEqual(json.loads((clean_dir / "status.json").read_text(encoding="utf-8"))["phase"], "starting")
 
     def test_start_single_tab_agent_refuses_agy_login_screens_without_prompting(self):
@@ -489,14 +495,17 @@ class SessionTest(unittest.TestCase):
         herdr.reads["dl0001-agy"] = ["idle\n", AGY_LOGIN_OAUTH]
         herdr.prompt_errors["dl0001-agy"] = ("agent_prompt_stalled", "no activity")
         spec = {"name": "dl0001-agy", "profile": "agy", "kind": "agy", "args": [], "env_keys": []}
+        oauth_logs: list[str] = []
         with self.assertRaises(SessionError) as ctx:
             start_single_tab_agent(
                 herdr=herdr, status=status, run_dir=run_dir, workspace_id="w1", workdir=self.root,
                 spec=spec, tab_label="dl-dl0001: agy", env={}, prompt_text="Read handoff.md",
-                role_label="delegate", log=lambda _: None, status_record_cb=lambda t, p: None,
+                role_label="delegate", log=oauth_logs.append, status_record_cb=lambda t, p: None,
             )
         self.assertIn(AGY_LOGIN_REFUSAL, str(ctx.exception))
         self.assertEqual(len(herdr.calls_named("agent_prompt")), 1)
+        self.assertIn("delegate prompt stalled; checking screen before retry", oauth_logs)
+        self.assertFalse(any("retrying once" in line for line in oauth_logs), oauth_logs)
         self.assertEqual(json.loads((run_dir / "status.json").read_text(encoding="utf-8"))["phase"], "aborted")
 
         # 2) Unknown wizard transition after stall -> aborted without second prompt
@@ -507,15 +516,18 @@ class SessionTest(unittest.TestCase):
         herdr_w.reads["dl0002-agy"] = ["Step 1\n> Option A\nOption B\n", "Enter token:\ntoken...\n"]
         herdr_w.prompt_errors["dl0002-agy"] = ("agent_prompt_stalled", "no activity")
         spec_w = {"name": "dl0002-agy", "profile": "agy", "kind": "agy", "args": [], "env_keys": []}
+        wizard_logs: list[str] = []
         with self.assertRaises(SessionError) as ctx:
             start_single_tab_agent(
                 herdr=herdr_w, status=wizard_status, run_dir=wizard_dir, workspace_id="w1", workdir=self.root,
                 spec=spec_w, tab_label="dl-dl0002: agy", env={}, prompt_text="Read handoff.md",
-                role_label="delegate", log=lambda _: None, status_record_cb=lambda t, p: None,
+                role_label="delegate", log=wizard_logs.append, status_record_cb=lambda t, p: None,
             )
         self.assertIn("screen changed unexpectedly", str(ctx.exception))
         self.assertIn("no second prompt was sent", str(ctx.exception))
         self.assertEqual(len(herdr_w.calls_named("agent_prompt")), 1)
+        self.assertIn("delegate prompt stalled; checking screen before retry", wizard_logs)
+        self.assertFalse(any("retrying once" in line for line in wizard_logs), wizard_logs)
         self.assertEqual(json.loads((wizard_dir / "status.json").read_text(encoding="utf-8"))["phase"], "aborted")
 
         # 3) Healthy agy async 2-line Auto mode update after stall -> retries once and succeeds
@@ -528,13 +540,16 @@ class SessionTest(unittest.TestCase):
         herdr_ok.reads["dl0003-agy"] = [before, after]
         herdr_ok.prompt_errors["dl0003-agy"] = ("agent_prompt_stalled", "no activity")
         spec_ok = {"name": "dl0003-agy", "profile": "agy", "kind": "agy", "args": [], "env_keys": []}
+        ok_logs: list[str] = []
         tab_id, pane_id = start_single_tab_agent(
             herdr=herdr_ok, status=ok_status, run_dir=ok_dir, workspace_id="w1", workdir=self.root,
             spec=spec_ok, tab_label="dl-dl0003: agy", env={}, prompt_text="Read handoff.md",
-            role_label="delegate", log=lambda _: None, status_record_cb=lambda t, p: None,
+            role_label="delegate", log=ok_logs.append, status_record_cb=lambda t, p: None,
         )
         self.assertEqual((tab_id, pane_id), ("w1:t2", "w1:p2"))
         self.assertEqual(len(herdr_ok.calls_named("agent_prompt")), 2)
+        self.assertIn("delegate prompt stalled; checking screen before retry", ok_logs)
+        self.assertIn("delegate prompt stalled, retrying once", ok_logs)
 
     def test_start_single_tab_agent_scopes_dialogs_by_agent_kind(self):
         for idx, (kind, screen) in enumerate((("codex", MCP_MANY), ("claude", AGY_LOGIN_METHOD))):

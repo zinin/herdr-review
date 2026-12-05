@@ -739,7 +739,8 @@ class AgentPool:
             self.log(f"{name}: prompt not delivered, herdr error {code}: {r.message}")
             self._set_reason(name, f"{code}: {r.message}", generation=generation)
         else:
-            self._set_state(name, "failed", reason=f"{code}: {r.message}", last_screen=self._last_screen(name), generation=generation)
+            if self._set_state(name, "failed", reason=f"{code}: {r.message}", last_screen=self._last_screen(name), generation=generation):
+                self._stop_queue_holder(agent=name)
 
     @contextmanager
     def _prompt_transaction(self, name: str, generation: int | None):

@@ -344,10 +344,10 @@ def prepare_design_review(
         "layout": layout,
         "warnings": warnings,
         "hints": {
-            "start": f"{runner_path} run start-reviewers --run {run_dir}",
-            "caller": f"{runner_path} run caller --run {run_dir}",
-            "status": f"{runner_path} status --kind design-review",
-            "close": f"{runner_path} close --kind design-review",
+            "start": f"{runner_cmd(runner_path)} run start-reviewers --run {run_dir}",
+            "caller": f"{runner_cmd(runner_path)} run caller --run {run_dir}",
+            "status": f"{runner_cmd(runner_path)} status --kind design-review",
+            "close": f"{runner_cmd(runner_path)} close --kind design-review",
         },
     }
 

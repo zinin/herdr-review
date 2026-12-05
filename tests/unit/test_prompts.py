@@ -521,9 +521,11 @@ class PromptTemplatesTest(unittest.TestCase):
             # Claude --add-dir refusal
             'Claude Code\'s dialog for a directory passed with `--add-dir` ("Adding a new directory:" over "No, exit" / "Yes, add it") → never answer it',
             f'{runner} run fail <name> --reason "add-dir trust dialog" --run "{run_dir}"',
-            # agy trust refusal
+            # agy trust and login refusal
+            "agy's trust dialog or login screen",
             "agy's trust dialog is never confirmed: see the agy rule below",
             f'{runner} run fail <name> --reason "agy trust dialog" --run "{run_dir}"',
+            f'{runner} run fail <name> --reason "agy login screen" --run "{run_dir}"',
             # OpenCode Allow once / esc, never Always allow
             "confirm with `enter` while the cursor is on `Allow once`, where it starts",
             "refuse with `esc`, then `enter` if a `Reject permission` box opens",
@@ -855,10 +857,13 @@ class AgyRulesTest(unittest.TestCase):
             "Antigravity's (agy) dialogs are known by their question and by the key hint that starts `↑/↓ Navigate`",
             "`Allow creation of this file?`", 'Never choose an "always allow" option',
             '`/opt/hr/bin/herdr-review run fail <name> --reason "agy trust dialog" --run "/run"`',
+            '`/opt/hr/bin/herdr-review run fail <name> --reason "agy login screen" --run "/run"`',
+            "agy's trust dialog or login screen",
             # agy's trust dialog shows "Yes, I trust this folder" too, and confirming it saves the answer into ~/.gemini
             "a trust dialog of Claude Code, Codex or Grok → confirm it with `herdr agent send-keys <name> …`",
             "Grok — `y`. agy's trust dialog is never confirmed: see the agy rule below;",
             "or agy's own background task",
+            "| Answering agy's trust dialog or login screen | `run fail` that agent with the reason. |",
             "| Choosing an \"always allow\" option in agy's dialog | `enter` on the first option, or move to `No` first. |",
         ):
             self.assertIn(phrase, text)

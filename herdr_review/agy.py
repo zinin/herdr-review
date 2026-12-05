@@ -131,7 +131,7 @@ def _safe_prefix_word(runner: Path | str) -> str | None:
     """<runner> as a single unquoted word for agy's command(...) prefix rules; None when quoting would be needed
     (agy disables prefix matching on quoted executables and splits unquoted spaces into separate words)."""
     word = str(runner)
-    return word if word and shlex.quote(word) == word else None
+    return word if word and not word.lower().startswith("regex:") and shlex.quote(word) == word else None
 
 
 def orchestrator_rules(runner: Path | str) -> list[str]:

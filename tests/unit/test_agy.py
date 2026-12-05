@@ -155,6 +155,17 @@ class SettingsTest(unittest.TestCase):
         perms = json.loads(agy.settings_path(self.run_dir, "hr-del-space").read_text())["permissions"]
         self.assertEqual(perms, {"allow": ["command(git)"]})
 
+    def test_runner_paths_starting_with_regex_prefix_omit_prefix_rules(self):
+        for bad in ("regex:herdr-review", "REGEX:herdr-review"):
+            with self.subTest(runner=bad):
+                rules = agy.orchestrator_rules(bad)
+                self.assertEqual(
+                    rules,
+                    ["command(herdr agent read)", "command(herdr agent send-keys)", "command(herdr agent prompt)"],
+                )
+                self.assertFalse(any("regex:" in rule.lower() for rule in rules))
+                self.assertEqual(agy.delegate_rules(bad), [])
+
     def test_every_herdr_agent_command_of_the_orchestrators_prompts_is_allowed(self):
         # a subcommand a prompt names and no rule allows would leave the orchestrator asking with nobody to answer
         prefixes = [re.fullmatch(r"command\((.*)\)", rule).group(1).split()

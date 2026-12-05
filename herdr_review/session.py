@@ -494,7 +494,7 @@ def start_single_tab_agent(
         _refuse_into_dialog(spec, role_label, tab_id, run_dir)
         r = herdr.agent_prompt(spec["name"], prompt_text, until="working", timeout_ms=timeout_ms)
         if not r.ok and r.error_code in ("agent_prompt_stalled", "timeout"):
-            log(f"{role_label} prompt stalled, retrying once")
+            log(f"{role_label} prompt stalled; checking screen before retry")
             _refuse_into_dialog(spec, role_label, tab_id, run_dir, retry=True)
             again = mcp_check(herdr, spec["name"], kind=spec["kind"])
             if again.refusal:
@@ -532,6 +532,7 @@ def start_single_tab_agent(
                     f"Tab {tab_id} is left open for inspection.\n"
                     f"Run directory: {run_dir}"
                 )
+            log(f"{role_label} prompt stalled, retrying once")
             r = herdr.agent_prompt(spec["name"], prompt_text, until="working", timeout_ms=timeout_ms)
         if not r.ok and spec["kind"] == "agy":
             # agy may be at work on the prompt, or wait on a dialog herdr does not see, which a prompt sent by command

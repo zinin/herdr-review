@@ -367,9 +367,9 @@ def launch_delegate(
         "warnings": warnings,
         "hints": {
             "focus": f"herdr agent focus {worker['name']}",
-            "status": f"{runner_path} status --kind delegate",
-            "close": f"{runner_path} close --kind delegate",
-            "finish": f"{runner_path} run finish --run {run_dir}",
+            "status": f"{runner_cmd(runner_path)} status --kind delegate",
+            "close": f"{runner_cmd(runner_path)} close --kind delegate",
+            "finish": f"{runner_cmd(runner_path)} run finish --run {run_dir}",
         },
     }
 

@@ -366,5 +366,5 @@ def launch(
         "autodecide": autodecide,
         "layout": layout,
         "warnings": warnings,
-        "hints": {"focus": f"herdr agent focus {orch['name']}", "status": f"{runner_path} status latest"},
+        "hints": {"focus": f"herdr agent focus {orch['name']}", "status": f"{runner_cmd(runner_path)} status latest"},
     }

@@ -164,6 +164,7 @@ Then `{RUNNER} run finish --commits <hash1>,<hash2> --run "{RUN_DIR}"` with the 
 | Confirming a dialog you do not understand | `run fail` that agent with the reason. |
 | Answering Claude Code's MCP approval dialog, even with Esc | `run fail` that agent with the reason. |
 | Answering Claude Code's dialog for a directory passed with `--add-dir` ("Adding a new directory" / "Yes, add it") | `run fail` that agent with the reason. |
+| Answering agy's trust dialog or login screen | `run fail` that agent with the reason. |
 | Selecting `Always allow` in OpenCode's permission dialog | `enter` on `Allow once`, or `esc` to refuse. |
 | Choosing an "always allow" option in agy's dialog | `enter` on the first option, or move to `No` first. |
 | Sending the fixer a finding about the user's uncommitted file outside the change | DISMISSED: «вне изменения». |

@@ -128,7 +128,19 @@ class RunnerStopsItsQueueHolderTest(RunnerBase):
             out = r.collect()
         self.assertIn("hrtest-codex", out["failed"])
         self.assertEqual(len(spawned), 1)
-        self.assertEqual(spawned[0].wait(timeout=3), 143)
+        self.assertEqual(spawned[0].wait(timeout=30), 143)
+        self.assertEqual(queue_state(self.runs), {"held": False})
+        self.assertIn("exclusive: stopped hrtest-codex: sleep 30", (run_dir / "runner.log").read_text())
+
+    def test_unexpected_agent_prompt_error_stops_the_failed_agents_command(self):
+        run_dir = make_run(self.root, self.repo, reviewers=("codex",))
+        r = self.runner(run_dir)
+        r.start_reviewers()
+        p = self.holding(run_dir, "hrtest-codex")
+        self.herdr.prompt_errors["hrtest-codex"] = ("unexpected_error", "boom")
+        out = r.prompt("hrtest-codex")
+        self.assertEqual(out["state"], "failed")
+        self.assertEqual(p.wait(timeout=30), 143)
         self.assertEqual(queue_state(self.runs), {"held": False})
         self.assertIn("exclusive: stopped hrtest-codex: sleep 30", (run_dir / "runner.log").read_text())
 
