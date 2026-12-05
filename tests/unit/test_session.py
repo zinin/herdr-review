@@ -523,8 +523,11 @@ class SessionTest(unittest.TestCase):
                 spec=spec_w, tab_label="dl-dl0002: agy", env={}, prompt_text="Read handoff.md",
                 role_label="delegate", log=wizard_logs.append, status_record_cb=lambda t, p: None,
             )
-        self.assertIn("screen changed unexpectedly", str(ctx.exception))
-        self.assertIn("no second prompt was sent", str(ctx.exception))
+        msg = str(ctx.exception)
+        self.assertIn("screen changed unexpectedly", msg)
+        self.assertIn("the agent may already be working on the prompt", msg)
+        self.assertIn("no second prompt was sent", msg)
+        self.assertIn("check it before relaunching", msg)
         self.assertEqual(len(herdr_w.calls_named("agent_prompt")), 1)
         self.assertIn("delegate prompt stalled; checking screen before retry", wizard_logs)
         self.assertFalse(any("retrying once" in line for line in wizard_logs), wizard_logs)

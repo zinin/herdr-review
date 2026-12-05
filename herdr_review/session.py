@@ -528,8 +528,9 @@ def start_single_tab_agent(
                     and screen_changed_materially(before_screen, again.screen)):
                 raise SessionError(
                     f"{role_label} '{profile}': the first prompt stalled and the screen changed unexpectedly "
-                    f"(an unknown dialog or menu may be open); no second prompt was sent.\n"
-                    f"Tab {tab_id} is left open for inspection.\n"
+                    f"(the agent may already be working on the prompt, or an unknown dialog or menu may be open); "
+                    f"no second prompt was sent.\n"
+                    f"Tab {tab_id} is left open for inspection — check it before relaunching.\n"
                     f"Run directory: {run_dir}"
                 )
             log(f"{role_label} prompt stalled, retrying once")
