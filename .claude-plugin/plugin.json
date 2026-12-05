@@ -1,6 +1,6 @@
 {
   "name": "herdr-review",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "displayName": "Herdr Review",
   "description": "Multi-agent code review, parallel design/plan review, and superpowers plan delegation orchestrated inside herdr",
   "author": {
