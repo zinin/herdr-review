@@ -8,6 +8,7 @@ from unittest import mock
 
 from herdr_review.exclusive import is_wrapper, queue_state, stop_holder
 from tests.unit.test_exclusive import Held, clean_env, exclusive_cmd, iso_ago, stop_quietly, wait_until
+from tests.unit.test_runner_collect import GOOD_REVIEW
 from tests.unit.test_runner_start import RunnerBase, make_run
 
 
@@ -63,6 +64,82 @@ class RunnerStopsItsQueueHolderTest(RunnerBase):
         p = self.holding(run_dir, "hrtest-codex")
         self.herdr.agent_status["hrtest-codex"] = ["gone"]           # nobody runs `run fail` on a gone agent
         self.assertEqual(r.wait(agent="hrtest-codex")["agents"]["hrtest-codex"]["state"], "gone")
+        self.assertEqual(p.wait(timeout=30), 143)
+        self.assertEqual(queue_state(self.runs), {"held": False})
+        self.assertIn("exclusive: stopped hrtest-codex: sleep 30", (run_dir / "runner.log").read_text())
+
+    def test_collect_stops_a_collected_reviewers_command_in_both_branches(self):
+        # Branch A: done -> collected race (lingering monitor grabs the queue right after _observe)
+        run_a = make_run(self.root, self.repo, reviewers=("codex",))
+        r_a = self.runner(run_a)
+        r_a.start_reviewers()
+        (run_a / "reviews" / "codex.md").write_text(GOOD_REVIEW)
+        r_a.status.set_agent_state("hrtest-codex", "done")
+        self.herdr.agent_status["hrtest-codex"] = ["done"]
+        spawned: list[subprocess.Popen] = []
+
+        def check_and_grab(*args, **kwargs):
+            spawned.append(self.holding(run_a, "hrtest-codex"))
+            return True, ""
+
+        with mock.patch("herdr_review.pool.check_review_file", side_effect=check_and_grab):
+            out_a = r_a.collect()
+        self.assertEqual(out_a["collected"], ["hrtest-codex"])
+        self.assertEqual(len(spawned), 1)
+        self.assertEqual(spawned[0].wait(timeout=30), 143)
+        self.assertEqual(queue_state(self.runs), {"held": False})
+        self.assertIn("exclusive: stopped hrtest-codex: sleep 30", (run_a / "runner.log").read_text())
+
+        # Branch B: failed with valid review file -> collected
+        root_b = self.root / "branch-b"
+        runs_b = root_b / "runs"
+        run_b = make_run(root_b, self.repo, reviewers=("codex",))
+        r_b = self.runner(run_b)
+        r_b.start_reviewers()
+        p_b = subprocess.Popen(
+            exclusive_cmd("--", "sleep", "30"),
+            env=clean_env(HERDR_REVIEW_RUN=str(run_b), HERDR_REVIEW_AGENT="hrtest-codex"),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(stop_quietly, p_b)
+        self.assertTrue(wait_until(lambda: queue_state(runs_b).get("pid") == p_b.pid))
+        r_b.status.set_agent_state("hrtest-codex", "failed")
+        (run_b / "reviews" / "codex.md").write_text(GOOD_REVIEW)
+        out_b = r_b.collect()
+        self.assertEqual(out_b["collected"], ["hrtest-codex"])
+        self.assertEqual(p_b.wait(timeout=30), 143)
+        self.assertEqual(queue_state(runs_b), {"held": False})
+        self.assertIn("exclusive: stopped hrtest-codex: sleep 30", (run_b / "runner.log").read_text())
+
+    def test_collect_stops_a_second_miss_failed_reviewers_command(self):
+        run_dir = make_run(self.root, self.repo, reviewers=("codex",))
+        r = self.runner(run_dir)
+        r.start_reviewers()
+        r.status.agent("hrtest-codex")["collect_retries"] = 1
+        r.status.set_agent_state("hrtest-codex", "done")
+        self.herdr.agent_status["hrtest-codex"] = ["done"]
+        spawned: list[subprocess.Popen] = []
+
+        def miss_and_grab(*args, **kwargs):
+            spawned.append(self.holding(run_dir, "hrtest-codex"))
+            return False, "file missing"
+
+        with mock.patch("herdr_review.pool.check_review_file", side_effect=miss_and_grab):
+            out = r.collect()
+        self.assertIn("hrtest-codex", out["failed"])
+        self.assertEqual(len(spawned), 1)
+        self.assertEqual(spawned[0].wait(timeout=30), 143)
+        self.assertEqual(queue_state(self.runs), {"held": False})
+        self.assertIn("exclusive: stopped hrtest-codex: sleep 30", (run_dir / "runner.log").read_text())
+
+    def test_unexpected_agent_prompt_error_stops_the_failed_agents_command(self):
+        run_dir = make_run(self.root, self.repo, reviewers=("codex",))
+        r = self.runner(run_dir)
+        r.start_reviewers()
+        p = self.holding(run_dir, "hrtest-codex")
+        self.herdr.prompt_errors["hrtest-codex"] = ("unexpected_error", "boom")
+        out = r.prompt("hrtest-codex")
+        self.assertEqual(out["state"], "failed")
         self.assertEqual(p.wait(timeout=30), 143)
         self.assertEqual(queue_state(self.runs), {"held": False})
         self.assertIn("exclusive: stopped hrtest-codex: sleep 30", (run_dir / "runner.log").read_text())

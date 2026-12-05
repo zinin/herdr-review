@@ -8,12 +8,12 @@ from unittest import mock
 
 from herdr_review import PROMPTS_DIR, agy
 from herdr_review.config import parse_config
-from herdr_review.dialogs import ADD_DIR_REFUSAL, MCP_REFUSAL, MCP_UNCHECKED
+from herdr_review.dialogs import ADD_DIR_REFUSAL, AGY_LOGIN_REFUSAL, MCP_REFUSAL, MCP_UNCHECKED
 from herdr_review.herdr import HerdrResult
 from herdr_review.runner import Runner, RunnerError, check_review_file
 from herdr_review.status import RunStatus
 from tests.unit.fakeherdr import FakeHerdr
-from tests.unit.test_dialogs import CLAUDE_ADD_DIR, CLAUDE_IDLE, MCP_MANY, MCP_MANY_NARROW, MCP_ONE
+from tests.unit.test_dialogs import AGY_LOGIN_METHOD, AGY_LOGIN_OAUTH, CLAUDE_ADD_DIR, CLAUDE_IDLE, MCP_MANY, MCP_MANY_NARROW, MCP_ONE
 
 MIMO_CONFIG = '{"model": "xiaomi-token-plan-sgp/mimo-v2.6-pro"}'
 RAW = {
@@ -176,12 +176,39 @@ class StartReviewersTest(RunnerBase):
         self.assertEqual([c for c in self.herdr.calls_named("agent_prompt") if c[1] == "hrtest-gemini"], [])
 
     def test_trust_dialog_resolved_then_prompted(self):
-        run_dir = make_run(self.root, self.repo, reviewers=("codex",))
-        self.herdr.start_errors["hrtest-codex"] = ("agent_not_ready", "blocked during startup")
-        self.herdr.screens["hrtest-codex"] = "❯ No, exit\n  Yes, I trust this folder\n"
+        run_dir = make_run(self.root, self.repo, reviewers=("claude-opus",))
+        self.herdr.start_errors["hrtest-claude-opus"] = ("agent_not_ready", "blocked during startup")
+        self.herdr.screens["hrtest-claude-opus"] = "❯ No, exit\n  Yes, I trust this folder\n"
         out = self.runner(run_dir).start_reviewers()
-        self.assertEqual(out["agents"]["hrtest-codex"]["state"], "working")
-        self.assertIn(("agent_send_keys", "hrtest-codex", ("down", "enter")), self.herdr.calls)
+        self.assertEqual(out["agents"]["hrtest-claude-opus"]["state"], "working")
+        self.assertIn(("agent_send_keys", "hrtest-claude-opus", ("down", "enter")), self.herdr.calls)
+
+    def test_an_agy_reviewer_or_fixer_on_a_login_screen_fails_without_keys_or_prompt(self):
+        for idx, screen in enumerate((AGY_LOGIN_METHOD, AGY_LOGIN_OAUTH)):
+            with self.subTest(screen=idx):
+                run_dir = make_run(self.root / f"agy-{idx}", self.repo, reviewers=("agy",), fixer="agy")
+                herdr = FakeHerdr()
+                herdr.tab_labels["w1:t1"] = "rv-hrtest: orch"
+                herdr.screens["hrtest-agy"] = screen
+                herdr.pane_screens["w1:p2"] = screen
+                herdr.screens["hrtest-fixer"] = screen
+                herdr.pane_screens["w1:p3"] = screen
+                r = Runner(run_dir, herdr=herdr, poll_sec=0, sleep=lambda s: None)
+                rv = r.start_reviewers()["agents"]["hrtest-agy"]
+                self.assertEqual((rv["state"], rv["reason"]), ("failed", AGY_LOGIN_REFUSAL))
+                fx = r.start_fixer()
+                self.assertEqual((fx["state"], fx["reason"]), ("failed", AGY_LOGIN_REFUSAL))
+                self.assertEqual(herdr.calls_named("agent_send_keys"), [])
+                self.assertEqual(herdr.calls_named("agent_prompt"), [])
+
+    def test_pool_start_scopes_dialogs_by_agent_kind(self):
+        run_dir = make_run(self.root / "scope-pool", self.repo, reviewers=("codex",))
+        herdr = FakeHerdr()
+        herdr.tab_labels["w1:t1"] = "rv-hrtest: orch"
+        herdr.screens["hrtest-codex"] = AGY_LOGIN_METHOD
+        r = Runner(run_dir, herdr=herdr, poll_sec=0, sleep=lambda s: None)
+        out = r.start_reviewers()["agents"]["hrtest-codex"]
+        self.assertEqual(out["state"], "working")
 
     def test_prompt_stalled_and_blocked_prompt_results(self):
         run_dir = make_run(self.root, self.repo, reviewers=("codex", "gemini"))
@@ -478,13 +505,18 @@ class PromptFailFixerTest(RunnerBase):
             self.r.start_fixer()                   # already started
 
     def test_an_mcp_dialog_herdr_calls_idle_fails_the_fixer_without_a_key(self):
-        self.herdr.screens["hrtest-fixer"] = MCP_MANY                    # agent start succeeds
-        self.herdr.pane_screens["w1:p3"] = MCP_MANY
-        out = self.r.start_fixer()
+        run_dir = make_run(self.root / "claude-fixer", self.repo, reviewers=("codex",), fixer="claude-opus")
+        herdr = FakeHerdr()
+        herdr.tab_labels["w1:t1"] = "rv-hrtest: orch"
+        r = Runner(run_dir, herdr=herdr, poll_sec=0, sleep=lambda s: None)
+        r.start_reviewers()
+        herdr.screens["hrtest-fixer"] = MCP_MANY                    # agent start succeeds
+        herdr.pane_screens["w1:p3"] = MCP_MANY
+        out = r.start_fixer()
         self.assertEqual((out["state"], out["reason"]), ("failed", MCP_REFUSAL))
-        self.assertEqual(self.herdr.calls_named("agent_send_keys"), [])
-        self.assertEqual([c for c in self.herdr.calls_named("agent_prompt") if c[1] == "hrtest-fixer"], [])
-        self.assertIn("MCP servers found", self.r.status.agent("hrtest-fixer")["last_screen"])
+        self.assertEqual(herdr.calls_named("agent_send_keys"), [])
+        self.assertEqual([c for c in herdr.calls_named("agent_prompt") if c[1] == "hrtest-fixer"], [])
+        self.assertIn("MCP servers found", r.status.agent("hrtest-fixer")["last_screen"])
 
     def test_a_screen_herdr_cannot_read_after_the_start_leaves_the_fixer_blocked(self):
         self.herdr.reads["hrtest-fixer"] = [None, None]                        # agent start succeeds, both looks fail

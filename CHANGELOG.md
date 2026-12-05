@@ -2,6 +2,28 @@
 
 All notable changes to herdr-review will be documented here.
 
+## [0.9.1] - 2026-12-05
+
+### Fixed
+- **Antigravity CLI (`agy`) login screen refusal and startup guards:** `herdr_review/dialogs.py` now recognizes and
+  refuses both `agy` not-signed-in screens (login-method selector and OAuth authorization-code prompt, including
+  narrow-pane wraps, clipped headers, and ANSI escapes) before any prompt is sent, across single-tab launches
+  (`launch`, `delegate`) and pool starts (`start-reviewers`, `start-fixer`). Startup dialog detection and Codex
+  startup-update flags are now scoped by optional `kind`, and `start_single_tab_agent()` refuses a blind second prompt
+  after a stall when the screen changed materially (warning that the agent may already be working on the first prompt
+  or showing an unknown dialog, while still allowing retries on healthy 1–2 line status/mode updates such as `agy`'s
+  async `> Auto mode` / `• auto`).
+- **`agy` orchestrator and delegate permission prompts:** quoting the runner executable disables `agy`'s `command(...)`
+  prefix matching. Prompts (all 11 templates), skills (all 4 `skills/*/SKILL.md`), and CLI hints now format the runner
+  path via `runner_cmd()` (`shlex.quote`, plus `dquote_escape()` inside double-quoted `herdr agent prompt "..."`),
+  emitting shell-safe paths unquoted while safely quoting paths with spaces or metacharacters. `herdr_review/agy.py`
+  drops dead quoted `command("<runner>" ...)` rules and emits unquoted prefix rules only when the runner path is a
+  single shell-safe prefix word (rejecting spaces, metacharacters, and `regex:` prefixes).
+- **`collected` reviewers hijacking the build queue:** `herdr-review exclusive` now refuses agents in state `collected`
+  (both immediately and when a waiting wrapper's turn arrives after collection), and `AgentPool` stops any live queue
+  holder when `collect_reviewers()` transitions a reviewer to `collected` or `failed` or when `_apply_prompt_result()`
+  marks an agent `failed`.
+
 ## [0.9.0] - 2026-12-03
 
 ### Added

@@ -13,7 +13,7 @@ from . import PROMPTS_DIR, __version__, agy, exclusive, gitutil
 from .config import LAUNCH_ENV_PREFIX, Config
 from .herdr import Herdr
 from .kinds import left_out_add_dirs, startup_env
-from .render import render_file
+from .render import render_file, runner_cmd
 from .scope import (
     ScopeError,
     exclusive_rules,
@@ -256,7 +256,7 @@ def launch(
             (run_dir / "prompts" / f"{rv['profile']}.md").write_text(text, encoding="utf-8")
         orch_text = render_file(PROMPTS_DIR / "orchestrator.md", {
             "RUN_DIR": str(run_dir),
-            "RUNNER": str(runner_path),
+            "RUNNER": runner_cmd(runner_path),
             "RUN_ID": run_id,
             "REPO": str(repo),
             "BRANCH": branch,
@@ -366,5 +366,5 @@ def launch(
         "autodecide": autodecide,
         "layout": layout,
         "warnings": warnings,
-        "hints": {"focus": f"herdr agent focus {orch['name']}", "status": f"{runner_path} status latest"},
+        "hints": {"focus": f"herdr agent focus {orch['name']}", "status": f"{runner_cmd(runner_path)} status latest"},
     }

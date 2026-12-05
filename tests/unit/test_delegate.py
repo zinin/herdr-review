@@ -1095,6 +1095,26 @@ class DelegateTest(unittest.TestCase):
         wf_own.finish()
         self.assertEqual(herdr_own.tab_labels[tab_own], "dl-dlow03: codex ✓")
 
+    def test_hints_quote_runner_path_only_when_needed(self):
+        safe = launch_delegate(
+            DelegateOptions(profile="codex", mode="subagent", plan=str(self.plan)),
+            self.cfg, self.herdr, self.env, self.repo, self.runner, which=which_ok, run_id="dlhs01",
+        )
+        self.assertEqual(safe["hints"]["status"], f"{self.runner} status --kind delegate")
+        self.assertEqual(safe["hints"]["close"], f"{self.runner} close --kind delegate")
+        self.assertEqual(safe["hints"]["finish"], f"{self.runner} run finish --run {safe['run_dir']}")
+
+        spaced = self.root / "my plugin" / "herdr-review"
+        spaced.parent.mkdir()
+        spaced.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        res = launch_delegate(
+            DelegateOptions(profile="codex", mode="subagent", plan=str(self.plan)),
+            self.cfg, FakeHerdr(), self.env, self.repo, spaced, which=which_ok, run_id="dlhs02",
+        )
+        self.assertEqual(res["hints"]["status"], f"'{spaced}' status --kind delegate")
+        self.assertEqual(res["hints"]["close"], f"'{spaced}' close --kind delegate")
+        self.assertEqual(res["hints"]["finish"], f"'{spaced}' run finish --run {res['run_dir']}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,7 +14,7 @@ from .config import Config
 from .herdr import Herdr
 from .kinds import left_out_add_dirs
 from .pool import AgentPool, RunnerError
-from .render import render_file
+from .render import render_file, runner_cmd
 from .scope import design_workspace_rules, exclusive_rules, kind_rules, supervision_rules
 from .session import (
     SessionError,
@@ -292,7 +292,7 @@ def prepare_design_review(
         caller_text = render_file(PROMPTS_DIR / "design-caller.md", {
             "RUN_ID": run_id,
             "RUN_DIR": str(run_dir),
-            "RUNNER": str(runner_path),
+            "RUNNER": runner_cmd(runner_path),
             "WORKDIR": str(workdir),
             "IS_GIT": "true" if is_git else "false",
             "DOCS_BLOCK": _docs_block(docs),
@@ -344,10 +344,10 @@ def prepare_design_review(
         "layout": layout,
         "warnings": warnings,
         "hints": {
-            "start": f"{runner_path} run start-reviewers --run {run_dir}",
-            "caller": f"{runner_path} run caller --run {run_dir}",
-            "status": f"{runner_path} status --kind design-review",
-            "close": f"{runner_path} close --kind design-review",
+            "start": f"{runner_cmd(runner_path)} run start-reviewers --run {run_dir}",
+            "caller": f"{runner_cmd(runner_path)} run caller --run {run_dir}",
+            "status": f"{runner_cmd(runner_path)} status --kind design-review",
+            "close": f"{runner_cmd(runner_path)} close --kind design-review",
         },
     }
 

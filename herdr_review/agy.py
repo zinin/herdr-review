@@ -127,19 +127,32 @@ def user_status_line(home: Path) -> str | None:
     return _status_line_command(_user_settings(home))
 
 
+def _safe_prefix_word(runner: Path | str) -> str | None:
+    """<runner> as a single unquoted word for agy's command(...) prefix rules; None when quoting would be needed
+    (agy disables prefix matching on quoted executables and splits unquoted spaces into separate words)."""
+    word = str(runner)
+    return word if word and not word.lower().startswith("regex:") and shlex.quote(word) == word else None
+
+
 def orchestrator_rules(runner: Path | str) -> list[str]:
     """Allow rules for an agy orchestrator's own commands, which auto mode otherwise judges and may ask about with
     nobody there to answer: herdr's agent commands the orchestrator's prompt uses — read, send-keys and prompt — and
-    the runner's run and status, quoted as the prompts write them and unquoted. Never `exclusive`, which runs any
+    the runner's unquoted run and status when the runner path needs no quoting. Never `exclusive`, which runs any
     command."""
-    return ["command(herdr agent read)", "command(herdr agent send-keys)", "command(herdr agent prompt)",
-            *(f"command({r} {sub})" for r in (f'"{runner}"', str(runner)) for sub in ("run", "status"))]
+    rules = ["command(herdr agent read)", "command(herdr agent send-keys)", "command(herdr agent prompt)"]
+    word = _safe_prefix_word(runner)
+    if word is not None:
+        rules.extend(f"command({word} {sub})" for sub in ("run", "status"))
+    return rules
 
 
 def delegate_rules(runner: Path | str) -> list[str]:
-    """Allow rules for an agy delegate's runner commands — finish, fail, notify and phase — quoted as the prompts
-    write them and unquoted. Never `exclusive`, which runs any command."""
-    return [f"command({r} run {sub})" for r in (f'"{runner}"', str(runner)) for sub in ("finish", "fail", "notify", "phase")]
+    """Allow rules for an agy delegate's unquoted runner commands — finish, fail, notify and phase — when the runner
+    path needs no quoting. Never `exclusive`, which runs any command."""
+    word = _safe_prefix_word(runner)
+    if word is None:
+        return []
+    return [f"command({word} run {sub})" for sub in ("finish", "fail", "notify", "phase")]
 
 
 def _permissions(user: object, own: object, allow: list[str]) -> dict:

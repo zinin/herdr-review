@@ -671,6 +671,31 @@ class DesignReviewTest(unittest.TestCase):
         self.assertEqual(fin["phase"], "finished")
         self.assertEqual(fin["reviews"], 1)
 
+    def test_hints_quote_runner_path_only_when_needed(self):
+        design = self.repo / "design.md"
+        design.write_text("# Design\n", encoding="utf-8")
+
+        safe = prepare_design_review(
+            DesignReviewOptions(design=str(design), reviewers=["codex"]),
+            self.cfg, self.herdr, ENV, self.repo, self.runner, which=which_ok, run_id="drhs01",
+        )
+        self.assertEqual(safe["hints"]["start"], f"{self.runner} run start-reviewers --run {safe['run_dir']}")
+        self.assertEqual(safe["hints"]["caller"], f"{self.runner} run caller --run {safe['run_dir']}")
+        self.assertEqual(safe["hints"]["status"], f"{self.runner} status --kind design-review")
+        self.assertEqual(safe["hints"]["close"], f"{self.runner} close --kind design-review")
+
+        spaced = self.root / "my plugin" / "herdr-review"
+        spaced.parent.mkdir()
+        spaced.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        res = prepare_design_review(
+            DesignReviewOptions(design=str(design), reviewers=["codex"]),
+            self.cfg, FakeHerdr(), ENV, self.repo, spaced, which=which_ok, run_id="drhs02",
+        )
+        self.assertEqual(res["hints"]["start"], f"'{spaced}' run start-reviewers --run {res['run_dir']}")
+        self.assertEqual(res["hints"]["caller"], f"'{spaced}' run caller --run {res['run_dir']}")
+        self.assertEqual(res["hints"]["status"], f"'{spaced}' status --kind design-review")
+        self.assertEqual(res["hints"]["close"], f"'{spaced}' close --kind design-review")
+
 
 if __name__ == "__main__":
     unittest.main()

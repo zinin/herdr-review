@@ -1,6 +1,6 @@
 import unittest
 
-from herdr_review.dialogs import ADD_DIR_REFUSAL, AGY_TRUST_REFUSAL, MCP_REFUSAL, MCP_UNCHECKED, DialogOutcome, codex_session_ready, codex_update_complete, codex_update_running, codex_update_started, grok_background, mcp_check, recognize, resolve_startup_dialog
+from herdr_review.dialogs import ADD_DIR_REFUSAL, AGY_LOGIN_REFUSAL, AGY_TRUST_REFUSAL, MCP_REFUSAL, MCP_UNCHECKED, DialogOutcome, codex_session_ready, codex_update_complete, codex_update_running, codex_update_started, grok_background, mcp_check, recognize, resolve_startup_dialog, screen_changed_materially
 from tests.unit.fakeherdr import FakeHerdr
 
 CLAUDE_TRUST_ON_NO = "Quick safety check … ❯ No, exit\n  Yes, I trust this folder\nEnter to confirm · Esc to cancel\n"
@@ -81,6 +81,37 @@ AGY_TRUST_SCREEN = (
     "Accessing workspace:\n\n/home/u/app\n\nDo you trust the contents of this project?\n\n"
     "Antigravity CLI requires permission to read, edit, and execute files here.\n\n"
     "> Yes, I trust this folder\n  No, exit\n\n  ↑/↓ Navigate · enter Confirm\n"
+)
+# Antigravity CLI 1.5.25 in run hre2cx: not signed in.
+AGY_LOGIN_METHOD = (
+    "Welcome to the Antigravity CLI. You are currently not signed in.\n\n"
+    "Select login method:\n"
+    "> 1. Google OAuth\n"
+    "  2. Use a Google Cloud project\n\n"
+    "  ↑/↓ Navigate · enter Select\n"
+)
+AGY_LOGIN_METHOD_CLIPPED = (
+    "Select login method:\n"
+    "> 1. Google OAuth\n"
+    "  2. Use a Google Cloud project\n\n"
+    "  ↑/↓ Navigate · enter Select\n"
+)
+AGY_LOGIN_OAUTH = (
+    "Open the URL below in your browser:\n\n"
+    "→ Click here to authenticate\n\n"
+    "After authenticating, copy the code displayed in the browser and paste it below:\n\n"
+    "authorization code...\n"
+)
+AGY_LOGIN_OAUTH_NARROW = (
+    "\x1b[36m│ Open the URL below in │\n"
+    "│ your browser:         │\n"
+    "│ After authenticating, │\n"
+    "│ copy the code         │\n"
+    "│ displayed in the      │\n"
+    "│ browser and paste it  │\n"
+    "│ below:                │\n"
+    "│ authorization         │\n"
+    "│ code...               │\x1b[0m\n"
 )
 CLAUDE_IDLE = "❯ \n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
 # Grok 1.0.50 in run hrlwi8: the bottom of the screen, below the transcript.
@@ -519,6 +550,126 @@ class AgyTrustTest(unittest.TestCase):
         herdr.screens["a"] = AGY_TRUST_SCREEN
         self.assertEqual(mcp_check(herdr, "a").refusal, AGY_TRUST_REFUSAL)
         self.assertIn("settings.json", AGY_TRUST_REFUSAL)
+
+
+class AgyLoginAndScopingTest(unittest.TestCase):
+    def test_agys_login_screens_are_recognized_and_refused_without_keys(self):
+        for label, screen in (
+            ("login method", AGY_LOGIN_METHOD),
+            ("login method clipped", AGY_LOGIN_METHOD_CLIPPED),
+            ("oauth", AGY_LOGIN_OAUTH),
+            ("oauth narrow ansi", AGY_LOGIN_OAUTH_NARROW),
+        ):
+            with self.subTest(screen=label):
+                self.assertEqual(recognize(screen), ("agy-login", None))
+                self.assertEqual(recognize(screen, kind="agy"), ("agy-login", None))
+                for fn in (mcp_check, resolve_startup_dialog):
+                    herdr = FakeHerdr()
+                    herdr.screens["a"] = screen
+                    out = fn(herdr, "a", kind="agy")
+                    self.assertEqual(out, DialogOutcome(resolved=False, refusal=AGY_LOGIN_REFUSAL))
+                    self.assertEqual(herdr.calls_named("agent_send_keys"), [])
+        self.assertIn("login", MCP_UNCHECKED)
+
+    def test_dialog_outcome_records_screen_without_affecting_equality(self):
+        herdr = FakeHerdr()
+        herdr.screens["a"] = CLAUDE_IDLE
+        checked = mcp_check(herdr, "a", kind="claude")
+        self.assertEqual(checked, DialogOutcome(resolved=True))
+        self.assertEqual(checked.screen, CLAUDE_IDLE)
+
+        herdr2 = FakeHerdr()
+        herdr2.screens["a"] = CLAUDE_TRUST_ON_NO
+        herdr2.screens_after_wait["a"] = [CLAUDE_IDLE]
+        resolved = resolve_startup_dialog(herdr2, "a", kind="claude")
+        self.assertEqual(resolved, DialogOutcome(resolved=True))
+        self.assertEqual(resolved.screen, CLAUDE_IDLE)
+
+    def test_kind_scoping_ignores_foreign_cli_dialogs(self):
+        self.assertIsNone(recognize(AGY_LOGIN_METHOD, kind="claude"))
+        self.assertIsNone(recognize(AGY_LOGIN_OAUTH, kind="codex"))
+        self.assertIsNone(recognize(AGY_TRUST_SCREEN, kind="codex"))
+        self.assertIsNone(recognize(AGY_TRUST_SCREEN, kind="opencode"))
+        self.assertIsNone(recognize(CLAUDE_TRUST_ON_NO, kind="agy"))
+        self.assertIsNone(recognize(MCP_MANY, kind="agy"))
+        self.assertIsNone(recognize(CLAUDE_ADD_DIR, kind="codex"))
+        self.assertIsNone(recognize("› 1. Trust and continue\n  2. Quit\n", kind="claude"))
+        self.assertIsNone(recognize("Do you trust the contents of this directory?\n", kind="agy"))
+
+        herdr = FakeHerdr()
+        herdr.screens["a"] = MCP_MANY
+        self.assertEqual(mcp_check(herdr, "a", kind="codex"), DialogOutcome(resolved=True))
+
+    def test_codex_outcome_flags_are_gated_by_kind(self):
+        screens = (
+            "Update available · 0.159.2 → 0.160.0\n› 1. Update now (runs installer)\n",
+            "Updating Codex via `installer`...\n",
+            "OpenAI Codex (v0.160.0)\n› Ask Codex to do anything\n",
+        )
+        for screen in screens:
+            with self.subTest(screen=screen.splitlines()[0]):
+                for foreign in ("agy", "claude", "grok"):
+                    h = FakeHerdr()
+                    h.screens["a"] = screen
+                    out = mcp_check(h, "a", kind=foreign)
+                    self.assertEqual((out.codex_update, out.codex_updating, out.codex_ready), (False, False, False))
+                    out2 = resolve_startup_dialog(h, "a", kind=foreign)
+                    self.assertEqual((out2.codex_update, out2.codex_updating, out2.codex_ready), (False, False, False))
+                h_codex = FakeHerdr()
+                h_codex.screens["a"] = screen
+                out_codex = mcp_check(h_codex, "a", kind="codex")
+                out_none = mcp_check(h_codex, "a")
+                self.assertEqual(out_codex, out_none)
+                self.assertTrue(out_codex.codex_update or out_codex.codex_updating or out_codex.codex_ready)
+
+
+class ScreenChangedMateriallyTest(unittest.TestCase):
+    def test_minor_or_blank_startup_updates_are_not_material(self):
+        agy_before = (
+            "Antigravity CLI 1.5.25\n"
+            "user@example.com · Pro · gemini-4-neon-high\n"
+            "/opt/github/zinin/kintrail\n"
+            "────────────────────────────────\n"
+            ">\n"
+            "────────────────────────────────\n"
+            "~/kintrail (main) | gemini-4-neon-high | 100%\n"
+        )
+        agy_after_auto = (
+            "Antigravity CLI 1.5.25\n"
+            "user@example.com · Pro · gemini-4-neon-high\n"
+            "/opt/github/zinin/kintrail\n"
+            "────────────────────────────────\n"
+            "> Auto mode: on\n"
+            "────────────────────────────────\n"
+            "~/kintrail (main) | gemini-4-neon-high | • auto | 100%\n"
+        )
+        self.assertFalse(screen_changed_materially("idle\n", "idle\n"))
+        self.assertFalse(screen_changed_materially("\x1b[32midle\x1b[0m\n", "idle\n"))
+        self.assertFalse(screen_changed_materially(agy_before, agy_after_auto))
+        self.assertFalse(screen_changed_materially(
+            "Claude Code v2.1\n/repo\n>\n10:00\n",
+            "Claude Code v2.1\n/repo\n>\n10:01\n",
+        ))
+        self.assertFalse(screen_changed_materially("", agy_before))
+
+    def test_screen_replacement_new_modal_or_clear_is_material(self):
+        banner = (
+            "Antigravity CLI 1.5.25\n"
+            "user@example.com · Pro\n"
+            "/opt/github/zinin/kintrail\n"
+            ">\n"
+            "status bar\n"
+        )
+        modal = (
+            banner
+            + "Unknown modal title\n"
+            + "> 1. Confirm\n"
+            + "  2. Cancel\n"
+        )
+        self.assertTrue(screen_changed_materially(AGY_LOGIN_METHOD, AGY_LOGIN_OAUTH))
+        self.assertTrue(screen_changed_materially(banner, modal))
+        self.assertTrue(screen_changed_materially("idle\n", "other\n"))
+        self.assertTrue(screen_changed_materially(banner, ""))
 
 if __name__ == "__main__":
     unittest.main()

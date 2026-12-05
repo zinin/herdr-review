@@ -226,12 +226,15 @@ class SkillAgyContractTest(unittest.TestCase):
             text = self._read(skill)
             self.assertRegex(text, r"(?i)when\s+`?BypassSandbox`?\s+is\s+available|if\s+`?BypassSandbox`?\s+is\s+available")
             self.assertRegex(text, r"(?i)without\s+`?\$\(")
+            self.assertRegex(text, r"(?i)without quotes|quotes around `<runner>`")
+            self.assertNotIn('"<runner>"', text, f"{skill}: skill text must not quote <runner>")
             blocks = self._bash_blocks(text)
             self.assertTrue(blocks, f"{skill}: expected fenced bash blocks")
             for block in blocks:
                 self.assertNotIn("$(", block, f"{skill}: bash block must not use command substitution")
                 self.assertNotIn("`", block, f"{skill}: bash block must not use backticks")
                 self.assertNotIn("$HR", block, f"{skill}: bash block must not use $HR")
+                self.assertNotIn('"<runner>"', block, f"{skill}: bash block must not quote <runner>")
                 bare = re.sub(r"<[\w.]+>", "", block)  # drop placeholders such as "<runner>" and "<run_dir>"
                 self.assertNotRegex(bare, r"[<>]", f"{skill}: bash block must not use shell redirections")
 
@@ -247,6 +250,7 @@ class DocsAgyContractTest(unittest.TestCase):
         self.assertIn("~/.gemini/antigravity-cli/brain/", text)
         self.assertIn("/herdr-review:review", text)
         self.assertIn("/herdr-review:auto-decide", text)
+        self.assertIn("agy is not signed in and shows its login screen", text)
         m = re.search(r"(?ms)^## Configure\n(.*?)(?=^## |\Z)", text)
         self.assertIsNotNone(m, "README must have a '## Configure' section")
         configure = m.group(1)

@@ -16,7 +16,7 @@ from typing import Callable, Iterable, Mapping
 
 from . import agy, gitutil
 from .config import Config, is_secretish
-from .dialogs import MCP_UNCHECKED, mcp_check, resolve_startup_dialog
+from .dialogs import MCP_UNCHECKED, mcp_check, resolve_startup_dialog, screen_changed_materially
 from .herdr import Herdr, HerdrResult
 from .kinds import OPENCODE_CONFIG_NAME, opencode_config, startup_args
 from .status import RunStatus
@@ -459,11 +459,11 @@ def start_single_tab_agent(
         if r.ok:
             # herdr 0.9.0 takes Claude Code's MCP dialog with several servers for an idle agent:
             # look before the prompt is typed into it. A screen herdr could not read stops the launch too.
-            outcome = mcp_check(herdr, spec["name"])
+            outcome = mcp_check(herdr, spec["name"], kind=spec["kind"])
             if not outcome.resolved:
                 refusal = outcome.refusal or MCP_UNCHECKED
         elif r.error_code == "agent_not_ready":
-            outcome = resolve_startup_dialog(herdr, spec["name"])
+            outcome = resolve_startup_dialog(herdr, spec["name"], kind=spec["kind"])
             if outcome.resolved:
                 log(f"{role_label} startup dialog resolved automatically")
                 r = HerdrResult(True, 0)
@@ -490,12 +490,13 @@ def start_single_tab_agent(
                 f"Run directory: {run_dir}"
             )
 
+        before_screen = outcome.screen if outcome is not None else None
         _refuse_into_dialog(spec, role_label, tab_id, run_dir)
         r = herdr.agent_prompt(spec["name"], prompt_text, until="working", timeout_ms=timeout_ms)
         if not r.ok and r.error_code in ("agent_prompt_stalled", "timeout"):
-            log(f"{role_label} prompt stalled, retrying once")
+            log(f"{role_label} prompt stalled; checking screen before retry")
             _refuse_into_dialog(spec, role_label, tab_id, run_dir, retry=True)
-            again = mcp_check(herdr, spec["name"])
+            again = mcp_check(herdr, spec["name"], kind=spec["kind"])
             if again.refusal:
                 raise SessionError(
                     f"{role_label} '{profile}': the first prompt stalled and the screen now shows a dialog the "
@@ -523,6 +524,16 @@ def start_single_tab_agent(
                     f"Tab {tab_id} is left open for inspection.\n"
                     f"Run directory: {run_dir}"
                 )
+            if (before_screen is not None and again.screen is not None
+                    and screen_changed_materially(before_screen, again.screen)):
+                raise SessionError(
+                    f"{role_label} '{profile}': the first prompt stalled and the screen changed unexpectedly "
+                    f"(the agent may already be working on the prompt, or an unknown dialog or menu may be open); "
+                    f"no second prompt was sent.\n"
+                    f"Tab {tab_id} is left open for inspection — check it before relaunching.\n"
+                    f"Run directory: {run_dir}"
+                )
+            log(f"{role_label} prompt stalled, retrying once")
             r = herdr.agent_prompt(spec["name"], prompt_text, until="working", timeout_ms=timeout_ms)
         if not r.ok and spec["kind"] == "agy":
             # agy may be at work on the prompt, or wait on a dialog herdr does not see, which a prompt sent by command

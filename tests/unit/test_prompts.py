@@ -11,7 +11,7 @@ from pathlib import Path
 from herdr_review import PROMPTS_DIR
 from herdr_review.gitutil import UntrackedFile
 from herdr_review.pool import check_review_file
-from herdr_review.render import placeholders, render_file
+from herdr_review.render import placeholders, render_file, runner_cmd
 from herdr_review.runner import DRIFT_GONE
 from herdr_review.scope import (
     design_workspace_rules,
@@ -39,7 +39,7 @@ EXPECTED = {
     "fixer-commit-none.md": {"RUN_DIR"},
     "scope-commits.md": {"MERGE_BASE", "UNCOMMITTED"},
     "scope-worktree.md": {"MERGE_BASE", "UNTRACKED"},
-    "supervise-reviewers.md": {"RUNNER", "RUN_DIR", "CHECKIN_SEC", "FIXER_DIALOG_RULE"},
+    "supervise-reviewers.md": {"RUNNER", "RUNNER_DQUOTED", "RUN_DIR", "CHECKIN_SEC", "FIXER_DIALOG_RULE"},
     "design-reviewer.md": {
         "WORKDIR", "REVIEWER", "DESIGN_REFERENCE", "PLAN_REFERENCE", "CONTEXT_REFERENCE", "NOTES",
         "WORKSPACE_RULES", "RESULT_PATH", "SCRATCH_DIR", "EXCLUSIVE_RULES", "KIND_RULES",
@@ -66,8 +66,10 @@ def render_orchestrator(**overrides) -> str:
     values = {k: "v" for k in EXPECTED["orchestrator.md"]}
     values["CHECKIN_SEC"] = 300
     values.update(overrides)
+    raw_runner = values["RUNNER"]
+    values["RUNNER"] = runner_cmd(raw_runner)
     values["SUPERVISION_RULES"] = supervision_rules(
-        values["RUNNER"],
+        raw_runner,
         values["RUN_DIR"],
         values["CHECKIN_SEC"],
         fixer_rule=orchestrator_fixer_dialog_rule(values["RUN_DIR"], values["FIXER_NAME"]),
@@ -189,7 +191,8 @@ class PromptTemplatesTest(unittest.TestCase):
         text = render_orchestrator(RUNNER="/opt/hr/bin/herdr-review")
         for sub in ("run start-reviewers", "run wait", "run collect", "run prompt", "run fail", "run start-fixer", "run notify", "run phase", "run finish", "run autodecide"):
             self.assertIn(sub, text)
-        self.assertIn('"/opt/hr/bin/herdr-review" run wait', text)
+        self.assertIn("/opt/hr/bin/herdr-review run wait", text)
+        self.assertNotIn('"/opt/hr/bin/herdr-review"', text)
         self.assertNotIn("{", text.replace("{\"", ""))  # no leftover placeholders except JSON examples
         for phrase in ("Phase 1", "Phase 6", "Red flags", "AUTO", "DISPUTED", "DISMISSED", "Проверка решения"):
             self.assertIn(phrase, text)
@@ -199,7 +202,7 @@ class PromptTemplatesTest(unittest.TestCase):
 
     def test_orchestrator_prompt_documents_the_mid_run_autodecide_switch(self):
         text = render_orchestrator(RUNNER="/opt/hr/bin/herdr-review")
-        self.assertIn('"/opt/hr/bin/herdr-review" run autodecide', text)
+        self.assertIn("/opt/hr/bin/herdr-review run autodecide", text)
         self.assertIn("«авто»", text)                 # the answer that flips the mode
         self.assertIn("initial autodecide", text)     # the run facts no longer claim to be current
 
@@ -453,8 +456,8 @@ class PromptTemplatesTest(unittest.TestCase):
                 texts[f"fixer-{kind} ({scope})"] = fixer_skeleton(kind, scope, "/run", runner)
         for name, text in texts.items():
             with self.subTest(name=name):
-                self.assertIn('Run each one through `"/opt/hr/bin/herdr-review" exclusive -- <command> [args…]`', text)
-                self.assertIn("`\"/opt/hr/bin/herdr-review\" exclusive -- sh -c 'npm ci && npm test'`", text)
+                self.assertIn("Run each one through `/opt/hr/bin/herdr-review exclusive -- <command> [args…]`", text)
+                self.assertIn("`/opt/hr/bin/herdr-review exclusive -- sh -c 'npm ci && npm test'`", text)
                 self.assertIn("a commit whose hooks build or test", text)
                 self.assertIn("Exit code 75 with a `herdr-review exclusive: busy` line means the command did not run.", text)
                 self.assertIn("never in a shell loop", text)
@@ -479,12 +482,12 @@ class PromptTemplatesTest(unittest.TestCase):
     def test_the_orchestrator_judges_a_wrapped_command_by_the_command_and_refuses_an_unwrapped_heavy_one(self):
         text = render_orchestrator(RUNNER="/opt/hr/bin/herdr-review", RUN_DIR="/run")
         for phrase in (
-            'a command run through `"/opt/hr/bin/herdr-review" exclusive -- <command>` → judge `<command>` by the rules below',
+            "a command run through `/opt/hr/bin/herdr-review exclusive -- <command>` → judge `<command>` by the rules below",
             "the wrapper itself writes only its queue files in the runs directory and the run's `runner.log`",
-            'Run builds, tests, dependency installs, servers and containers through \\"/opt/hr/bin/herdr-review\\" exclusive -- <command>, as your prompt says.',
+            "Run builds, tests, dependency installs, servers and containers through /opt/hr/bin/herdr-review exclusive -- <command>, as your prompt says.",
             "the project's own tests or build run through the wrapper",
-            'so is `herdr-review exclusive` waiting for its turn or running its command; `"/opt/hr/bin/herdr-review" status --run "/run"` names who holds the build queue',
-            '| Confirming a heavy command that a reviewer or the fixer runs without `"/opt/hr/bin/herdr-review" exclusive` | Refuse; point the agent at the wrapper. |',
+            'so is `herdr-review exclusive` waiting for its turn or running its command; `/opt/hr/bin/herdr-review status --run "/run"` names who holds the build queue',
+            "| Confirming a heavy command that a reviewer or the fixer runs without `/opt/hr/bin/herdr-review exclusive` | Refuse; point the agent at the wrapper. |",
         ):
             self.assertIn(phrase, text)
 
@@ -514,13 +517,15 @@ class PromptTemplatesTest(unittest.TestCase):
         shared_safety_phrases = (
             # Claude MCP refusal
             'Claude Code\'s MCP approval dialog ("New MCP server found in this project" or "<N> new MCP servers found in this project") → never answer it, not even with Esc',
-            f'"{runner}" run fail <name> --reason "MCP approval dialog" --run "{run_dir}"',
+            f'{runner} run fail <name> --reason "MCP approval dialog" --run "{run_dir}"',
             # Claude --add-dir refusal
             'Claude Code\'s dialog for a directory passed with `--add-dir` ("Adding a new directory:" over "No, exit" / "Yes, add it") → never answer it',
-            f'"{runner}" run fail <name> --reason "add-dir trust dialog" --run "{run_dir}"',
-            # agy trust refusal
+            f'{runner} run fail <name> --reason "add-dir trust dialog" --run "{run_dir}"',
+            # agy trust and login refusal
+            "agy's trust dialog or login screen",
             "agy's trust dialog is never confirmed: see the agy rule below",
-            f'"{runner}" run fail <name> --reason "agy trust dialog" --run "{run_dir}"',
+            f'{runner} run fail <name> --reason "agy trust dialog" --run "{run_dir}"',
+            f'{runner} run fail <name> --reason "agy login screen" --run "{run_dir}"',
             # OpenCode Allow once / esc, never Always allow
             "confirm with `enter` while the cursor is on `Allow once`, where it starts",
             "refuse with `esc`, then `enter` if a `Reject permission` box opens",
@@ -644,12 +649,14 @@ class PromptTemplatesTest(unittest.TestCase):
             "BypassSandbox", "background", "timer",
             "Codex", "socket",
             # Runner commands
-            f'"{runner}" run start-reviewers --run "{run_dir}"',
-            f'"{runner}" run reviews --run "{run_dir}"',
-            f'"{runner}" run phase aggregating --run "{run_dir}"',
-            f'"{runner}" run phase disputed --run "{run_dir}"',
-            f'"{runner}" run autodecide --run "{run_dir}"',
-            f'"{runner}" run finish',
+            f'{runner} run start-reviewers --run "{run_dir}"',
+            f'{runner} run reviews --run "{run_dir}"',
+            f'{runner} run phase aggregating --run "{run_dir}"',
+            f'{runner} run phase disputed --run "{run_dir}"',
+            f'{runner} run autodecide --run "{run_dir}"',
+            f'{runner} run finish',
+            "do not add quotes around",
+            "`agy`'s trust or login screens",
             "--report-file",
             # Drift & triage & disputed
             "drift",
@@ -696,7 +703,7 @@ class PromptTemplatesTest(unittest.TestCase):
             "subagent-driven-development",
             "never silently degrade",
             "Do NOT implement any part of the plan",
-            f'"{runner}" run fail dl01-codex --reason "superpowers unavailable: superpowers:subagent-driven-development" --run "{run_dir}"',
+            f'{runner} run fail dl01-codex --reason "superpowers unavailable: superpowers:subagent-driven-development" --run "{run_dir}"',
             "do NOT call `run notify --sound request`",
             # Workspace declaration skipping using-git-worktrees
             "/repo", "feat/x",
@@ -708,8 +715,8 @@ class PromptTemplatesTest(unittest.TestCase):
             "superpowers:finishing-a-development-branch",
             "git rm", "docs/superpowers/",
             "`run phase`",
-            f'"{runner}" run phase delegated --run "{run_dir}"',
-            f'"{runner}" run finish --run "{run_dir}"',
+            f'{runner} run phase delegated --run "{run_dir}"',
+            f'{runner} run finish --run "{run_dir}"',
         ):
             self.assertIn(phrase, text)
         self.assertNotIn("{", text)
@@ -724,8 +731,47 @@ class PromptTemplatesTest(unittest.TestCase):
         })
         self.assertIn("superpowers:executing-plans", native_text)
         self.assertIn("executing-plans", native_text)
-        self.assertIn(f'"{runner}" run fail dl01-codex --reason "superpowers unavailable: superpowers:executing-plans" --run "{run_dir}"', native_text)
+        self.assertIn(f'{runner} run fail dl01-codex --reason "superpowers unavailable: superpowers:executing-plans" --run "{run_dir}"', native_text)
         self.assertNotIn("{", native_text)
+
+    def test_runner_with_spaces_is_single_quoted_safely_in_prompts_and_herdr_agent_prompt(self):
+        self.assertEqual(runner_cmd("/opt/hr/bin/herdr-review"), "/opt/hr/bin/herdr-review")
+        tricky_paths = (
+            "/opt/my hr/bin/herdr-review",
+            "/opt/a)b/herdr-review",
+            "/opt/$x/herdr-review",
+            "/opt/a'b/herdr-review",
+            '/opt/a"b/herdr-review',
+            "/opt/a\\b/herdr-review",
+        )
+        for runner in tricky_paths:
+            with self.subTest(runner=runner):
+                quoted = runner_cmd(runner)
+                sup = supervision_rules(runner, "/my runs/r1", 300)
+                self.assertIn(f'{quoted} run start-reviewers --run "/my runs/r1"', sup)
+                # Parse and evaluate the double-quoted herdr agent prompt command from supervise-reviewers.md:26 in bash.
+                match = re.search(r'`(herdr agent prompt <name> "Run builds,[^`]+)`', sup)
+                self.assertIsNotNone(match)
+                cmd = match.group(1)
+                eval_cmd = cmd.replace("herdr agent prompt <name> ", "printf '%s' ", 1)
+                done = subprocess.run(
+                    ["bash", "-c", eval_cmd],
+                    env={**os.environ, "x": "EXPANDED"},
+                    capture_output=True, text=True, check=True,
+                )
+                inner_match = re.search(r"through (.+) exclusive -- <command>, as your prompt says\.$", done.stdout)
+                self.assertIsNotNone(inner_match, done.stdout)
+                self.assertEqual(shlex.split(inner_match.group(1)), [runner])
+
+                self.assertIn(f"`{quoted} exclusive -- <command> [args…]`", exclusive_rules(runner))
+                self.assertIn(f"`{quoted} …`", kind_rules("agy", "orchestrator", runner))
+                orch = render_orchestrator(RUNNER=runner, RUN_DIR="/my runs/r1")
+                self.assertIn(f'`{quoted} run finish --commits <hash1>,<hash2> --run "/my runs/r1"`', orch)
+                for kind in ("auto", "decision"):
+                    text = fixer_skeleton(kind, "commits", "/my runs/r1", runner)
+                    commit_cmds = re.findall(r"`([^`]*git commit --only -F [^`]*)`", text)
+                    self.assertEqual(len(commit_cmds), 1)
+                    self.assertEqual(shlex.split(commit_cmds[0])[:6], [runner, "exclusive", "--", "git", "commit", "--only"])
 
 
 # a global config under which a plain `git diff HEAD | git apply` fails
@@ -747,7 +793,7 @@ class AgyRulesTest(unittest.TestCase):
             with self.subTest(role=role):
                 text = kind_rules("agy", role, "/opt/hr/bin/herdr-review")
                 self.assertTrue(text.startswith("\n\n## Antigravity CLI\n"))
-                for phrase in ('set `BypassSandbox` to true for `"/opt/hr/bin/herdr-review" exclusive …`',
+                for phrase in ("set `BypassSandbox` to true for `/opt/hr/bin/herdr-review exclusive …`",
                                "Set no timer to poll it.", "reply DONE only after every command you started has ended",
                                "read the repository's `CLAUDE.md` files", "`.claude/rules/`"):
                     self.assertIn(phrase, text)
@@ -757,33 +803,34 @@ class AgyRulesTest(unittest.TestCase):
         # a reviewer never runs `git add` or `git commit` (reviewer.md), and the sandbox's read-only `.git` backs that up
         reviewer = kind_rules("agy", "reviewer", "/opt/hr/bin/herdr-review")
         fixer = kind_rules("agy", "fixer", "/opt/hr/bin/herdr-review")
-        self.assertIn('set `BypassSandbox` to true for `"/opt/hr/bin/herdr-review" exclusive …`, and any command', reviewer)
+        self.assertIn("set `BypassSandbox` to true for `/opt/hr/bin/herdr-review exclusive …`, and any command", reviewer)
         self.assertNotIn("git add", reviewer)
         self.assertNotIn("git commit", reviewer)
-        self.assertIn('set `BypassSandbox` to true for `"/opt/hr/bin/herdr-review" exclusive …`, `git add`, `git commit`,'
-                      ' and any command', fixer)
+        self.assertIn("set `BypassSandbox` to true for `/opt/hr/bin/herdr-review exclusive …`, `git add`, `git commit`,"
+                      " and any command", fixer)
 
     def test_the_orchestrators_block(self):
         text = kind_rules("agy", "orchestrator", "/opt/hr/bin/herdr-review")
-        for phrase in ('Run every `"/opt/hr/bin/herdr-review" …` and `herdr …` command with `BypassSandbox` set to true.',
-                       'Any `"/opt/hr/bin/herdr-review" …` command may move to the background: `run wait` always does,'
+        for phrase in ("Run every `/opt/hr/bin/herdr-review …` and `herdr …` command with `BypassSandbox` set to true.",
+                       "Any `/opt/hr/bin/herdr-review …` command may move to the background: `run wait` always does,"
                        " and `run start-reviewers`, `run start-fixer`, `run collect` or `run prompt` may when they take"
                        " longer. Then end your turn: you are woken when it ends.",
-                       'start no other `"/opt/hr/bin/herdr-review" …` command while one runs in the background'):
+                       "start no other `/opt/hr/bin/herdr-review …` command while one runs in the background"):
             self.assertIn(phrase, text)
 
     def test_the_orchestrator_runs_its_commands_as_written(self):
-        # agy's docs: a redirection or a command or process substitution turns off prefix matching for the whole
-        # command line, so the session's allow rules no longer match it
+        # agy's docs: quoting the executable, a redirection or a command or process substitution turns off prefix
+        # matching for the whole command line, so the session's allow rules no longer match it
         text = kind_rules("agy", "orchestrator", "/opt/hr/bin/herdr-review")
-        self.assertIn("Run them as written: no redirection (`2>&1`, `>`, `<`), no `$(…)`, backticks or `<(…)` — they"
-                      " turn off agy's prefix rules, and auto mode would then ask with nobody to answer.", text)
+        self.assertIn("Run them as written: do not add quotes around `/opt/hr/bin/herdr-review`, no redirection (`2>&1`, `>`, `<`),"
+                      " no `$(…)`, backticks or `<(…)` — they turn off agy's prefix rules, and auto mode would then ask"
+                      " with nobody to answer.", text)
 
     def test_the_orchestrator_does_not_stop_after_a_message_or_a_sandboxed_failure(self):
         # Seen live: an agy orchestrator printed its Phase 3 table, called nothing, and the run stopped there.
         text = kind_rules("agy", "orchestrator", "/opt/hr/bin/herdr-review")
         for phrase in ("A reply without a tool call ends your turn",
-                       'Until Phase 6 is done, end your turn only while a `"/opt/hr/bin/herdr-review" …` command runs in'
+                       "Until Phase 6 is done, end your turn only while a `/opt/hr/bin/herdr-review …` command runs in"
                        " the background or when a question waits for the user",
                        "Print the Phase 3 table and call the next command in the same reply",
                        "command that failed without `BypassSandbox` proves nothing"):
@@ -809,11 +856,14 @@ class AgyRulesTest(unittest.TestCase):
         for phrase in (
             "Antigravity's (agy) dialogs are known by their question and by the key hint that starts `↑/↓ Navigate`",
             "`Allow creation of this file?`", 'Never choose an "always allow" option',
-            '`"/opt/hr/bin/herdr-review" run fail <name> --reason "agy trust dialog" --run "/run"`',
+            '`/opt/hr/bin/herdr-review run fail <name> --reason "agy trust dialog" --run "/run"`',
+            '`/opt/hr/bin/herdr-review run fail <name> --reason "agy login screen" --run "/run"`',
+            "agy's trust dialog or login screen",
             # agy's trust dialog shows "Yes, I trust this folder" too, and confirming it saves the answer into ~/.gemini
             "a trust dialog of Claude Code, Codex or Grok → confirm it with `herdr agent send-keys <name> …`",
             "Grok — `y`. agy's trust dialog is never confirmed: see the agy rule below;",
             "or agy's own background task",
+            "| Answering agy's trust dialog or login screen | `run fail` that agent with the reason. |",
             "| Choosing an \"always allow\" option in agy's dialog | `enter` on the first option, or move to `No` first. |",
         ):
             self.assertIn(phrase, text)
@@ -824,7 +874,8 @@ class AgyRulesTest(unittest.TestCase):
         self.assertTrue(agy_text.startswith("\n\n## Antigravity CLI\n"))
         for phrase in (
             "BypassSandbox",
-            f'"{runner}"',
+            f"`{runner} …`",
+            f"do not add quotes around `{runner}`",
             "git add",
             "git commit",
             "herdr",
@@ -840,7 +891,7 @@ class AgyRulesTest(unittest.TestCase):
 
         codex_text = kind_rules("codex", "delegate", runner)
         self.assertTrue(codex_text.startswith("\n\n## Codex CLI\n"))
-        self.assertIn(f'"{runner}" run', codex_text)
+        self.assertIn(f"{runner} run", codex_text)
         self.assertIn("`run phase`", codex_text)
         self.assertRegex(codex_text, r"(?i)escalat|outside.*sandbox")
         self.assertIn("socket", codex_text)

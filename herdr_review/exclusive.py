@@ -339,11 +339,12 @@ def _unregister(registration: Registration | None) -> None:
 
 def _taken_off(where: Where, agent: str | None) -> tuple[str, str] | None:
     """Why the wrapper runs nothing for <agent>, as (what it says, what the run's log records); None when it may run.
-    The run took <agent> off (`run fail` leaves it `failed`), its CLI exited (`gone`), or the review is over
-    (`finished`, `aborted`), and scratch/ with it. The CLI, or a background command it left, may still call the
-    wrapper, which would hold the queue for as long as its --timeout. A status file that cannot be read takes nobody
-    off. A wrapper without HERDR_REVIEW_AGENT is never taken off: every tab the runner opens sets it, so such a call
-    comes from the user's own shell, and the user's commands run whatever the run's phase."""
+    The run took <agent> off (`run fail` leaves it `failed`), its CLI exited (`gone`), its review is already
+    collected (`collected`), or the review is over (`finished`, `aborted`), and scratch/ with it. The CLI, or a
+    background command it left, may still call the wrapper, which would hold the queue for as long as its --timeout.
+    A status file that cannot be read takes nobody off. A wrapper without HERDR_REVIEW_AGENT is never taken off:
+    every tab the runner opens sets it, so such a call comes from the user's own shell, and the user's commands run
+    whatever the run's phase."""
     if where.run_dir is None or not agent:
         return None
     try:
@@ -361,6 +362,8 @@ def _taken_off(where: Where, agent: str | None) -> tuple[str, str] | None:
         return "was taken off this review (run fail)", "taken off the review"
     if state == "gone":
         return "has left this review: its CLI exited", "left the review"
+    if state == "collected":
+        return "already has its review collected", "review already collected"
     return None
 
 
@@ -693,7 +696,7 @@ def run(command: list[str], *, wait_sec: float = DEFAULT_WAIT_SEC, timeout_sec: 
         except OSError as e:
             raise ExclusiveError(f"cannot write {where.runs_dir / HOLDER_NAME}: {e}") from e
         try:
-            # Taken off, gone or over while it waited for its turn. Looked at once the holder file names this wrapper:
+            # Taken off, gone, collected or over while it waited for its turn. Looked at once the holder file names this wrapper:
             # the runner saves the agent's state or the run's phase before it stops the holder the file names, so it
             # finds this wrapper there, or this look finds what it saved.
             why = _taken_off(where, agent)

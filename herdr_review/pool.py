@@ -657,9 +657,9 @@ class AgentPool:
             # herdr 0.9.0 takes Claude Code's MCP dialog with several servers for an idle agent: look
             # before a prompt is typed into it. An agent whose screen herdr could not read is blocked-start,
             # for the orchestrator to look at.
-            outcome, blocked = mcp_check(self.herdr, name), MCP_UNCHECKED
+            outcome, blocked = mcp_check(self.herdr, name, kind=spec["kind"]), MCP_UNCHECKED
         elif r.error_code == "agent_not_ready":
-            outcome, blocked = resolve_startup_dialog(self.herdr, name), r.message
+            outcome, blocked = resolve_startup_dialog(self.herdr, name, kind=spec["kind"]), r.message
             if outcome.resolved:
                 self.log(f"{name}: startup dialog resolved automatically")
         else:
@@ -739,7 +739,8 @@ class AgentPool:
             self.log(f"{name}: prompt not delivered, herdr error {code}: {r.message}")
             self._set_reason(name, f"{code}: {r.message}", generation=generation)
         else:
-            self._set_state(name, "failed", reason=f"{code}: {r.message}", last_screen=self._last_screen(name), generation=generation)
+            if self._set_state(name, "failed", reason=f"{code}: {r.message}", last_screen=self._last_screen(name), generation=generation):
+                self._stop_queue_holder(agent=name)
 
     @contextmanager
     def _prompt_transaction(self, name: str, generation: int | None):
@@ -1322,6 +1323,7 @@ class AgentPool:
                 if ok:
                     a["result_ok"] = True
                     if self._set_state(n, "collected", generation=generation):
+                        self._stop_queue_holder(agent=n)
                         collected.append(n)
                     else:
                         pending.append(n)
@@ -1336,6 +1338,7 @@ class AgentPool:
                 if ok:
                     a["result_ok"] = True
                     if self._set_state(n, "collected", generation=generation):
+                        self._stop_queue_holder(agent=n)
                         collected.append(n)
                     else:
                         pending.append(n)
@@ -1373,6 +1376,7 @@ class AgentPool:
                     continue
                 reason = f"no valid review file: {why}"
                 if self._set_state(n, "failed", reason=reason, last_screen=self._last_screen(n), generation=generation):
+                    self._stop_queue_holder(agent=n)
                     failed[n] = reason
                 else:
                     pending.append(n)

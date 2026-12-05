@@ -8,12 +8,12 @@ from pathlib import Path
 from unittest import mock
 
 from herdr_review.config import parse_config
-from herdr_review.dialogs import ADD_DIR_REFUSAL, MCP_REFUSAL, MCP_UNCHECKED
+from herdr_review.dialogs import ADD_DIR_REFUSAL, AGY_LOGIN_REFUSAL, MCP_REFUSAL, MCP_UNCHECKED
 from herdr_review.kinds import opencode_config
 from herdr_review.herdr import Herdr
 from herdr_review.launch import LaunchError, LaunchOptions, _unfinished_runs, launch, new_run_id, project_slug, resolve_selection
 from tests.unit.fakeherdr import FakeHerdr
-from tests.unit.test_dialogs import CLAUDE_ADD_DIR, CLAUDE_IDLE, MCP_MANY, MCP_ONE
+from tests.unit.test_dialogs import AGY_LOGIN_METHOD, CLAUDE_ADD_DIR, CLAUDE_IDLE, MCP_MANY, MCP_ONE
 from tests.unit.test_gitutil import write_bytes_name
 
 RAW = {
@@ -112,7 +112,8 @@ class LaunchTest(unittest.TestCase):
         self.assertIn("Added the thing", prompt)
         self.assertIn(run_json["merge_base"], prompt)
         orch = (run_dir / "orchestrator.md").read_text()
-        self.assertIn(f'"{self.runner}" run wait', orch)
+        self.assertIn(f"{self.runner} run wait", orch)
+        self.assertNotIn(f'"{self.runner}"', orch)
         self.assertIn("hrtest-codex", orch)
         self.assertIn("autodecide: false", orch)
         self.assertIn("Scope: commits — the change is `git diff", orch)
@@ -278,7 +279,7 @@ class LaunchTest(unittest.TestCase):
     def test_the_reviewers_and_the_fixer_run_heavy_commands_through_this_runner(self):
         res = self.do_launch()
         run_dir = Path(res["run_dir"])
-        wrapped = f'"{self.runner}" exclusive -- <command> [args…]'
+        wrapped = f"{self.runner} exclusive -- <command> [args…]"
         self.assertIn(wrapped, (run_dir / "prompts" / "codex.md").read_text())
         self.assertEqual((run_dir / "orchestrator.md").read_text().count(wrapped), 2)    # both fixer skeletons
 
@@ -761,8 +762,10 @@ class LaunchTest(unittest.TestCase):
         settings = json.loads((run_dir / "agy" / "hrtest-orch.settings.json").read_text())
         self.assertIn(str(self.repo.resolve()), settings["trustedWorkspaces"])
         allow = settings["permissions"]["allow"]
-        for rule in ("command(herdr agent read)", "command(herdr agent send-keys)", "command(herdr agent prompt)"):
+        for rule in ("command(herdr agent read)", "command(herdr agent send-keys)", "command(herdr agent prompt)",
+                     f"command({self.runner} run)", f"command({self.runner} status)"):
             self.assertIn(rule, allow)
+        self.assertFalse(any('command("' in rule for rule in allow))
         self.assertNotIn("command(herdr agent)", allow)
         for name in ("hrtest-agy-rv", "hrtest-fixer"):
             self.assertNotIn("permissions", json.loads((run_dir / "agy" / f"{name}.settings.json").read_text()))
@@ -811,6 +814,17 @@ class LaunchTest(unittest.TestCase):
         # the failed launch aborted the run: answering the dialog does not revive it
         self.assertRegex(str(ctx.exception), r"Check the tab, close it with `herdr-review close [^`]+`, then launch again\.")
         self.assertNotIn("Answer it there", str(ctx.exception))
+
+    def test_an_agy_orchestrator_on_a_login_screen_aborts_without_a_prompt(self):
+        self.use_agy(reviewers=("codex",), orchestrator="agy-orch", fixer="codex")
+        self.herdr.screens["hrtest-orch"] = AGY_LOGIN_METHOD
+        with self.assertRaises(LaunchError) as ctx:
+            self.launch_agy()
+        self.assertIn(AGY_LOGIN_REFUSAL, str(ctx.exception))
+        self.assertEqual(self.herdr.calls_named("agent_prompt"), [])
+        self.assertEqual(self.herdr.calls_named("agent_send_keys"), [])
+        run_dir = next((self.root / "runs").glob("*/*-hrtest"))
+        self.assertEqual(json.loads((run_dir / "status.json").read_text())["phase"], "aborted")
 
     def test_a_confirmation_after_a_stalled_prompt_stops_the_retry(self):
         self.use_agy(reviewers=("codex",), orchestrator="agy-orch", fixer="codex")
@@ -862,6 +876,16 @@ class LaunchTest(unittest.TestCase):
         orch = (Path(self.launch_agy(run_id="hragyo")["run_dir"]) / "orchestrator.md").read_text()
         self.assertIn("`run wait` always does", orch)
         self.assertNotIn("keeps `.git` read-only", orch)
+
+    def test_hints_quote_runner_path_only_when_needed(self):
+        safe = self.do_launch()
+        self.assertEqual(safe["hints"]["status"], f"{self.runner} status latest")
+
+        spaced = self.root / "my plugin" / "herdr-review"
+        spaced.parent.mkdir()
+        spaced.write_text("#!/bin/sh\nexit 0\n")
+        res = launch(LaunchOptions(), self.cfg, FakeHerdr(), ENV, self.repo, spaced, which=which_ok, run_id="hrsp01")
+        self.assertEqual(res["hints"]["status"], f"'{spaced}' status latest")
 
 if __name__ == "__main__":
     unittest.main()

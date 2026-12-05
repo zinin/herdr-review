@@ -122,20 +122,49 @@ class SettingsTest(unittest.TestCase):
 
     def test_an_orchestrator_may_run_its_herdr_and_runner_commands_without_asking(self):
         # Seen live: auto mode asked about the orchestrator's `run finish`, with nobody to answer.
+        runner = self.home.parent / "plugin" / "herdr-review"
         user = self.home / ".gemini" / "antigravity-cli" / "settings.json"
         user.write_text(json.dumps({"permissions": {"allow": ["mcp(x/y)"], "deny": ["command(rm -rf)"]}}))
         before = user.read_text()
-        agy.prepare(self.run_dir, self.repo, self.runner, "hr-orch",
+        agy.prepare(self.run_dir, self.repo, runner, "hr-orch",
                     ["--settings", '{"permissions": {"ask": ["command(curl)"]}}'], self.home, orchestrator=True)
         perms = json.loads(agy.settings_path(self.run_dir, "hr-orch").read_text())["permissions"]
-        r = str(self.runner)
+        r = str(runner)
         self.assertEqual(perms["allow"], ["mcp(x/y)", "command(herdr agent read)", "command(herdr agent send-keys)",
-                                          "command(herdr agent prompt)", f'command("{r}" run)',
-                                          f'command("{r}" status)', f"command({r} run)", f"command({r} status)"])
+                                          "command(herdr agent prompt)", f"command({r} run)", f"command({r} status)"])
+        self.assertFalse(any('command("' in rule for rule in perms["allow"]))
         self.assertNotIn("command(herdr agent)", perms["allow"])     # agy matches by word prefix: `herdr agent start` too
         self.assertEqual((perms["ask"], perms["deny"]), (["command(curl)"], ["command(rm -rf)"]))
         self.assertNotIn("exclusive", json.dumps(perms))      # it would allow any command
         self.assertEqual(user.read_text(), before)
+
+    def test_runner_paths_with_spaces_or_metacharacters_omit_broken_prefix_rules(self):
+        for bad in (self.runner, "/opt/a)b/herdr-review", "/opt/$x/herdr-review", ""):
+            with self.subTest(runner=str(bad)):
+                self.assertEqual(
+                    agy.orchestrator_rules(bad),
+                    ["command(herdr agent read)", "command(herdr agent send-keys)", "command(herdr agent prompt)"],
+                )
+                self.assertEqual(agy.delegate_rules(bad), [])
+        # When delegate_rules returns [], prepare leaves base permissions untouched.
+        agy.prepare(
+            self.run_dir, self.repo, self.runner, "hr-del-space",
+            ["--settings", '{"permissions": {"allow": ["command(git)"]}}'],
+            self.home, orchestrator=False, extra_allow=agy.delegate_rules(self.runner),
+        )
+        perms = json.loads(agy.settings_path(self.run_dir, "hr-del-space").read_text())["permissions"]
+        self.assertEqual(perms, {"allow": ["command(git)"]})
+
+    def test_runner_paths_starting_with_regex_prefix_omit_prefix_rules(self):
+        for bad in ("regex:herdr-review", "REGEX:herdr-review"):
+            with self.subTest(runner=bad):
+                rules = agy.orchestrator_rules(bad)
+                self.assertEqual(
+                    rules,
+                    ["command(herdr agent read)", "command(herdr agent send-keys)", "command(herdr agent prompt)"],
+                )
+                self.assertFalse(any("regex:" in rule.lower() for rule in rules))
+                self.assertEqual(agy.delegate_rules(bad), [])
 
     def test_every_herdr_agent_command_of_the_orchestrators_prompts_is_allowed(self):
         # a subcommand a prompt names and no rule allows would leave the orchestrator asking with nobody to answer
@@ -155,25 +184,23 @@ class SettingsTest(unittest.TestCase):
 
     def test_delegate_rules_and_extra_allow_merge_permissions_without_orchestrator(self):
         rules = agy.delegate_rules("/opt/hr/bin/herdr-review")
-        self.assertIn('command("/opt/hr/bin/herdr-review" run finish)', rules)
-        self.assertIn('command("/opt/hr/bin/herdr-review" run fail)', rules)
-        self.assertIn('command("/opt/hr/bin/herdr-review" run notify)', rules)
-        self.assertIn('command("/opt/hr/bin/herdr-review" run phase)', rules)
-        self.assertIn("command(/opt/hr/bin/herdr-review run finish)", rules)
-        self.assertIn("command(/opt/hr/bin/herdr-review run fail)", rules)
-        self.assertIn("command(/opt/hr/bin/herdr-review run notify)", rules)
-        self.assertIn("command(/opt/hr/bin/herdr-review run phase)", rules)
-        self.assertEqual(len(rules), 8)
+        self.assertEqual(rules, [
+            "command(/opt/hr/bin/herdr-review run finish)",
+            "command(/opt/hr/bin/herdr-review run fail)",
+            "command(/opt/hr/bin/herdr-review run notify)",
+            "command(/opt/hr/bin/herdr-review run phase)",
+        ])
         self.assertTrue(all("exclusive" not in r for r in rules))
 
+        runner = self.home.parent / "plugin" / "herdr-review"
         user = self.home / ".gemini" / "antigravity-cli" / "settings.json"
         user.write_text(json.dumps({"permissions": {"allow": ["mcp(x/y)"], "deny": ["command(rm -rf)"]}}))
         before = user.read_text()
-        runner_rules = agy.delegate_rules(self.runner)
+        runner_rules = agy.delegate_rules(runner)
         agy.prepare(
             self.run_dir,
             self.repo,
-            self.runner,
+            runner,
             "hr-del",
             ["--settings", '{"permissions": {"allow": ["command(git)"], "ask": ["command(curl)"]}}'],
             self.home,
