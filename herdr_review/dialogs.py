@@ -3,7 +3,7 @@ Codex's startup update and grok's background work."""
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 # Claude Code asks at startup to approve the servers of a project's .mcp.json, and saves every answer —
 # Esc included — into .claude/settings.local.json of that repository. kinds.claude_session_settings, given
@@ -34,7 +34,7 @@ ADD_DIR_REFUSAL = (
 # a dialog the runner never answers (REFUSALS), so none is sent.
 MCP_UNCHECKED = (
     "herdr could not read the screen to check for a dialog that is never answered (Claude Code's MCP approval or "
-    "its dialog for a directory passed with --add-dir, agy's trust); no prompt was sent"
+    "its dialog for a directory passed with --add-dir, agy's trust or login screen); no prompt was sent"
 )
 # agy: "Do you trust the contents of this project?" — the run's session settings trust the repository (agy.py), so
 # the dialog means they did not apply. agy saves the answer into the user's settings.json: the runner never gives it.
@@ -44,8 +44,28 @@ AGY_TRUST_REFUSAL = (
     "since agy saves the answer into ~/.gemini/antigravity-cli/settings.json. Check the agy version, or trust the "
     "folder once by hand (run agy there)."
 )
+# agy: not signed in — shows a login-method picker ("Welcome to the Antigravity CLI. You are currently not signed in."
+# over "Select login method: > 1. Google OAuth") or the OAuth code prompt ("Open the URL below in your browser: …
+# After authenticating, copy the code displayed in the browser and paste it below: authorization code..."). herdr
+# reports the pane idle, so typing a prompt selects Google OAuth and then pastes into the auth-code input.
+AGY_LOGIN = re.compile(
+    r"welcome to the antigravity cli\.\s*you are currently not signed in"
+    r"|select login method:.*google oauth"
+    r"|after authenticating,\s*copy the code displayed in the browser"
+    r"|open the url below in your browser:.*authorization code\.\.\.",
+    re.IGNORECASE,
+)
+AGY_LOGIN_REFUSAL = (
+    "agy is not signed in and shows its login screen; herdr-review never answers login prompts. "
+    "Sign in once by hand (run `agy` in a terminal) and retry."
+)
 # The dialogs the runner recognises and never answers.
-REFUSALS = {"claude-mcp": MCP_REFUSAL, "claude-add-dir": ADD_DIR_REFUSAL, "agy-trust": AGY_TRUST_REFUSAL}
+REFUSALS = {
+    "claude-mcp": MCP_REFUSAL,
+    "claude-add-dir": ADD_DIR_REFUSAL,
+    "agy-trust": AGY_TRUST_REFUSAL,
+    "agy-login": AGY_LOGIN_REFUSAL,
+}
 # Claude Code: "❯ No, exit" / "Yes, I trust this folder" — the cursor starts on "No, exit".
 CLAUDE_CURSOR = "❯"
 CLAUDE_TRUST = re.compile(r"yes,\s*i trust", re.IGNORECASE)
@@ -89,6 +109,7 @@ class DialogOutcome:
     codex_update: bool = False
     codex_updating: bool = False
     codex_ready: bool = False
+    screen: str | None = field(default=None, compare=False, repr=False)
 
 
 def _cursor_keys(screen: str, cursor: str, yes: re.Pattern, no: re.Pattern, back: str) -> tuple[str, ...] | None:
@@ -148,24 +169,49 @@ def grok_background(screen: str) -> str | None:
     return None
 
 
-def recognize(screen: str) -> tuple[str, tuple[str, ...] | None] | None:
+def _content_lines(screen: str) -> set[str]:
+    """Normalized non-empty content lines of <screen>: ANSI escapes and box-drawing removed, whitespace collapsed."""
+    lines: set[str] = set()
+    for raw in screen.splitlines():
+        line = WHITESPACE.sub(" ", BOX_DRAWING.sub("", ANSI_ESCAPE.sub("", raw))).strip()
+        if line:
+            lines.add(line)
+    return lines
+
+
+def screen_changed_materially(before: str, after: str) -> bool:
+    """Whether <after> changed materially from <before> (e.g., menu/wizard navigation, an unknown modal, or a cleared
+    screen) rather than a minor status/mode line update on an idle startup screen."""
+    before_lines = _content_lines(before)
+    if not before_lines:
+        return False
+    after_lines = _content_lines(after)
+    return len(before_lines & after_lines) < len(before_lines) / 2 or len(after_lines - before_lines) >= 3
+
+
+def recognize(screen: str, *, kind: str | None = None) -> tuple[str, tuple[str, ...] | None] | None:
     """(dialog, keys) for a known startup dialog, None for any other screen. The keys are None for the
     dialogs the runner never answers (REFUSALS) and for a known dialog whose cursor layout it does not know.
 
-    The phrases are searched in the flattened screen, so a phrase a narrow pane wraps is still found; the
-    cursor is read from the raw lines, and a cursor line the wrap left without its option's words gets no key."""
+    When <kind> is given, only that CLI's dialogs are checked. The phrases are searched in the flattened screen, so
+    a phrase a narrow pane wraps is still found; the cursor is read from the raw lines, and a cursor line the wrap
+    left without its option's words gets no key."""
     flat = _flat(screen)
-    if MCP_DIALOG.search(flat):
-        return "claude-mcp", None
-    if ADD_DIR_DIALOG.search(flat):
-        return "claude-add-dir", None
-    if AGY_TRUST.search(flat):      # before Claude Code's: agy's dialog says "Yes, I trust this folder" too
-        return "agy-trust", None
-    if CLAUDE_TRUST.search(flat):
+    if kind in (None, "claude"):
+        if MCP_DIALOG.search(flat):
+            return "claude-mcp", None
+        if ADD_DIR_DIALOG.search(flat):
+            return "claude-add-dir", None
+    if kind in (None, "agy"):
+        if AGY_TRUST.search(flat):      # before Claude Code's: agy's dialog says "Yes, I trust this folder" too
+            return "agy-trust", None
+        if AGY_LOGIN.search(flat):
+            return "agy-login", None
+    if kind in (None, "claude") and CLAUDE_TRUST.search(flat):
         return "claude-trust", _cursor_keys(screen, CLAUDE_CURSOR, CLAUDE_TRUST, CLAUDE_NO, "down")
-    if CODEX_TRUST.search(flat):
+    if kind in (None, "codex") and CODEX_TRUST.search(flat):
         return "codex-trust", _cursor_keys(screen, CODEX_CURSOR, CODEX_TRUST, CODEX_NO, "up")
-    if GROK_TRUST.search(flat):
+    if kind in (None, "grok") and GROK_TRUST.search(flat):
         return "grok-trust", ("y",)
     return None
 
@@ -175,7 +221,7 @@ def _screen(herdr, name: str) -> str | None:
     return herdr.agent_read(name, source="visible", lines=SCREEN_LINES)
 
 
-def mcp_check(herdr, name: str) -> DialogOutcome:
+def mcp_check(herdr, name: str, *, kind: str | None = None) -> DialogOutcome:
     """Look for a dialog the runner never answers (REFUSALS) on <name>'s screen once `agent start` succeeded:
     resolved when the screen was read without one, refused with its reason when one is there. A failed read is
     tried once more; when that one fails too, nothing was checked: neither resolved nor refused.
@@ -188,14 +234,15 @@ def mcp_check(herdr, name: str) -> DialogOutcome:
         screen = _screen(herdr, name)
     if screen is None:
         return DialogOutcome(resolved=False)
-    found = recognize(screen)
+    found = recognize(screen, kind=kind)
     if found is not None and found[0] in REFUSALS:
-        return DialogOutcome(resolved=False, refusal=REFUSALS[found[0]])
+        return DialogOutcome(resolved=False, refusal=REFUSALS[found[0]], screen=screen)
     return DialogOutcome(resolved=True, codex_update=codex_update_started(screen),
-                         codex_updating=codex_update_running(screen), codex_ready=codex_session_ready(screen))
+                         codex_updating=codex_update_running(screen), codex_ready=codex_session_ready(screen),
+                         screen=screen)
 
 
-def _settle(herdr, name: str) -> tuple[tuple[str, tuple[str, ...] | None] | None, bool, str | None]:
+def _settle(herdr, name: str, *, kind: str | None = None) -> tuple[tuple[str, tuple[str, ...] | None] | None, bool, str | None]:
     """Return the dialog, whether its screen was read after an idle wait, and that screen.
 
     A wait that failed other than by timing out leaves no settled screen to look at: (None, False, None),
@@ -204,7 +251,7 @@ def _settle(herdr, name: str) -> tuple[tuple[str, tuple[str, ...] | None] | None
     if not waited.ok and waited.error_code != "timeout":
         return None, False, None
     screen = _screen(herdr, name)
-    found = recognize(screen or "")
+    found = recognize(screen or "", kind=kind)
     if found is None and not waited.ok:
         # The answered dialog is gone after a timed-out wait: the agent may only be slow to turn idle
         # (project MCP servers starting), so give it one more wait, and look again after it: herdr
@@ -213,31 +260,32 @@ def _settle(herdr, name: str) -> tuple[tuple[str, tuple[str, ...] | None] | None
         if not waited.ok and waited.error_code != "timeout":
             return None, False, None
         screen = _screen(herdr, name)
-        found = recognize(screen or "")
+        found = recognize(screen or "", kind=kind)
     return found, waited.ok and screen is not None, screen
 
 
-def resolve_startup_dialog(herdr, name: str) -> DialogOutcome:
+def resolve_startup_dialog(herdr, name: str, *, kind: str | None = None) -> DialogOutcome:
     """Answer the trust dialogs of Claude Code, Codex and Grok; refuse Claude Code's MCP approval dialog, its dialog
-    for a directory given with --add-dir, and agy's trust dialog.
+    for a directory given with --add-dir, and agy's trust and login screens.
 
     Each dialog is answered at most once: seen again on any later look, it is stale text or stuck, and a
     second key could pick "No, exit" or "Quit" or land in a live input. The agent is resolved only when
     it turned idle and the look after that read its screen and found no dialog."""
     answered: set[str] = set()
     idle = False
-    screen = _screen(herdr, name) or ""
-    found = recognize(screen)
+    screen = _screen(herdr, name)
+    found = recognize(screen or "", kind=kind)
     while found is not None:
         dialog, keys = found
         if dialog in REFUSALS:
-            return DialogOutcome(resolved=False, refusal=REFUSALS[dialog])
+            return DialogOutcome(resolved=False, refusal=REFUSALS[dialog], screen=screen)
         if dialog in answered or len(answered) == MAX_DIALOGS or not keys:
-            return DialogOutcome(resolved=False)
+            return DialogOutcome(resolved=False, screen=screen)
         if not herdr.agent_send_keys(name, *keys).ok:
-            return DialogOutcome(resolved=False)
+            return DialogOutcome(resolved=False, screen=screen)
         answered.add(dialog)
-        found, idle, screen = _settle(herdr, name)
-    screen = screen or ""
-    return DialogOutcome(resolved=idle, codex_update=codex_update_started(screen),
-                         codex_updating=codex_update_running(screen), codex_ready=codex_session_ready(screen))
+        found, idle, screen = _settle(herdr, name, kind=kind)
+    text = screen or ""
+    return DialogOutcome(resolved=idle, codex_update=codex_update_started(text),
+                         codex_updating=codex_update_running(text), codex_ready=codex_session_ready(text),
+                         screen=screen)
