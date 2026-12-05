@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from herdr_review.config import parse_config
+from herdr_review.dialogs import AGY_LOGIN_REFUSAL
 from herdr_review.gitutil import GitError
 from herdr_review.kinds import OPENCODE_CONFIG_NAME, opencode_config
 from herdr_review.launch import LaunchOptions, launch
@@ -35,6 +36,7 @@ from herdr_review.session import (
 )
 from herdr_review.status import RunStatus
 from tests.unit.fakeherdr import FakeHerdr
+from tests.unit.test_dialogs import AGY_LOGIN_METHOD, AGY_LOGIN_OAUTH, MCP_MANY
 
 CODEX_UPDATE_MENU = "Update available · 0.159.2 → 0.160.0\n› 1. Update now (runs installer)\n"
 CODEX_UPDATING = "Updating Codex via `installer`...\n==> Downloading Codex CLI\n"
@@ -433,6 +435,124 @@ class SessionTest(unittest.TestCase):
         self.assertEqual((tab_id, pane_id), ("w1:t2", "w1:p2"))
         self.assertEqual(len(herdr_clean.calls_named("agent_prompt")), 2)
         self.assertEqual(json.loads((clean_dir / "status.json").read_text(encoding="utf-8"))["phase"], "starting")
+
+    def test_start_single_tab_agent_refuses_agy_login_screens_without_prompting(self):
+        cases = (
+            ("mcp_check login method", False, AGY_LOGIN_METHOD),
+            ("mcp_check oauth", False, AGY_LOGIN_OAUTH),
+            ("agent_not_ready login method", True, AGY_LOGIN_METHOD),
+            ("agent_not_ready oauth", True, AGY_LOGIN_OAUTH),
+        )
+        for idx, (label, not_ready, screen) in enumerate(cases):
+            with self.subTest(case=label):
+                run_dir = self.root / f"agy-login-{idx}"
+                run_dir.mkdir(mode=0o700)
+                status = RunStatus.create(run_dir, run_id="dl0001", repo=str(self.root))
+                herdr = FakeHerdr()
+                agent_name = "dl0001-agy"
+                if not_ready:
+                    herdr.start_errors[agent_name] = ("agent_not_ready", "blocked during startup")
+                herdr.screens[agent_name] = screen
+                spec = {"name": agent_name, "profile": "agy", "kind": "agy", "args": [], "env_keys": []}
+
+                with self.assertRaises(SessionError) as ctx:
+                    start_single_tab_agent(
+                        herdr=herdr,
+                        status=status,
+                        run_dir=run_dir,
+                        workspace_id="w1",
+                        workdir=self.root,
+                        spec=spec,
+                        tab_label="dl-dl0001: agy",
+                        env={},
+                        prompt_text="Read handoff.md",
+                        role_label="delegate",
+                        log=lambda _: None,
+                        status_record_cb=lambda t, p: None,
+                    )
+
+                msg = str(ctx.exception)
+                self.assertIn(AGY_LOGIN_REFUSAL, msg)
+                self.assertIn("w1:t2", msg)
+                self.assertEqual(herdr.calls_named("agent_prompt"), [])
+                self.assertEqual(herdr.calls_named("agent_send_keys"), [])
+                self.assertEqual(herdr.calls_named("tab_close"), [])
+                disk = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+                self.assertEqual(disk["phase"], "aborted")
+
+    def test_start_single_tab_agent_aborts_retry_when_screen_changes_materially(self):
+        # 1) agy-login Screen #2 appearing after stall -> refused via again.refusal
+        run_dir = self.root / "retry-agy-oauth"
+        run_dir.mkdir(mode=0o700)
+        status = RunStatus.create(run_dir, run_id="dl0001", repo=str(self.root))
+        herdr = FakeHerdr()
+        herdr.reads["dl0001-agy"] = ["idle\n", AGY_LOGIN_OAUTH]
+        herdr.prompt_errors["dl0001-agy"] = ("agent_prompt_stalled", "no activity")
+        spec = {"name": "dl0001-agy", "profile": "agy", "kind": "agy", "args": [], "env_keys": []}
+        with self.assertRaises(SessionError) as ctx:
+            start_single_tab_agent(
+                herdr=herdr, status=status, run_dir=run_dir, workspace_id="w1", workdir=self.root,
+                spec=spec, tab_label="dl-dl0001: agy", env={}, prompt_text="Read handoff.md",
+                role_label="delegate", log=lambda _: None, status_record_cb=lambda t, p: None,
+            )
+        self.assertIn(AGY_LOGIN_REFUSAL, str(ctx.exception))
+        self.assertEqual(len(herdr.calls_named("agent_prompt")), 1)
+        self.assertEqual(json.loads((run_dir / "status.json").read_text(encoding="utf-8"))["phase"], "aborted")
+
+        # 2) Unknown wizard transition after stall -> aborted without second prompt
+        wizard_dir = self.root / "retry-wizard"
+        wizard_dir.mkdir(mode=0o700)
+        wizard_status = RunStatus.create(wizard_dir, run_id="dl0002", repo=str(self.root))
+        herdr_w = FakeHerdr()
+        herdr_w.reads["dl0002-agy"] = ["Step 1\n> Option A\nOption B\n", "Enter token:\ntoken...\n"]
+        herdr_w.prompt_errors["dl0002-agy"] = ("agent_prompt_stalled", "no activity")
+        spec_w = {"name": "dl0002-agy", "profile": "agy", "kind": "agy", "args": [], "env_keys": []}
+        with self.assertRaises(SessionError) as ctx:
+            start_single_tab_agent(
+                herdr=herdr_w, status=wizard_status, run_dir=wizard_dir, workspace_id="w1", workdir=self.root,
+                spec=spec_w, tab_label="dl-dl0002: agy", env={}, prompt_text="Read handoff.md",
+                role_label="delegate", log=lambda _: None, status_record_cb=lambda t, p: None,
+            )
+        self.assertIn("screen changed unexpectedly", str(ctx.exception))
+        self.assertIn("no second prompt was sent", str(ctx.exception))
+        self.assertEqual(len(herdr_w.calls_named("agent_prompt")), 1)
+        self.assertEqual(json.loads((wizard_dir / "status.json").read_text(encoding="utf-8"))["phase"], "aborted")
+
+        # 3) Healthy agy async 2-line Auto mode update after stall -> retries once and succeeds
+        ok_dir = self.root / "retry-agy-auto-update"
+        ok_dir.mkdir(mode=0o700)
+        ok_status = RunStatus.create(ok_dir, run_id="dl0003", repo=str(self.root))
+        herdr_ok = FakeHerdr()
+        before = "Antigravity CLI 1.5.25\nuser@example.com · Pro\n/repo\n>\nbranch | model | 100%\n"
+        after = "Antigravity CLI 1.5.25\nuser@example.com · Pro\n/repo\n> Auto mode: on\nbranch | model | • auto | 100%\n"
+        herdr_ok.reads["dl0003-agy"] = [before, after]
+        herdr_ok.prompt_errors["dl0003-agy"] = ("agent_prompt_stalled", "no activity")
+        spec_ok = {"name": "dl0003-agy", "profile": "agy", "kind": "agy", "args": [], "env_keys": []}
+        tab_id, pane_id = start_single_tab_agent(
+            herdr=herdr_ok, status=ok_status, run_dir=ok_dir, workspace_id="w1", workdir=self.root,
+            spec=spec_ok, tab_label="dl-dl0003: agy", env={}, prompt_text="Read handoff.md",
+            role_label="delegate", log=lambda _: None, status_record_cb=lambda t, p: None,
+        )
+        self.assertEqual((tab_id, pane_id), ("w1:t2", "w1:p2"))
+        self.assertEqual(len(herdr_ok.calls_named("agent_prompt")), 2)
+
+    def test_start_single_tab_agent_scopes_dialogs_by_agent_kind(self):
+        for idx, (kind, screen) in enumerate((("codex", MCP_MANY), ("claude", AGY_LOGIN_METHOD))):
+            with self.subTest(kind=kind):
+                run_dir = self.root / f"scope-kind-{idx}"
+                run_dir.mkdir(mode=0o700)
+                status = RunStatus.create(run_dir, run_id=f"dl000{idx}", repo=str(self.root))
+                herdr = FakeHerdr()
+                name = f"dl000{idx}-{kind}"
+                herdr.screens[name] = screen
+                spec = {"name": name, "profile": kind, "kind": kind, "args": [], "env_keys": []}
+                tab_id, pane_id = start_single_tab_agent(
+                    herdr=herdr, status=status, run_dir=run_dir, workspace_id="w1", workdir=self.root,
+                    spec=spec, tab_label=f"dl: {kind}", env={}, prompt_text="Read handoff.md",
+                    role_label="delegate", log=lambda _: None, status_record_cb=lambda t, p: None,
+                )
+                self.assertEqual((tab_id, pane_id), ("w1:t2", "w1:p2"))
+                self.assertEqual(len(herdr.calls_named("agent_prompt")), 1)
 
     def test_check_herdr_env_validates_env_server_and_runner(self):
         herdr = FakeHerdr()

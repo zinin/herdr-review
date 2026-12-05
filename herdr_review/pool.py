@@ -657,9 +657,9 @@ class AgentPool:
             # herdr 0.9.0 takes Claude Code's MCP dialog with several servers for an idle agent: look
             # before a prompt is typed into it. An agent whose screen herdr could not read is blocked-start,
             # for the orchestrator to look at.
-            outcome, blocked = mcp_check(self.herdr, name), MCP_UNCHECKED
+            outcome, blocked = mcp_check(self.herdr, name, kind=spec["kind"]), MCP_UNCHECKED
         elif r.error_code == "agent_not_ready":
-            outcome, blocked = resolve_startup_dialog(self.herdr, name), r.message
+            outcome, blocked = resolve_startup_dialog(self.herdr, name, kind=spec["kind"]), r.message
             if outcome.resolved:
                 self.log(f"{name}: startup dialog resolved automatically")
         else:

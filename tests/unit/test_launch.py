@@ -8,12 +8,12 @@ from pathlib import Path
 from unittest import mock
 
 from herdr_review.config import parse_config
-from herdr_review.dialogs import ADD_DIR_REFUSAL, MCP_REFUSAL, MCP_UNCHECKED
+from herdr_review.dialogs import ADD_DIR_REFUSAL, AGY_LOGIN_REFUSAL, MCP_REFUSAL, MCP_UNCHECKED
 from herdr_review.kinds import opencode_config
 from herdr_review.herdr import Herdr
 from herdr_review.launch import LaunchError, LaunchOptions, _unfinished_runs, launch, new_run_id, project_slug, resolve_selection
 from tests.unit.fakeherdr import FakeHerdr
-from tests.unit.test_dialogs import CLAUDE_ADD_DIR, CLAUDE_IDLE, MCP_MANY, MCP_ONE
+from tests.unit.test_dialogs import AGY_LOGIN_METHOD, CLAUDE_ADD_DIR, CLAUDE_IDLE, MCP_MANY, MCP_ONE
 from tests.unit.test_gitutil import write_bytes_name
 
 RAW = {
@@ -811,6 +811,17 @@ class LaunchTest(unittest.TestCase):
         # the failed launch aborted the run: answering the dialog does not revive it
         self.assertRegex(str(ctx.exception), r"Check the tab, close it with `herdr-review close [^`]+`, then launch again\.")
         self.assertNotIn("Answer it there", str(ctx.exception))
+
+    def test_an_agy_orchestrator_on_a_login_screen_aborts_without_a_prompt(self):
+        self.use_agy(reviewers=("codex",), orchestrator="agy-orch", fixer="codex")
+        self.herdr.screens["hrtest-orch"] = AGY_LOGIN_METHOD
+        with self.assertRaises(LaunchError) as ctx:
+            self.launch_agy()
+        self.assertIn(AGY_LOGIN_REFUSAL, str(ctx.exception))
+        self.assertEqual(self.herdr.calls_named("agent_prompt"), [])
+        self.assertEqual(self.herdr.calls_named("agent_send_keys"), [])
+        run_dir = next((self.root / "runs").glob("*/*-hrtest"))
+        self.assertEqual(json.loads((run_dir / "status.json").read_text())["phase"], "aborted")
 
     def test_a_confirmation_after_a_stalled_prompt_stops_the_retry(self):
         self.use_agy(reviewers=("codex",), orchestrator="agy-orch", fixer="codex")
