@@ -88,7 +88,8 @@ Read all run artifacts strictly through `<runner> report --run "<run_dir>"` — 
 - **In `commits` scope, for a legacy run whose `scope` is `null`, and in any scope whenever `commits` is non-empty:**
   - `scope: null` means a run launched before the `scope` field existed (plugin 0.2.0) or whose `run.json` is unreadable: say so in the audit. Such runs reviewed the live working tree and their fixer committed its fixes, so apply both this branch (with `<start_ref>` = `merge_base`, as already defined when `head` is null) and the working-tree branch below.
   - In `worktree` scope with a non-empty `commits`: the fixer commits nothing in this scope, so report every such hash as a commit made during the run that git cannot attribute (the user's own, or the fixer breaking the scope rule), and flag one that `report` / `fix-reports` attribute to the fixer as a scope violation.
-  - Audit only the commit hashes listed in `commits`:
+  - `commits` holds the full `<start_ref>..HEAD` commit range recorded by `run finish` (unless the branch was switched or rewritten), so it can include commits the user made while the review was running. Cross-check each hash in `commits` against the individual `fix-reports` (matching by hash prefix, since `commits` stores abbreviated hashes) before attributing or counting it as a fixer commit; classify any remaining hash in `commits` that no fixer report names as «другие коммиты за время прогона (не фиксер)» — never count it as a fixer commit and never flag it as a fixer `uncommitted_paths` violation.
+  - Inspect each hash listed in `commits`:
 
 ```bash
 git -C "<repo>" -c core.quotePath=false show --no-color --no-show-signature --name-status <hash>
@@ -109,7 +110,7 @@ git -C "<repo>" log --oneline --first-parent --no-color --no-show-signature <sta
 ```
 
     Any commit in that range **not** in `commits` must be listed separately as «после прогона (не фиксер)» — never attributed to the fixer.
-  - Check that no commit in `commits` touched any path in `uncommitted_paths` (an entry ending in `/` is an untracked directory and covers every path under it), alongside checking `drift` and `drift_status`.
+  - Check that no fixer-attributed commit touched any path in `uncommitted_paths` (an entry ending in `/` is an untracked directory and covers every path under it), alongside checking `drift` and `drift_status`. For other commits in `commits` not named in `fix-reports`, note any overlap with `uncommitted_paths` neutrally as likely user commits rather than a fixer violation.
 
 - **In `worktree` scope, for a legacy run whose `scope` is `null`, or whenever `report` / `fix-reports` note `applied, not committed` / «применено, не закоммичено»:**
   - Start with `status --short` and `diff HEAD --stat` (using `HEAD` so staged hunks are included), then inspect `diff HEAD` only for the paths named in `issues` / `fix-tasks` / `fix-reports`:
@@ -141,11 +142,11 @@ Do not parrot `report.md`. Compare every notable orchestrator and fixer action a
 
 Structure the reply in Russian:
 
-1. **Итог и вкладки:** `run_id`, ветка, объём (`commits` / `worktree` / без `scope` — прогон старше этого поля), количество коммитов фиксера (отдельно — коммиты «после прогона (не фиксер)», если есть) и/или незакоммиченных правок (с оговоркой про невозможность чистого разделения в `worktree`/незакоммиченном режиме), статус закрытия вкладок herdr (`closed`, `already_closed`, `left_open`, `exclusive_stopped`, `exclusive_stopped_while_closing`, оставлены открытыми по просьбе, уже закрыты в `closed_at`, или ошибка `close` дословно).
+1. **Итог и вкладки:** `run_id`, ветка, объём (`commits` / `worktree` / без `scope` — прогон старше этого поля), количество коммитов фиксера (подтверждённых по `fix-reports`; отдельно — «другие коммиты за время прогона (не фиксер)» и «после прогона (не фиксер)», если есть) и/или незакоммиченных правок (с оговоркой про невозможность чистого разделения в `worktree`/незакоммиченном режиме), статус закрытия вкладок herdr (`closed`, `already_closed`, `left_open`, `exclusive_stopped`, `exclusive_stopped_while_closing`, оставлены открытыми по просьбе, уже закрыты в `closed_at`, или ошибка `close` дословно).
 2. **Оценка действий оркестратора и фиксера:**
    - Коротко: что исправлено по делу (без дословного переписывания таблицы `report.md`).
    - **Расхождения с контекстом этой сессии и сомнительные решения:** решения в AUTO или DISPUTED (особенно при `autodecide`), идущие вразрез с тем, что здесь задумывалось/договаривалось, меняющие контракт/архитектуру/границы задачи, делающие лишний рефакторинг или расходящиеся между `decisions.md` и `fix-tasks` / реальным diff; подозрительные `DISMISSED` (где ревьюер мог быть прав).
-   - **Хвосты и предупреждения:** пункты «под вопросом», отложенные по «стоп», неразобранные пункты, `skipped` или «применено, не закоммичено», упавшие ревьюеры (`failed`/`gone`), `drift`, `exclusive_stopped`, отсутствующий `decisions.md` при `decisions_expected: true` и наличии спорных пунктов, любые пересечения коммитов с `uncommitted_paths`.
+   - **Хвосты и предупреждения:** пункты «под вопросом», отложенные по «стоп», неразобранные пункты, `skipped` или «применено, не закоммичено», упавшие ревьюеры (`failed`/`gone`), `drift`, `exclusive_stopped`, отсутствующий `decisions.md` при `decisions_expected: true` и наличии спорных пунктов, любые пересечения коммитов фиксера с `uncommitted_paths`.
 3. **Вопросы пользователю (если есть):** конкретные, сфокусированные вопросы по каждому пункту, который стоит подтвердить, откатить или переделать — с короткой рекомендацией. Если всё чисто и полностью согласуется с контекстом сессии, сказать об этом прямо.
 
 **Hard rule:** Never edit files, revert commits, or make commits during `/herdr-review:done` — wait for the user's explicit decision.
