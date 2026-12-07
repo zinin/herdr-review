@@ -257,10 +257,11 @@ class SkillAgyContractTest(unittest.TestCase):
         # Phase & close safety guards.
         self.assertIn("finished", text)
         self.assertIn("aborted", text)
-        self.assertRegex(text, r"(?i)starting.*reviewing.*aggregating.*fixing.*disputed")
-        self.assertIn("closed_at", text)
-        self.assertIn("no-close", text)
-        self.assertIn("keep-open", text)
+        self.assertRegex(text, r"(?i)starting.*reviewing.*aggregating.*fixing.*disputed.*do\s+not\s+call\s+`?close`?")
+        self.assertRegex(text, r'(?i)aborted.*do\s+not\s+call\s+`?close`?.*<runner> close --run "<run_dir>"')
+        self.assertNotIn("--run <run_dir>", text)
+        self.assertRegex(text, r"(?i)closed_at.*skip\s+`?close`?")
+        self.assertRegex(text, r"(?i)no-close.*keep-open.*skip\s+`?close`?")
         self.assertRegex(text, r"(?i)never\s+pass\s+`?--force`?|never\s+use\s+`?--force`?")
         # Post-run-finish notification race handling.
         self.assertIn("finished_at", text)
