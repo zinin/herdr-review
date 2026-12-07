@@ -376,6 +376,28 @@ class DocsAgyContractTest(unittest.TestCase):
         self.assertRegex(smoke, r"(?i)superpowers")
         self.assertRegex(smoke, r"(?i)preserved|stays open|остаётся открыт|не закрывается")
 
+    def test_readme_and_smoke_cover_done_and_report(self):
+        readme = (PACKAGE_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("five [Agent Skills]", readme)
+        self.assertIn("/herdr-review:done", readme)
+        self.assertIn("skills/done", readme)
+        self.assertIn("~/.agents/skills/herdr-review-done", readme)
+        self.assertIn("herdr-review report", readme)
+        self.assertIn("--artifact", readme)
+        self.assertIn("--review", readme)
+        self.assertIn("decisions.md", readme)
+
+        smoke = (PACKAGE_ROOT / "tests" / "SMOKE.md").read_text(encoding="utf-8")
+        self.assertRegex(smoke, r"(?m)^20\.")
+        m = re.search(r"(?ms)^20\.\s*(.*?)(?=^\d+\.|\Z)", smoke)
+        self.assertIsNotNone(m, "SMOKE.md must have item 20.")
+        item20 = m.group(1)
+        self.assertIn("/herdr-review:done", item20)
+        self.assertIn("herdr-review report", item20)
+        self.assertIn("decisions.md", item20)
+        self.assertRegex(item20, r"(?i)in-progress.*(?:refus|not close|leaves? tabs? open)")
+        self.assertRegex(item20, r"(?i)aborted.*(?:refus|not close|leaves? tabs? open)")
+
 
 if __name__ == "__main__":
     unittest.main()
