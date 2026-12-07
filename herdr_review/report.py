@@ -80,6 +80,8 @@ def _safe_subdir(run_root: Path, *parts: str) -> Path | None:
     except (FileNotFoundError, NotADirectoryError, RuntimeError):
         return None
     except OSError as e:
+        if e.errno == errno.ELOOP:
+            return None
         raise RunnerError(f"cannot resolve {cur}: {e}") from e
     if not resolved.is_relative_to(root):
         return None
@@ -133,6 +135,8 @@ def _read_run_file(run_root: Path, *parts: str) -> tuple[str, bool] | None:
     except (FileNotFoundError, NotADirectoryError, RuntimeError):
         return None
     except OSError as e:
+        if e.errno == errno.ELOOP:
+            return None
         raise RunnerError(f"cannot resolve {candidate}: {e}") from e
     if not resolved.is_relative_to(root):
         return None
@@ -476,12 +480,13 @@ def read_reviews(
     ordered = list(dict.fromkeys(profiles))
     if not ordered:
         raise RunnerError("at least one reviewer profile is required")
+    for profile in ordered:
+        if not isinstance(profile, str) or not _is_safe_part(profile):
+            raise RunnerError(f"invalid reviewer profile name {profile!r}")
 
     meta_by_profile = _reviewer_meta(status)
     reviews_out: dict[str, dict] = {}
     for profile in ordered:
-        if not isinstance(profile, str) or not _is_safe_part(profile):
-            raise RunnerError(f"invalid reviewer profile name {profile!r}")
         filename = f"{profile}.md"
         res = _read_run_file(run_root, "reviews", filename)
         if res is None:

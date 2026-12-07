@@ -1,15 +1,19 @@
 import copy
+import errno
 import json
 import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from herdr_review.pool import RunnerError
 from herdr_review.report import (
     MAX_ARTIFACT_BYTES,
     TRUNCATION_MARKER,
     _decode_bounded,
+    _read_run_file,
+    _safe_subdir,
     build_report_index,
     format_artifact_text,
     format_default_text,
@@ -515,6 +519,14 @@ class ReportEngineTest(unittest.TestCase):
             with self.assertRaises(RunnerError):
                 read_reviews(run_dir, st, run_json, [])
 
+            # Validate all profiles up front before touching disk (even when an earlier profile is missing or exists)
+            for bad_batch in (["missing", "../evil"], ["codex", "../evil"]):
+                with mock.patch("herdr_review.report._read_run_file", wraps=_read_run_file) as read_mock:
+                    with self.assertRaises(RunnerError) as ctx:
+                        read_reviews(run_dir, st, run_json, bad_batch)
+                    self.assertIn("invalid reviewer profile name", str(ctx.exception))
+                    read_mock.assert_not_called()
+
     def test_symlink_rejection_leaf_and_directories(self):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
@@ -586,6 +598,21 @@ class ReportEngineTest(unittest.TestCase):
                         read_artifact(run2, st2, None, "report")
                 finally:
                     unreadable.chmod(0o600)
+
+            # ELOOP from Path.resolve(strict=True) (Python 3.10+ symlink loop) returns None cleanly
+            (run2 / "report.md").write_text("ok\n", encoding="utf-8")
+            real_resolve = Path.resolve
+            target_sub = run2.resolve() / "reviews"
+            target_leaf = run2.resolve() / "report.md"
+
+            def fake_resolve(self_path: Path, strict: bool = False) -> Path:
+                if strict and self_path in (target_sub, target_leaf):
+                    raise OSError(errno.ELOOP, "Too many levels of symbolic links")
+                return real_resolve(self_path, strict=strict)
+
+            with mock.patch.object(Path, "resolve", fake_resolve):
+                self.assertIsNone(_safe_subdir(run2, "reviews"))
+                self.assertIsNone(_read_run_file(run2, "report.md"))
 
     def test_truncation_at_max_artifact_bytes_preserves_utf8_boundary(self):
         with tempfile.TemporaryDirectory() as td:
