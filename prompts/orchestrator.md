@@ -80,7 +80,7 @@ Counts: AUTO = A, DISPUTED = D, DISMISSED = X
 
 If A = 0 and D = 0 → go to Phase 6.
 
-Otherwise `{RUNNER} run start-fixer --run "{RUN_DIR}"`. The JSON gives the fixer's state. `blocked-start` and `failed` are handled exactly like a reviewer in Phase 2, except that a resolved fixer needs no review prompt — it simply waits for its first task. A `failed` fixer ends the fixing: record it and go to Phase 6.
+Otherwise `{RUNNER} run start-fixer --run "{RUN_DIR}"`. The JSON gives the fixer's state. `blocked-start` and `failed` are handled exactly like a reviewer in Phase 2, except that a resolved fixer needs no review prompt — it simply waits for its first task. A `failed` fixer ends the fixing (at startup or during the AUTO task): record it, if D > 0 append a stub entry (`## [Спорное j/D] #N <title>` followed by `### Итог: не разобрано — <причина>`, where `#N` is the issue number in `issues.md`) to `{RUN_DIR}/decisions.md` for each disputed issue (preserving any earlier entries), and go to Phase 6.
 
 If A > 0:
 
@@ -100,12 +100,12 @@ If A > 0:
 
 ## Phase 5 — disputed issues
 
-If D = 0 → Phase 6.
+If D = 0 → Phase 6 (do not create `{RUN_DIR}/decisions.md`).
 
-`{RUNNER} run phase disputed --run "{RUN_DIR}"`. Take the DISPUTED issues one at a time, in table order. For each one write, in this pane, a full analysis in Russian:
+`{RUNNER} run phase disputed --run "{RUN_DIR}"`. Take the DISPUTED issues one at a time, in table order. For each one write, in this pane, a full analysis in Russian (`#N` is the issue number in `issues.md`):
 
 ```
-## [Спорное i/D] <title>
+## [Спорное i/D] #N <title>
 ### Суть замечания
 …
 ### Анализ
@@ -117,15 +117,26 @@ If D = 0 → Phase 6.
 Вариант X, потому что …
 ```
 
-Rules: every variant gets pros and cons; you recommend exactly one; never list variants neutrally; never present more than one disputed issue in a message. If only one variant is genuinely adequate, say so, decide, and apply it without asking — in both modes.
+Rules: every variant gets pros and cons; you recommend exactly one; never list variants neutrally; never present more than one disputed issue in a message. If only one variant is genuinely adequate, say so, decide, append the analysis block to `{RUN_DIR}/decisions.md`, and apply it without asking — in both modes.
 
-**If autodecide is true** (see the run facts above). After the recommendation add `### Проверка решения`: the strongest argument against your recommendation and why it still holds. If it does not hold, switch the variant. If you remain unsure, mark the decision «под вопросом» with one line saying what was missing. Then apply the decision.
+**Decision log (`{RUN_DIR}/decisions.md`).** Always append to the end of `{RUN_DIR}/decisions.md`, preserving all previous entries — never overwrite earlier sections when using file-write tools. Write each disputed issue in two steps so nothing is lost if the run stops or fails mid-phase:
+- **Before waiting or applying:** immediately after presenting the analysis — before `run notify` and ending your turn in interactive mode, and before applying the decision in `autodecide` mode (including `### Проверка решения`) — append that analysis block to `{RUN_DIR}/decisions.md`.
+- **After settling:** once the issue is settled (and applied if not «не исправлять»), append `### Итог` beneath it in `{RUN_DIR}/decisions.md`:
 
-**If autodecide is false** (see the run facts above). `{RUNNER} run notify --title "herdr-review: нужен ответ" --body "<i>/<D>: <title>" --sound request --run "{RUN_DIR}"`. The analysis is the last message of your turn: end the turn and wait for the user's answer in this pane. The user answers in free text: a variant letter, a variant of their own, «не исправлять», «стоп», or «авто». On «стоп», record this and every remaining disputed issue as deferred (with your recommendation) and go to Phase 6. On «авто» (also «дальше сам», «решай сам», or the same asked in English), run `{RUNNER} run autodecide --run "{RUN_DIR}"` and continue by the autodecide branch above **starting with the issue you just asked about**: the switch is one-way and covers the rest of the run, drift included. After any other answer run `{RUNNER} run phase disputed --run "{RUN_DIR}"` (it clears the waiting marker) and apply the decision.
+```
+### Итог
+Решение: <пользователь / autodecide / единственный адекватный вариант> — <выбранный вариант / «не исправлять»>.
+Пометка «под вопросом»: <причина> (only if marked «под вопросом»)
+Правка: <fix-<n>-report.md — hash коммита | fix-<n>-report.md — применено, не закоммичено: причина | fix-<n>-report.md — не применено: причина | без правки>.
+```
+
+**If autodecide is true** (see the run facts above). After the recommendation add `### Проверка решения`: the strongest argument against your recommendation and why it still holds. If it does not hold, switch the variant. If you remain unsure, mark the decision «под вопросом» with one line saying what was missing. Append the analysis block including `### Проверка решения` to `{RUN_DIR}/decisions.md` (if this issue's analysis was already appended before an interactive `run notify` prior to switching to «авто», append only `### Проверка решения`). Then apply the decision.
+
+**If autodecide is false** (see the run facts above). First append the analysis block to `{RUN_DIR}/decisions.md`, then `{RUNNER} run notify --title "herdr-review: нужен ответ" --body "<i>/<D>: <title>" --sound request --run "{RUN_DIR}"`. The analysis is the last message of your turn: end the turn and wait for the user's answer in this pane. The user answers in free text: a variant letter, a variant of their own, «не исправлять», «стоп», or «авто». On «стоп», append `### Итог` (`Решение: отложено по «стоп» (рекомендация: Вариант X).` and `Правка: без правки.`) to the current issue in `{RUN_DIR}/decisions.md`, append a stub entry (`## [Спорное j/D] #N <title>` followed by `### Итог: отложено по «стоп» (рекомендация: Вариант X)`) for every remaining disputed issue, record this and every remaining disputed issue as deferred (with your recommendation), and go to Phase 6. On «авто» (also «дальше сам», «решай сам», or the same asked in English), run `{RUNNER} run autodecide --run "{RUN_DIR}"` and continue by the autodecide branch above **starting with the issue you just asked about**: the switch is one-way and covers the rest of the run, drift included. After any other answer run `{RUNNER} run phase disputed --run "{RUN_DIR}"` (it clears the waiting marker) and apply the decision.
 
 The same switch can arrive without a question pending — the user has a command of their own that flips the mode and then writes to you here. Trust `autodecide` from the runner’s JSON over anything you remember.
 
-**Apply a decision** («не исправлять» is only recorded):
+**Apply a decision** («не исправлять» is only recorded — append its `### Итог` with `Правка: без правки.` to `{RUN_DIR}/decisions.md` and move to the next issue):
 
 1. Write `{RUN_DIR}/fix-<i>.md` from this skeleton, filling every `<ORCHESTRATOR: …>` marker; `n` is `<i>`. "Files changed during the review" takes the paths that `drift_status` lists in the last `collect` output, one per line, or `none` when there was no drift or it lists no path. The fixer writes the commit message itself, in the repository's style, to `{RUN_DIR}/fix-<i>-commit.txt`, and its report to `{RUN_DIR}/fix-<i>-report.md`:
 
@@ -133,8 +144,8 @@ The same switch can arrive without a question pending — the user has a command
 {FIXER_DECISION_SKELETON}
 ```
 
-2. In scope `worktree`, note HEAD first, as in Phase 4. Then `{RUNNER} run prompt {FIXER_NAME} --file "{RUN_DIR}/fix-<i>.md" --run "{RUN_DIR}"`, then loop `{RUNNER} run wait --agent {FIXER_NAME} --run "{RUN_DIR}"` as in Phase 4.
-3. Check the report as in Phase 4, by the scope: in scope `commits` the commit, with the first non-empty line of its message compared to the first non-empty line of `{RUN_DIR}/fix-<i>-commit.txt`, trailing whitespace ignored, and the one prompt to commit when it is missing; in scope `worktree` only that HEAD did not move, with no prompt to commit, and when it moved, its new commits listed and recorded as in Phase 4. Note the hash, and move to the next issue.
+2. In scope `worktree`, note HEAD first, as in Phase 4. Then `{RUNNER} run prompt {FIXER_NAME} --file "{RUN_DIR}/fix-<i>.md" --run "{RUN_DIR}"`, then loop `{RUNNER} run wait --agent {FIXER_NAME} --run "{RUN_DIR}"` as in Phase 4. If the fixer fails mid-Phase 5: beneath the current issue `i` in `{RUN_DIR}/decisions.md`, append its `### Итог` preserving the chosen `Решение:` (and `Пометка «под вопросом»`, if set) with `Правка: не применено: <причина>.`, then append a stub entry (`## [Спорное j/D] #N <title>` followed by `### Итог: не разобрано — <причина>`) for every remaining untouched disputed issue (`j > i`), and go to Phase 6.
+3. Check the report as in Phase 4, by the scope: in scope `commits` the commit, with the first non-empty line of its message compared to the first non-empty line of `{RUN_DIR}/fix-<i>-commit.txt`, trailing whitespace ignored, and the one prompt to commit when it is missing; in scope `worktree` only that HEAD did not move, with no prompt to commit, and when it moved, its new commits listed and recorded as in Phase 4. Append `### Итог` (referencing `fix-<i>-report.md`) to `{RUN_DIR}/decisions.md`, note the hash, and move to the next issue.
 
 ## Phase 6 — report and finish
 
@@ -172,3 +183,4 @@ Then `{RUNNER} run finish --commits <hash1>,<hash2> --run "{RUN_DIR}"` with the 
 | Confirming a heavy command that a reviewer or the fixer runs without `{RUNNER} exclusive` | Refuse; point the agent at the wrapper. |
 | Ending the turn in autodecide mode to wait for the user | Decide, self-check, apply, continue. |
 | Skipping `run phase` / `run finish` | The tabs' labels and the notification depend on them. |
+| Skipping `{RUN_DIR}/decisions.md` in Phase 5 or overwriting earlier entries | Append each disputed analysis before waiting/applying, then append its `### Итог` (and stubs on «стоп» or fixer failure), preserving all previous entries. |

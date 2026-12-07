@@ -1,7 +1,7 @@
 {
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "herdr-review",
-  "version": "0.9.1",
+  "version": "0.10.0",
   "displayName": "Herdr Review",
   "description": "Multi-agent code review, parallel design/plan review, and superpowers plan delegation orchestrated inside herdr",
   "suggestedPrompts": [

@@ -1612,9 +1612,17 @@ class AgentPool:
                 # reported as exclusive_stopped_while_closing, beside the first one.
                 late = self._stop_queue_holder()
                 self._remove_scratch()
-        self.status.set("closed_at", now_iso())
+        # Record closed_at only when no tab failed to close; save before closing our own tab because herdr
+        # kills the caller with it, and clear closed_at again if closing our own tab fails instead.
+        prev_closed_at = self.status.data.get("closed_at")
+        wrote_closed_at = not failed
+        if wrote_closed_at:
+            self.status.set("closed_at", now_iso())
         self.status.save()
         close_these(own)
+        if wrote_closed_at and failed:
+            self.status.set("closed_at", prev_closed_at)
+            self.status.save()
         result = {"closed": closed, "already_closed": gone, "left_open": left_open, "failed": failed}
         if stopped:
             result["exclusive_stopped"] = stopped

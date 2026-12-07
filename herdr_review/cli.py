@@ -18,6 +18,14 @@ from .herdr import Herdr
 from .launch import LaunchError, LaunchOptions, launch
 from .pool import AgentPool
 from .render import RenderError
+from .report import (
+    build_report_index,
+    format_artifact_text,
+    format_default_text,
+    format_reviews_text,
+    read_artifact,
+    read_reviews,
+)
 from .runner import Runner, RunnerError
 from .scope import uncommitted_counts
 from .session import RUN_KINDS, SessionError, basename_slug, project_slug, resolve_workspace, spec_for
@@ -109,6 +117,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("run_pos", nargs="?", metavar="DIR", help="run directory or 'latest'")
     p.add_argument("--run", help="run directory or 'latest' (default: $HERDR_REVIEW_RUN, else latest)")
     p.add_argument("--kind", choices=tuple(RUN_KINDS), help="run kind when resolving latest")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("report", help="show a run's report, metadata index, or individual artifacts")
+    p.add_argument("run_pos", nargs="?", metavar="DIR", help="run directory or 'latest'")
+    p.add_argument("--run", help="run directory or 'latest' (default: $HERDR_REVIEW_RUN, else latest)")
+    p.add_argument("--kind", choices=tuple(RUN_KINDS), help="run kind when resolving latest")
+    rg = p.add_mutually_exclusive_group()
+    rg.add_argument(
+        "--artifact",
+        metavar="NAME",
+        help="artifact to print: report, issues, decisions, plan, fix-reports, fix-report:<id>, fix-tasks, fix-task:<id>",
+    )
+    rg.add_argument("--review", action="append", metavar="PROFILE", help="reviewer profile to print (repeatable)")
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("close", help="close every tab and pane of a finished run")
@@ -536,6 +557,35 @@ def cmd_status(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
     return 0
 
 
+def cmd_report(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
+    run_dir = resolve_status_run_dir(status_run_spec(args), environ, Path.cwd(), kind=args.kind)
+    try:
+        st = RunStatus.load(run_dir)
+    except StatusError as e:
+        raise RunnerError(str(e)) from e
+    run_json = _read_run_json(run_dir)
+    _run_kind_from_data(run_json)
+    if args.artifact is not None:
+        payload = read_artifact(run_dir, st, run_json, args.artifact)
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(format_artifact_text(payload), end="")
+        return 0
+    if args.review is not None:
+        payload = read_reviews(run_dir, st, run_json, args.review)
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(format_reviews_text(payload), end="")
+        return 0
+    if args.json:
+        print(json.dumps(build_report_index(run_dir, st, run_json), ensure_ascii=False, indent=2))
+        return 0
+    print(format_default_text(run_dir, st, run_json), end="")
+    return 0
+
+
 def cmd_close(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
     run_spec = status_run_spec(args)
     run_dir = resolve_status_run_dir(run_spec, environ, Path.cwd(), kind=args.kind)
@@ -651,6 +701,8 @@ def dispatch(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
         return cmd_delegate(args, environ)
     if args.cmd == "status":
         return cmd_status(args, environ)
+    if args.cmd == "report":
+        return cmd_report(args, environ)
     if args.cmd == "close":
         return cmd_close(args, environ)
     if args.cmd == "exclusive":

@@ -2,7 +2,7 @@
 
 Multi-agent code review, parallel design/plan review, and superpowers plan delegation orchestrated inside [herdr](https://herdr.dev). Every participant is a visible, interactive agent in its own herdr tab: in code review, N **reviewers** (any agent kind and model), one **orchestrator** that drives them, and one **fixer** that commits the fixes; in design review, N read-only reviewers critiquing your design, plan, or brainstorming draft while your current session triages and applies fixes directly; in delegation, one interactive tab executing an approved plan via `superpowers` while your current session stays free.
 
-The plugin is four [Agent Skills](https://agentskills.io) — `review` launches a code review, `design-review` runs a parallel design/plan review, `delegate` hands plan execution to a clean herdr tab, and `auto-decide` switches a running review to automatic decisions — and the `herdr-review` CLI behind them. The skills run in Claude Code, Grok, Antigravity CLI (`agy`), Codex, OpenCode and any other host that reads Agent Skills; the reviewers, orchestrator, fixer, and delegated agents can be any agent herdr starts.
+The plugin is five [Agent Skills](https://agentskills.io) — `review` launches a code review, `done` audits a finished code review against the current session's context and closes its tabs, `design-review` runs a parallel design/plan review, `delegate` hands plan execution to a clean herdr tab, and `auto-decide` switches a running review to automatic decisions — and the `herdr-review` CLI behind them. The skills run in Claude Code, Grok, Antigravity CLI (`agy`), Codex, OpenCode and any other host that reads Agent Skills; the reviewers, orchestrator, fixer, and delegated agents can be any agent herdr starts.
 
 ## Requirements
 
@@ -25,7 +25,7 @@ Upgrade with `claude plugin marketplace update zinin` and `claude plugin update 
 
 ### Grok
 
-Nothing to install: Grok loads every plugin Claude Code has installed (`~/.claude/plugins/installed_plugins.json`), and `grok inspect` lists all four skills under `herdr-review`. Without Claude Code, `grok plugin install zinin/herdr-review`. Grok exposes the skills as `/herdr-review:review` — the bare `/review` is Grok's own command — `/herdr-review:design-review`, `/herdr-review:delegate`, and `/auto-decide` (`/herdr-review:auto-decide`).
+Nothing to install: Grok loads every plugin Claude Code has installed (`~/.claude/plugins/installed_plugins.json`), and `grok inspect` lists all five skills under `herdr-review`. Without Claude Code, `grok plugin install zinin/herdr-review`. Grok exposes the skills as `/herdr-review:review` — the bare `/review` is Grok's own command — `/herdr-review:done`, `/herdr-review:design-review`, `/herdr-review:delegate`, and `/auto-decide` (`/herdr-review:auto-decide`).
 
 ### Antigravity CLI (`agy`)
 
@@ -35,7 +35,7 @@ agy plugin install https://github.com/zinin/herdr-review
 agy plugin install /path/to/herdr-review
 ```
 
-You can also place the plugin directory directly under `~/.gemini/config/plugins/herdr-review` (global) or `.agents/plugins/herdr-review` (workspace). Antigravity loads the native `.antigravity-plugin/plugin.json` manifest and exposes `/herdr-review:review`, `/herdr-review:design-review`, `/herdr-review:delegate`, and `/herdr-review:auto-decide`. `agy plugin` has no update command: upgrade with `agy plugin uninstall herdr-review` followed by the same `agy plugin install`, and remove the plugin with `agy plugin uninstall herdr-review`.
+You can also place the plugin directory directly under `~/.gemini/config/plugins/herdr-review` (global) or `.agents/plugins/herdr-review` (workspace). Antigravity loads the native `.antigravity-plugin/plugin.json` manifest and exposes `/herdr-review:review`, `/herdr-review:done`, `/herdr-review:design-review`, `/herdr-review:delegate`, and `/herdr-review:auto-decide`. `agy plugin` has no update command: upgrade with `agy plugin uninstall herdr-review` followed by the same `agy plugin install`, and remove the plugin with `agy plugin uninstall herdr-review`.
 
 The skills require a herdr-managed terminal pane (`HERDR_ENV=1`), so they run in Antigravity CLI (`agy`) inside herdr — not in Antigravity App, which runs outside herdr. In sandboxed modes (`--mode auto`, `--sandbox`), the skills request `BypassSandbox: true` for runner and `herdr` calls. The skills find `bin/herdr-review` in the plugin directory themselves; to call `herdr-review` directly from a shell pane, see "The CLI in a shell" below.
 
@@ -46,6 +46,7 @@ Both read `~/.agents/skills` and follow symlinks:
 ```bash
 git clone https://github.com/zinin/herdr-review.git /path/to/herdr-review
 ln -s /path/to/herdr-review/skills/review ~/.agents/skills/herdr-review
+ln -s /path/to/herdr-review/skills/done ~/.agents/skills/herdr-review-done
 ln -s /path/to/herdr-review/skills/design-review ~/.agents/skills/herdr-review-design-review
 ln -s /path/to/herdr-review/skills/delegate ~/.agents/skills/herdr-review-delegate
 ln -s /path/to/herdr-review/skills/auto-decide ~/.agents/skills/herdr-review-auto-decide
@@ -53,8 +54,8 @@ ln -s /path/to/herdr-review/skills/auto-decide ~/.agents/skills/herdr-review-aut
 
 The Claude Code cache (`~/.claude/plugins/cache/zinin/herdr-review/<version>`) serves as the link target too, but its path carries the version and moves on every update.
 
-- **Codex** recognises the plugin manifest behind the link and namespaces the skills: `$herdr-review:review`, `$herdr-review:design-review`, `$herdr-review:delegate`, and `$herdr-review:auto-decide` (`/skills` lists them). Its sandbox blocks the herdr server socket, so `herdr-review` and `herdr` commands run only outside it: approve the escalation Codex asks for, or start Codex with `--sandbox danger-full-access`.
-- **OpenCode** lists them as `review`, `design-review`, `delegate`, and `auto-decide` (`opencode debug skill`). Skills have no slash form there: ask in plain words ("run a herdr review with the default preset", "run a design review with codex"), and the agent loads the skill through its `skill` tool.
+- **Codex** recognises the plugin manifest behind the link and namespaces the skills: `$herdr-review:review`, `$herdr-review:done`, `$herdr-review:design-review`, `$herdr-review:delegate`, and `$herdr-review:auto-decide` (`/skills` lists them). Its sandbox blocks the herdr server socket, so `herdr-review` and `herdr` commands run only outside it: approve the escalation Codex asks for, or start Codex with `--sandbox danger-full-access`.
+- **OpenCode** lists them as `review`, `done`, `design-review`, `delegate`, and `auto-decide` (`opencode debug skill`). Skills have no slash form there: ask in plain words ("run a herdr review with the default preset", "run a design review with codex"), and the agent loads the skill through its `skill` tool.
 
 Any other host that reads Agent Skills takes the same links; the skill names come from the `SKILL.md` frontmatter.
 
@@ -184,6 +185,34 @@ With a preset or `reviewers=` the skill asks nothing. Without either it asks fou
 
 The skill prints the run directory, the orchestrator's agent name, what is under review and what stays out of it, that the fixes stay uncommitted for you to commit when the working tree is under review, and the two commands to watch it (`herdr agent focus <name>`, `herdr-review status latest`), then ends its turn. The run continues in the orchestrator's tab.
 
+### `done` — audit a finished review and close its tabs
+
+| Host | Command |
+|---|---|
+| Claude Code, Grok, Antigravity CLI (`agy`) | `/herdr-review:done` |
+| Codex | `$herdr-review:done` |
+| OpenCode | "audit the finished herdr review and close its tabs" |
+
+Audits a finished code review (`--kind review`) from the calling session that holds the full task context (goals, settled architectural decisions, non-goals, scope boundaries) and closes the run's remaining herdr tabs. The skill fetches run metadata and artifacts selectively through `herdr-review report` (`report.md`, `issues.md`, `decisions.md`, `fix-reports`, compact `fix-tasks` headers, staged `plan` when prior session context was cleared or compacted, and single-profile `--review <profile>` only when warranted), inspects actual read-only `git -C "<repo>"` commits or working-tree changes, flags divergences or open questions against this session's context, and then runs `herdr-review close --run "<run_dir>" --json`.
+
+Optional arguments, in any order:
+
+| Argument | Meaning |
+|---|---|
+| `<run_dir>` | Explicit run directory to audit (default: the latest code review for this repository). |
+| `no-close` / `keep-open` (or «не закрывай вкладки») | Run the audit and leave the review's tabs open. |
+| anything else | Extra focus or question to emphasize in the audit. |
+
+```
+/herdr-review:done
+/herdr-review:done keep-open check whether the fixer changed any public API signatures
+/herdr-review:done ~/.local/state/herdr-review/runs/<project>/<timestamp>-<run_id>
+```
+
+- **Strictly read-only:** `/herdr-review:done` never edits repository files, reverts commits, or creates commits — it reports its findings and waits for your explicit decision.
+- **Phase guards and safe closing:** tabs are closed only when `phase == "finished"`, always targeting the exact resolved `run_dir` (never `latest`, never `--force`), and skipped when `closed_at` is already set. On an in-progress run (`starting`, `reviewing`, `aggregating`, `fixing`, `disputed`), it refuses to close and reports `run_id`, `phase`, agent states, and whether the orchestrator is waiting for you. On an `aborted` run, it refuses to close, shows `abort_reason` (and `report.md` if present), leaves tabs open for inspection, and prints the explicit `close --run` command.
+- **Plain tab closing:** if you only want to close tabs without auditing the review's results (e.g. «Закрой вкладки ревью»), use `herdr-review close` directly (as noted in `review`), not `/herdr-review:done`.
+
 ### `design-review` — parallel design and plan review
 
 | Host | Command |
@@ -241,6 +270,11 @@ herdr-review status                          # the latest code review of the rep
 herdr-review status --kind design-review     # the latest design-review of this workspace
 herdr-review status --kind delegate          # live read-only status of the latest delegate run
 herdr-review status <run dir>                # any run
+herdr-review report                          # report.md of the latest code review (or fallback if not written yet)
+herdr-review report --json                   # compact run metadata and artifact index
+herdr-review report --artifact issues        # select an artifact (report, issues, decisions, plan, fix-reports, fix-report:<id>, fix-tasks, fix-task:<id>)
+herdr-review report --review codex           # one reviewer's output (repeatable)
+herdr-review report --kind design-review     # report of the latest design-review of this workspace
 herdr-review close                           # close every tab of the latest finished code review
 herdr-review close --kind design-review      # close tabs of the latest finished design-review
 herdr-review close --kind delegate           # explicitly close the latest delegate tab
@@ -250,7 +284,7 @@ herdr-review exclusive -- ./gradlew build    # your own heavy command, in turn w
 
 `launch --help`, `design-review --help`, and `delegate --help` list every flag (`--no-autodecide`, `--draft-file`, `--notes`, `--notes-file`, `--instructions`, `--instructions-file`, `--focus`, …); `--json` on any command but `exclusive` gives machine-readable output. `launch --json` also carries `scope`, `uncommitted` (the `git status --short` lines kept out of the review) and, in the worktree scope, `untracked` (`files`, `skipped`).
 
-`latest` stays review-only (`latest-design-review` and `latest-delegate` track the other two kinds), so `herdr-review status` and `herdr-review close` without `--kind` always resolve code reviews. `close` refuses to close a `delegate` run implicitly — pass `--kind delegate` or its explicit `<run dir>`. Outside git repositories (`design-review`, `delegate`, `status`, `close`), runs are keyed by the exact directory (`cwd`), so run `status`/`close` from that same directory or pass `--run <run dir>`.
+`latest` stays review-only (`latest-design-review` and `latest-delegate` track the other two kinds), so `herdr-review status`, `herdr-review report`, and `herdr-review close` without `--kind` always resolve code reviews. `report` is purely read-only (works without `HERDR_ENV=1`, ignores symlinked artifacts — `report.md`, `issues.md`, `decisions.md`, the plan copy, fixer reports and tasks, reviews — and caps each artifact read at 1 MiB; `status.json` and `run.json` are read as `herdr-review status` reads them); `--artifact` and `--review` are mutually exclusive. `close` refuses to close a `delegate` run implicitly — pass `--kind delegate` or its explicit `<run dir>`. Outside git repositories (`design-review`, `delegate`, `status`, `report`, `close`), runs are keyed by the exact directory (`cwd`), so run `status`/`report`/`close` from that same directory or pass `--run <run dir>`.
 
 `herdr-review run …` drives runs under the hood: the orchestrator uses it for code reviews, the calling session uses `run caller`, `run start-reviewers`, `run wait [--checkin SEC]`, `run collect`, `run reviews`, `run autodecide`, and `run finish [--report-file PATH]` for design reviews, and a delegated agent calls `run finish`, `run fail`, and `run notify` (passing `--run <run dir>` explicitly; you can also run `herdr-review run finish --run <run dir>` yourself if you finish a delegated tab manually).
 
@@ -265,7 +299,7 @@ herdr-review exclusive -- ./gradlew build    # your own heavy command, in turn w
 - **Experiments:** each reviewer keeps its own scripts and scratch copies under `scratch/<profile>/` in the run directory — never in your repository or `/tmp`. `run finish` deletes `scratch/`.
 - **Builds and tests:** the reviewers share your working tree and your machine, so their heavy commands — builds, tests, dependency installs, servers, containers — take turns: the prompts send each one through `herdr-review exclusive`, one at a time among all reviews on this machine, and a reviewer reads code while it waits. The fixer runs its tests the same way, and commits through the wrapper too, since a commit's hooks may build or test. `herdr-review status` shows who holds the queue (`очередь сборок: занята — …`). `run fail` stops a command of the agent it takes out of the run, as the runner does once an agent's CLI has exited or its review has been collected (`collected`), and the wrapper runs nothing more for any of them; `run finish` and `close` stop any command of their run that still holds the queue, and once the run is over a wrapper of one of its agents still waiting for its turn runs nothing.
 - **The queue's limits:** only commands sent through the wrapper take turns, and the agents send theirs there because their prompts say so: an agent that ignores its prompt collides with the others as before. A stop reaches every process under the wrapper and nothing else: not containers started through a daemon (`docker compose up -d`), which a timeout leaves running, and on macOS not a process whose parent has died, such as the background job of an `sh -c` that Ctrl-C killed. A Ctrl-C or a hangup from your terminal reaches the whole process group, the command's processes included, so the wrapper passes it on only to the processes that left the group: a program that takes a second Ctrl-C as "quit now", such as `docker compose up` in the foreground, keeps its graceful stop, and whatever still runs 10 s later gets SIGKILL. A SIGINT or SIGHUP sent to the wrapper alone therefore reaches its command only as that SIGKILL; SIGTERM, which `run fail` and `close` send, the wrapper passes on to everything under it. On Linux a stop also ends the daemons that the command started, such as a Gradle daemon, so the next build starts a new one; a command that ends by itself leaves them running. A wrapper killed with SIGKILL frees the queue at once, while what its command started lives on (on macOS, the command itself too). There is one queue per `runs_dir`: with a relative `runs_dir`, your own calls outside a review queue per directory they run in.
-- **The end:** a done notification and `report.md` in the run directory, `~/.local/state/herdr-review/runs/<project>/<timestamp>-<run_id>/` — next to `status.json`, `uncommitted.txt`, `reviews/<profile>.md`, `issues.md`, `fix-*.md`, `runner.log` and `wrappers/`, where each `herdr-review exclusive` of the run registers itself as `wrappers/<pid>-<token>.json` while it waits for its turn or runs its command, and keeps that entry live by holding a lock on `wrappers/<pid>-<token>.lock`, so it works for an agent whose CLI runs its commands in a PID namespace of their own, such as Codex. The report and `herdr-review status` list the commits made during the run. A merge commit that brings the base in is listed alone, without the base's commits; a fast-forward to the base (what `git merge` does on a branch with no commits of its own) still lists them. When the branch was rewritten during the run (a rebase, an amend, a reset or a branch switch), git can no longer tell which commits are the run's, and both list the fixer's commits from its reports instead. `latest` there points at the newest run of that repository.
+- **The end:** a done notification and `report.md` in the run directory, `~/.local/state/herdr-review/runs/<project>/<timestamp>-<run_id>/` — next to `status.json`, `uncommitted.txt`, `reviews/<profile>.md`, `issues.md`, `decisions.md` (when there were disputed issues), `fix-*.md`, `runner.log` and `wrappers/`, where each `herdr-review exclusive` of the run registers itself as `wrappers/<pid>-<token>.json` while it waits for its turn or runs its command, and keeps that entry live by holding a lock on `wrappers/<pid>-<token>.lock`, so it works for an agent whose CLI runs its commands in a PID namespace of their own, such as Codex. The report and `herdr-review status` list the commits made during the run. A merge commit that brings the base in is listed alone, without the base's commits; a fast-forward to the base (what `git merge` does on a branch with no commits of its own) still lists them. When the branch was rewritten during the run (a rebase, an amend, a reset or a branch switch), git can no longer tell which commits are the run's, and both list the fixer's commits from its reports instead. `latest` there points at the newest run of that repository.
 
 ## Troubleshooting
 
@@ -274,7 +308,7 @@ herdr-review exclusive -- ./gradlew build    # your own heavy command, in turn w
 - `Operation not permitted` from `herdr` in a Codex session — the Codex sandbox blocks the herdr socket. Approve the escalation, or start Codex with `--sandbox danger-full-access`.
 - `orchestrator failed to start … Tab … is left open` — the message says why. The runner answers the trust dialogs of Claude Code, Codex and Grok; it never answers Claude Code's MCP approval dialog or its dialog for a directory passed with `--add-dir`, and the message then says what to change in the profile. Anything else — a login, an unknown dialog — waits in that tab: resolve it there, close that tab with `herdr-review close <run dir>` (the message's `Run directory:`; the run is already aborted) and launch again.
 - `run … was started in herdr session '…'` from `close` — tab IDs are per herdr session: run `close` from a pane of that session.
-- `no runs for this repository` / `no runs of kind <kind> for this workspace` from `status` — `latest` / `latest-<kind>` is resolved per git repository, or per exact `cwd` outside git. Run from that workspace directory, or pass `--run <run dir>`.
+- `no runs for this repository` / `no runs of kind <kind> for this workspace` from `status` or `report` — `latest` / `latest-<kind>` is resolved per git repository, or per exact `cwd` outside git. Run from that workspace directory, or pass `--run <run dir>`.
 - `refusing to run outside git in <dir>` from `design-review` or `delegate` — `/`, `$HOME` and its parent directories, and any top-level directory (`/tmp`, `/var`, `/etc`, `/usr`, `/opt`, …) are refused outside git so startup trust automation cannot permanently trust them; create or enter a dedicated project directory first.
 - `refusing to close a delegate run implicitly` from `close` — delegated tabs stay open by design; pass `--kind delegate` or the explicit run directory to close one.
 - `superpowers unavailable: …` in a delegated tab — the target harness lacks the requested `superpowers` skill (or subagent dispatch tooling in `subagent` mode). Install `superpowers` in that harness, or delegate with `--mode native` if the harness does not support subagents.

@@ -12,7 +12,7 @@ import yaml
 from herdr_review import PACKAGE_ROOT, __version__
 
 AGY_SCHEMA = "https://antigravity.google/schemas/v1/plugin.json"
-EXPECTED_SKILLS = ["auto-decide", "delegate", "design-review", "review"]
+EXPECTED_SKILLS = ["auto-decide", "delegate", "design-review", "done", "review"]
 EXPECTED_SUGGESTED_PROMPTS = [
     "/herdr-review:review default",
     "/herdr-review:design-review",
@@ -100,7 +100,7 @@ class AgyValidateTest(unittest.TestCase):
         self.assertEqual(data.get("manifest"), ".antigravity-plugin/plugin.json")
         self.assertEqual(data.get("name"), "herdr-review")
         comp = data.get("components") or {}
-        self.assertEqual(comp.get("skills"), 4)
+        self.assertEqual(comp.get("skills"), 5)
         self.assertEqual(comp.get("hooks"), 0)
         bad = [f for f in data.get("findings") or [] if f.get("severity") in ("error", "warning")]
         self.assertEqual(bad, [])
@@ -127,6 +127,14 @@ class SkillAgyContractTest(unittest.TestCase):
         self.assertRegex(text, r"(?i)caps?\s+options|limits?\s+options|4-option limit")
         # A single profile leaves nothing to choose; question tools need at least two options.
         self.assertRegex(text, r"(?i)single profile")
+
+    def test_review_skill_cross_links_done_and_preserves_close(self):
+        text = self._read("review")
+        m = re.search(r"(?ms)^## 7\. Later\n(.*?)(?=^## |\Z)", text)
+        self.assertIsNotNone(m, "review skill must have a '## 7. Later' section")
+        later = m.group(1)
+        self.assertIn("/herdr-review:done", later)
+        self.assertIn("<runner> close --run latest", later)
 
     def test_auto_decide_skill_supports_agy_host(self):
         text = self._read("auto-decide")
@@ -210,6 +218,103 @@ class SkillAgyContractTest(unittest.TestCase):
             bare = re.sub(r"<[\w.]+>", "", block)
             self.assertNotRegex(bare, r"[<>]")
 
+    def test_done_skill_contract(self):
+        text = self._read("done")
+        m = re.match(r"^---\n(.*?)\n---\n(.*)", text, re.S)
+        self.assertIsNotNone(m, "done: missing YAML frontmatter")
+        meta = yaml.safe_load(m.group(1))
+        self.assertIsInstance(meta, dict)
+        self.assertEqual(meta.get("name"), "done")
+        description = meta.get("description") or ""
+        self.assertTrue(isinstance(description, str) and description.strip())
+        self.assertLess(len(m.group(2).encode("utf-8")), AGY_SKILL_MAX_BYTES)
+        # Frontmatter distinguishes tab-only closing (herdr-review close / review skill) from /herdr-review:done.
+        self.assertIn("/herdr-review:done", description)
+        self.assertIn("herdr-review close", description)
+        self.assertRegex(description, r"(?i)review\s+skill")
+        self.assertRegex(description, r"(?i)only\s+close|without\s+audit")
+        self.assertIn("HERDR_ENV=1", description)
+        # Host & sandbox conventions.
+        self.assertIn("BypassSandbox", text)
+        self.assertIn("Available skills", text)
+        self.assertIn("realpath", text)
+        self.assertRegex(text, r"(?i)symlink")
+        self.assertNotIn("$HR", text)
+        self.assertNotIn('"<runner>"', text)
+        # CLI report & close calls.
+        self.assertIn("<runner> report --kind review --json", text)
+        self.assertIn('<runner> report --run "<run_dir>"', text)
+        self.assertIn("--artifact issues", text)
+        self.assertIn("--artifact decisions", text)
+        self.assertIn("--artifact fix-reports", text)
+        self.assertIn("--artifact fix-tasks", text)
+        self.assertIn("--artifact plan", text)
+        self.assertIn("--review", text)
+        self.assertIn('<runner> close --run "<run_dir>" --json', text)
+        # No direct herdr scrollback dependency.
+        self.assertNotIn("herdr agent read", text)
+        self.assertNotIn("herdr pane read", text)
+        # Phase & close safety guards.
+        self.assertIn("finished", text)
+        self.assertIn("aborted", text)
+        self.assertRegex(text, r"(?i)starting.*reviewing.*aggregating.*fixing.*disputed.*do\s+not\s+call\s+`?close`?")
+        self.assertRegex(text, r'(?i)aborted.*do\s+not\s+call\s+`?close`?.*<runner> close --run "<run_dir>"')
+        self.assertNotIn("--run <run_dir>", text)
+        self.assertRegex(text, r"(?i)closed_at.*skip\s+`?close`?")
+        self.assertRegex(text, r"(?i)no-close.*keep-open.*skip\s+`?close`?")
+        self.assertRegex(text, r"(?i)never\s+pass\s+`?--force`?|never\s+use\s+`?--force`?")
+        # Post-run-finish notification race handling.
+        self.assertIn("finished_at", text)
+        self.assertIn("artifacts.report", text)
+        self.assertRegex(text, r"(?i)re-?check.*once|once.*re-?check")
+        # Git audit discipline, scope/attribution safeguards, lost-context fallback, and read-only guard.
+        self.assertIn('git -C "<repo>"', text)
+        self.assertIn('git -C "<repo>" diff HEAD --stat', text)
+        self.assertIn('git -C "<repo>" diff HEAD -- <paths>', text)
+        self.assertNotIn('git -C "<repo>" diff --stat', text)
+        self.assertNotIn('git -C "<repo>" diff -- <paths>', text)
+        self.assertRegex(text, r"(?i)untracked.*\?\?.*read.*<repo>")
+        self.assertIn("после прогона (не фиксер)", text)
+        self.assertIn("другие коммиты за время прогона (не фиксер)", text)
+        self.assertRegex(text, r"(?is)cross-check.*fix-reports.*before\s+attributing")
+        self.assertRegex(text, r"(?is)no\s+fixer(?:-attributed)?\s+commit\s+touched\s+any\s+path\s+in\s+`?uncommitted_paths`?")
+        self.assertIn("uncommitted_paths", text)
+        self.assertIn("worktree", text)
+        self.assertRegex(text, r"(?i)never\s+claim.*uncommitted|cannot\s+be\s+cleanly\s+attributed")
+        # A legacy run whose `scope` is null gets both git audits; a non-empty `commits` is audited in `worktree` scope too.
+        self.assertIn(
+            "**In `commits` scope, for a legacy run whose `scope` is `null`, and in any scope whenever `commits` is non-empty:**",
+            text,
+        )
+        self.assertIn("**In `worktree` scope, for a legacy run whose `scope` is `null`, or whenever", text)
+        self.assertRegex(text, r"(?is)`scope: null`.*plugin 0\.2\.0.*both this branch.*working-tree branch")
+        self.assertRegex(text, r"(?is)`worktree` scope with a non-empty `commits`.*cannot attribute.*scope violation")
+        self.assertIn("без `scope` — прогон старше этого поля", text)
+        self.assertIn("description", text)
+        self.assertIn("plan", text)
+        self.assertRegex(text, r"(?i)/clear|compaction")
+        self.assertRegex(text, r"(?i)never\s+edit")
+        self.assertRegex(text, r"(?i)never.*(?:revert|commit|checkout|stash|reset)")
+        # Fenced bash block hygiene + git -C + no direct herdr / --force invocations.
+        blocks = self._bash_blocks(text)
+        self.assertTrue(blocks)
+        for block in blocks:
+            self.assertNotIn("$(", block)
+            self.assertNotIn("`", block)
+            self.assertNotIn("$HR", block)
+            self.assertNotIn('"<runner>"', block)
+            self.assertNotIn("--force", block)
+            self.assertNotRegex(block, r"(?m)^\s*herdr\b", "done skill must not invoke herdr directly")
+            for line in block.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("git "):
+                    self.assertTrue(
+                        stripped.startswith('git -C "<repo>" '),
+                        f"git command must pass -C \"<repo>\": {stripped}",
+                    )
+            bare = re.sub(r"<[\w.]+>", "", block)
+            self.assertNotRegex(bare, r"[<>]")
+
     def test_runner_discovery_preserves_symlink_resolution_and_sandbox_coverage(self):
         for skill in EXPECTED_SKILLS:
             text = self._read(skill)
@@ -287,6 +392,28 @@ class DocsAgyContractTest(unittest.TestCase):
         self.assertIn("native", smoke)
         self.assertRegex(smoke, r"(?i)superpowers")
         self.assertRegex(smoke, r"(?i)preserved|stays open|остаётся открыт|не закрывается")
+
+    def test_readme_and_smoke_cover_done_and_report(self):
+        readme = (PACKAGE_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("five [Agent Skills]", readme)
+        self.assertIn("/herdr-review:done", readme)
+        self.assertIn("skills/done", readme)
+        self.assertIn("~/.agents/skills/herdr-review-done", readme)
+        self.assertIn("herdr-review report", readme)
+        self.assertIn("--artifact", readme)
+        self.assertIn("--review", readme)
+        self.assertIn("decisions.md", readme)
+
+        smoke = (PACKAGE_ROOT / "tests" / "SMOKE.md").read_text(encoding="utf-8")
+        self.assertRegex(smoke, r"(?m)^20\.")
+        m = re.search(r"(?ms)^20\.\s*(.*?)(?=^\d+\.|\Z)", smoke)
+        self.assertIsNotNone(m, "SMOKE.md must have item 20.")
+        item20 = m.group(1)
+        self.assertIn("/herdr-review:done", item20)
+        self.assertIn("herdr-review report", item20)
+        self.assertIn("decisions.md", item20)
+        self.assertRegex(item20, r"(?i)in-progress.*(?:refus|not close|leaves? tabs? open)")
+        self.assertRegex(item20, r"(?i)aborted.*(?:refus|not close|leaves? tabs? open)")
 
 
 if __name__ == "__main__":
