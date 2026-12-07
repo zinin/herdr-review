@@ -206,6 +206,85 @@ class PromptTemplatesTest(unittest.TestCase):
         self.assertIn("«авто»", text)                 # the answer that flips the mode
         self.assertIn("initial autodecide", text)     # the run facts no longer claim to be current
 
+    def test_orchestrator_persists_phase_5_decisions_to_decisions_md(self):
+        text = render_orchestrator(RUN_DIR="/run")
+        phase4 = text[text.index("## Phase 4"):text.index("## Phase 5")]
+        phase5 = text[text.index("## Phase 5"):text.index("## Phase 6")]
+        red_flags = text[text.index("## Red flags"):]
+
+        # decisions.md must be referenced in Phase 4 failure path, Phase 5, and Red flags
+        for name, section in (("Phase 4", phase4), ("Phase 5", phase5), ("Red flags", red_flags)):
+            with self.subTest(section=name):
+                self.assertIn("/run/decisions.md", section)
+
+        # Phase 4 fixer failure stub when D > 0
+        for phrase in (
+            "D > 0",
+            "## [Спорное j/D] #N <title>",
+            "### Итог: не разобрано — <причина>",
+        ):
+            self.assertIn(phrase, phase4)
+
+        # Phase 5 heading links disputed issue to issues.md #N, and D = 0 creates no file
+        self.assertIn("do not create `/run/decisions.md`", phase5)
+        self.assertIn("## [Спорное i/D] #N <title>", phase5)
+        self.assertIn("`#N` is the issue number in `issues.md`", phase5)
+
+        # Append-only without overwrite
+        for phrase in (
+            "append to the end of `/run/decisions.md`",
+            "preserving all previous entries",
+            "never overwrite",
+        ):
+            self.assertIn(phrase, phase5)
+
+        # Write-before-wait durability (interactive & autodecide) and two-step ### Итог append
+        for phrase in (
+            "before `run notify` and ending your turn in interactive mode",
+            "before applying the decision in `autodecide` mode (including `### Проверка решения`)",
+            "once the issue is settled",
+            "First append the analysis block to `/run/decisions.md`, then",
+            "append only `### Проверка решения`",
+        ):
+            self.assertIn(phrase, phase5)
+        self.assertLess(
+            phase5.index("First append the analysis block to `/run/decisions.md`, then"),
+            phase5.index("run notify --title"),
+        )
+
+        # ### Итог template linking to fix-<n>-report.md or без правки
+        for phrase in (
+            "### Итог",
+            "Решение: <пользователь / autodecide / единственный адекватный вариант> — <выбранный вариант / «не исправлять»>.",
+            "Пометка «под вопросом»: <причина>",
+            "Правка: <fix-<n>-report.md — hash коммита | fix-<n>-report.md — применено, не закоммичено: причина | fix-<n>-report.md — не применено: причина | без правки>.",
+            "Правка: без правки.",
+            "fix-<i>-report.md",
+        ):
+            self.assertIn(phrase, phase5)
+
+        # «стоп» handling appends outcomes for current and remaining disputed issues
+        for phrase in (
+            "отложено по «стоп» (рекомендация: Вариант X)",
+            "## [Спорное j/D] #N <title>",
+            "### Итог: отложено по «стоп» (рекомендация: Вариант X)",
+        ):
+            self.assertIn(phrase, phase5)
+
+        # Mid-Phase 5 fixer failure appends stubs for remaining unsettled disputed issues
+        self.assertIn("fixer fails mid-Phase 5", phase5)
+        self.assertIn("### Итог: не разобрано — <причина>", phase5)
+
+        # Red flags row against skipping or overwriting decisions.md
+        self.assertIn(
+            "| Skipping `/run/decisions.md` in Phase 5 or overwriting earlier entries |",
+            red_flags,
+        )
+        self.assertIn("preserving all previous entries", red_flags)
+
+        # No new or leftover placeholders
+        self.assertNotIn("{", text.replace('{"', ""))
+
     def test_fixer_skeletons_protect_the_users_files_and_follow_the_repository_style(self):
         for name, message in (("fixer-auto.md", "/run/fix-auto-commit.txt"), ("fixer-decision.md", "/run/fix-<ORCHESTRATOR: n>-commit.txt")):
             with self.subTest(name=name):
