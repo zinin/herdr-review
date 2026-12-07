@@ -72,12 +72,15 @@ class CloseTest(RunnerBase):
         self.assertEqual(r.close(force=True)["failed"], {"w1:t2": "server_error: boom"})
         status = json.loads((run_dir / "status.json").read_text())
         self.assertEqual(status["phase"], "reviewing")
+        self.assertIsNone(status.get("closed_at"))
         self.assertNotIn("abort_reason", status)
         self.assertTrue((run_dir / "scratch" / "codex").is_dir())
         self.assertIn("close --force: 1 of 2 did not close; the run stays in phase reviewing", (run_dir / "runner.log").read_text())
         del self.herdr.close_errors["w1:t2"]
         r.close(force=True)                                   # the retry closes the rest and ends the run
-        self.assertEqual(json.loads((run_dir / "status.json").read_text())["phase"], "aborted")
+        final_status = json.loads((run_dir / "status.json").read_text())
+        self.assertEqual(final_status["phase"], "aborted")
+        self.assertTrue(final_status.get("closed_at"))
         self.assertFalse((run_dir / "scratch").exists())
 
     def test_a_forced_close_that_leaves_a_tab_open_retires_the_agents_whose_tabs_closed(self):
@@ -113,7 +116,9 @@ class CloseTest(RunnerBase):
         out = self.runner(run_dir).close(force=True, environ={"HERDR_TAB_ID": "w1:t2"})
         self.assertEqual(out["failed"], {"w1:t2": "server_error: boom"})
         self.assertEqual([c[1] for c in self.herdr.calls_named("tab_close")], ["w1:t1", "w1:t2"])
-        self.assertEqual(json.loads((run_dir / "status.json").read_text())["phase"], "aborted")
+        status = json.loads((run_dir / "status.json").read_text())
+        self.assertEqual(status["phase"], "aborted")
+        self.assertIsNone(status.get("closed_at"))
 
     def test_a_fixer_the_orchestrator_starts_while_its_tab_closes_is_closed_too(self):
         run_dir = make_run(self.root, self.repo, reviewers=("codex",))
@@ -178,6 +183,19 @@ class CloseTest(RunnerBase):
         self.assertEqual(out["closed"], ["w1:t1", "w1:t2"])
         self.assertEqual(out["already_closed"], ["w1:t3"])
         self.assertEqual(out["failed"], {"w1:t4": "server_error: boom"})
+        self.assertIsNone(json.loads((run_dir / "status.json").read_text()).get("closed_at"))
+
+    def test_close_records_closed_at_only_after_failed_tab_is_retried_and_closed(self):
+        run_dir = self.finished_run()
+        self.herdr.close_errors["w1:t4"] = ("server_error", "boom")
+        first = self.runner(run_dir).close()
+        self.assertEqual(first["failed"], {"w1:t4": "server_error: boom"})
+        self.assertIsNone(json.loads((run_dir / "status.json").read_text()).get("closed_at"))
+        del self.herdr.close_errors["w1:t4"]
+        second = self.runner(run_dir).close()
+        self.assertEqual(second["failed"], {})
+        self.assertEqual(second["closed"], ["w1:t4"])
+        self.assertTrue(json.loads((run_dir / "status.json").read_text()).get("closed_at"))
 
     def test_a_missing_herdr_binary_is_a_failure_not_a_closed_tab(self):
         run_dir = self.finished_run()
