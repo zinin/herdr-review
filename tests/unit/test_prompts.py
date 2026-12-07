@@ -271,9 +271,25 @@ class PromptTemplatesTest(unittest.TestCase):
         ):
             self.assertIn(phrase, phase5)
 
-        # Mid-Phase 5 fixer failure appends stubs for remaining unsettled disputed issues
+        # Mid-Phase 5 fixer failure preserves the current issue's Решение: with Правка: не применено: <причина>
+        # and uses ### Итог: не разобрано — <причина> stubs only for remaining untouched disputed issues (j > i)
         self.assertIn("fixer fails mid-Phase 5", phase5)
-        self.assertIn("### Итог: не разобрано — <причина>", phase5)
+        mid_fail = phase5[phase5.index("fixer fails mid-Phase 5"):phase5.index("3. Check the report")]
+        for phrase in (
+            "current issue `i`",
+            "preserving the chosen `Решение:`",
+            "Пометка «под вопросом»",
+            "Правка: не применено: <причина>",
+            "## [Спорное j/D] #N <title>",
+            "### Итог: не разобрано — <причина>",
+            "remaining untouched disputed issue (`j > i`)",
+        ):
+            self.assertIn(phrase, mid_fail)
+        self.assertLess(
+            mid_fail.index("Правка: не применено: <причина>"),
+            mid_fail.index("### Итог: не разобрано — <причина>"),
+        )
+        self.assertNotIn("`### Итог: не разобрано — <причина>` to `/run/decisions.md` beneath the current issue", mid_fail)
 
         # Red flags row against skipping or overwriting decisions.md
         self.assertIn(
