@@ -18,9 +18,9 @@ from .status import RunStatus
 MAX_ARTIFACT_BYTES: int = 1_048_576
 TRUNCATION_MARKER: str = f"[truncated at {MAX_ARTIFACT_BYTES} bytes]"
 
-_FIX_REPORT_RE = re.compile(r"^fix-(auto|\d+)-report\.md$")
-_FIX_TASK_RE = re.compile(r"^fix-(auto|\d+)\.md$")
-_FIX_ID_RE = re.compile(r"^(?:auto|\d+)$")
+_FIX_REPORT_RE = re.compile(r"^fix-(auto|[0-9]+)-report\.md$")
+_FIX_TASK_RE = re.compile(r"^fix-(auto|[0-9]+)\.md$")
+_FIX_ID_RE = re.compile(r"^(?:auto|[0-9]+)$")
 _FILES_CHANGED_RE = re.compile(r"(?m)^## Files changed during the review[ \t]*\r?$")
 _PLAN_COPY_SEP = " (a copy of "
 _SIMPLE_ARTIFACTS: dict[str, str] = {
@@ -139,7 +139,7 @@ def _read_run_file(run_root: Path, *parts: str) -> tuple[str, bool] | None:
             try:
                 fd = os.open(parts[-1], flags, dir_fd=dfd)
             except OSError as e:
-                if e.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EISDIR):
+                if e.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EISDIR, errno.ENXIO, errno.EOPNOTSUPP):
                     return None
                 raise RunnerError(f"cannot open {candidate}: {e}") from e
         try:
@@ -223,8 +223,11 @@ def _uncommitted_paths(run_json: Mapping | None) -> list[str]:
 
 def _reviewer_meta(status: RunStatus) -> dict[str, dict]:
     meta: dict[str, dict] = {}
-    for agent in status.agents_by_role("reviewer").values():
-        if not isinstance(agent, Mapping):
+    agents = status.data.get("agents")
+    if not isinstance(agents, Mapping):
+        return {}
+    for agent in agents.values():
+        if not isinstance(agent, Mapping) or agent.get("role") != "reviewer":
             continue
         profile = agent.get("profile")
         if isinstance(profile, str) and profile:

@@ -278,6 +278,15 @@ class SkillAgyContractTest(unittest.TestCase):
         self.assertIn("uncommitted_paths", text)
         self.assertIn("worktree", text)
         self.assertRegex(text, r"(?i)never\s+claim.*uncommitted|cannot\s+be\s+cleanly\s+attributed")
+        # A legacy run whose `scope` is null gets both git audits; a non-empty `commits` is audited in `worktree` scope too.
+        self.assertIn(
+            "**In `commits` scope, for a legacy run whose `scope` is `null`, and in any scope whenever `commits` is non-empty:**",
+            text,
+        )
+        self.assertIn("**In `worktree` scope, for a legacy run whose `scope` is `null`, or whenever", text)
+        self.assertRegex(text, r"(?is)`scope: null`.*plugin 0\.2\.0.*both this branch.*working-tree branch")
+        self.assertRegex(text, r"(?is)`worktree` scope with a non-empty `commits`.*cannot attribute.*scope violation")
+        self.assertIn("без `scope` — прогон старше этого поля", text)
         self.assertIn("description", text)
         self.assertIn("plan", text)
         self.assertRegex(text, r"(?i)/clear|compaction")

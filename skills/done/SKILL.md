@@ -63,7 +63,7 @@ Read all run artifacts strictly through `<runner> report --run "<run_dir>"` — 
 <runner> report --run "<run_dir>" --artifact fix-tasks
 ```
 
-- Always read `fix-tasks` when `artifacts.fix_tasks` is non-empty: it gives the exact compact instructions and decisions handed to the fixer — both for legacy runs where `decisions_expected` is `false` and for cross-checking `decisions.md` against what the fixer actually received.
+- Always read `fix-tasks` when `artifacts.fix_tasks` is non-empty: it gives the exact compact instructions and decisions handed to the fixer — both for legacy runs where `decisions_expected` is `false` and for cross-checking `decisions.md` against what the fixer actually received. Task files of the oldest runs lack the `## Files changed during the review` heading and come back whole (several KB each), so expect larger output and, when the host truncates it, re-fetch item by item as the next bullet says.
 - If any multi-item output (`fix-reports` or `fix-tasks`) is truncated by the host, re-fetch individual items by `<id>` from `artifacts.fix_reports` / `artifacts.fix_tasks`:
 
 ```bash
@@ -85,12 +85,14 @@ Read all run artifacts strictly through `<runner> report --run "<run_dir>"` — 
 
 **Verify actual git changes (read-only):** always pass `-C "<repo>"` to every `git` command (an explicit `--run` may target another repository). Never edit files and never run mutating git commands (`add`, `commit`, `revert`, `checkout`, `switch`, `stash`, `reset`, `clean`). Let `<start_ref>` be `head` if non-null, else `merge_base`.
 
-- **In `commits` scope:**
+- **In `commits` scope, for a legacy run whose `scope` is `null`, and in any scope whenever `commits` is non-empty:**
+  - `scope: null` means a run launched before the `scope` field existed (plugin 0.2.0) or whose `run.json` is unreadable: say so in the audit. Such runs reviewed the live working tree and their fixer committed its fixes, so apply both this branch (with `<start_ref>` = `merge_base`, as already defined when `head` is null) and the working-tree branch below.
+  - In `worktree` scope with a non-empty `commits`: the fixer commits nothing in this scope, so report every such hash as a commit made during the run that git cannot attribute (the user's own, or the fixer breaking the scope rule), and flag one that `report` / `fix-reports` attribute to the fixer as a scope violation.
   - Audit only the commit hashes listed in `commits`:
 
 ```bash
-git -C "<repo>" show --stat <hash>
-git -C "<repo>" show <hash>
+git -C "<repo>" -c core.quotePath=false show --no-color --no-show-signature --name-status <hash>
+git -C "<repo>" show --no-color --no-show-signature <hash>
 ```
 
   - Verify whether `branch` is still checked out and `<start_ref>` is still an ancestor of `HEAD`:
@@ -103,17 +105,17 @@ git -C "<repo>" merge-base --is-ancestor <start_ref> HEAD
     When both hold, also check:
 
 ```bash
-git -C "<repo>" log --oneline --first-parent <start_ref>..HEAD
+git -C "<repo>" log --oneline --first-parent --no-color --no-show-signature <start_ref>..HEAD
 ```
 
     Any commit in that range **not** in `commits` must be listed separately as «после прогона (не фиксер)» — never attributed to the fixer.
-  - Check that no commit in `commits` touched any path in `uncommitted_paths`, alongside checking `drift` and `drift_status`.
+  - Check that no commit in `commits` touched any path in `uncommitted_paths` (an entry ending in `/` is an untracked directory and covers every path under it), alongside checking `drift` and `drift_status`.
 
-- **In `worktree` scope, or whenever `report` / `fix-reports` note `applied, not committed` / «применено, не закоммичено»:**
+- **In `worktree` scope, for a legacy run whose `scope` is `null`, or whenever `report` / `fix-reports` note `applied, not committed` / «применено, не закоммичено»:**
   - Start with `status --short` and `diff HEAD --stat` (using `HEAD` so staged hunks are included), then inspect `diff HEAD` only for the paths named in `issues` / `fix-tasks` / `fix-reports`:
 
 ```bash
-git -C "<repo>" status --short
+git -C "<repo>" -c core.quotePath=false status --short --untracked-files=normal
 git -C "<repo>" diff HEAD --stat
 git -C "<repo>" diff HEAD -- <paths>
 ```
@@ -139,7 +141,7 @@ Do not parrot `report.md`. Compare every notable orchestrator and fixer action a
 
 Structure the reply in Russian:
 
-1. **Итог и вкладки:** `run_id`, ветка, объём (`commits` / `worktree`), количество коммитов фиксера (отдельно — коммиты «после прогона (не фиксер)», если есть) и/или незакоммиченных правок (с оговоркой про невозможность чистого разделения в `worktree`/незакоммиченном режиме), статус закрытия вкладок herdr (`closed`, `already_closed`, `left_open`, `exclusive_stopped`, `exclusive_stopped_while_closing`, оставлены открытыми по просьбе, уже закрыты в `closed_at`, или ошибка `close` дословно).
+1. **Итог и вкладки:** `run_id`, ветка, объём (`commits` / `worktree` / без `scope` — прогон старше этого поля), количество коммитов фиксера (отдельно — коммиты «после прогона (не фиксер)», если есть) и/или незакоммиченных правок (с оговоркой про невозможность чистого разделения в `worktree`/незакоммиченном режиме), статус закрытия вкладок herdr (`closed`, `already_closed`, `left_open`, `exclusive_stopped`, `exclusive_stopped_while_closing`, оставлены открытыми по просьбе, уже закрыты в `closed_at`, или ошибка `close` дословно).
 2. **Оценка действий оркестратора и фиксера:**
    - Коротко: что исправлено по делу (без дословного переписывания таблицы `report.md`).
    - **Расхождения с контекстом этой сессии и сомнительные решения:** решения в AUTO или DISPUTED (особенно при `autodecide`), идущие вразрез с тем, что здесь задумывалось/договаривалось, меняющие контракт/архитектуру/границы задачи, делающие лишний рефакторинг или расходящиеся между `decisions.md` и `fix-tasks` / реальным diff; подозрительные `DISMISSED` (где ревьюер мог быть прав).

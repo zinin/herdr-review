@@ -2,6 +2,7 @@ import copy
 import errno
 import json
 import os
+import socket
 import tempfile
 import unittest
 from pathlib import Path
@@ -860,6 +861,100 @@ class ReportEngineTest(unittest.TestCase):
             if fds_before is not None:
                 fds_after = set(os.listdir("/proc/self/fd"))
                 self.assertEqual(fds_after, fds_before, f"leaked file descriptors: {fds_after - fds_before}")
+
+    def test_malformed_agents_in_status_json_fall_back_to_reviewer_defaults(self):
+        for agents in (None, [], {"x": None}):
+            with self.subTest(agents=agents), tempfile.TemporaryDirectory() as td:
+                run_dir = Path(td)
+                resolved = run_dir.resolve()
+                (run_dir / "reviews").mkdir()
+                (run_dir / "reviews" / "codex.md").write_text("Codex review\n", encoding="utf-8")
+                (run_dir / "status.json").write_text(
+                    json.dumps({"run_id": "hrtest", "phase": "finished", "agents": agents}), encoding="utf-8"
+                )
+                st = RunStatus.load(run_dir)
+
+                idx = build_report_index(run_dir, st, None)
+                self.assertEqual(
+                    idx["artifacts"]["reviews"],
+                    [
+                        {
+                            "profile": "codex",
+                            "name": "codex.md",
+                            "state": None,
+                            "result_ok": False,
+                            "collected": False,
+                            "bytes": 13,
+                            "lines": 1,
+                        }
+                    ],
+                )
+
+                self.assertEqual(
+                    read_reviews(run_dir, st, None, ["codex"]),
+                    {
+                        "run_dir": str(resolved),
+                        "reviews": {
+                            "codex": {
+                                "path": str(resolved / "reviews" / "codex.md"),
+                                "state": None,
+                                "result_ok": False,
+                                "collected": False,
+                                "content": "Codex review\n",
+                                "truncated": False,
+                            }
+                        },
+                    },
+                )
+
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX"), "needs Unix domain sockets")
+    def test_unix_socket_at_artifact_path_is_skipped(self):
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td)
+            st = _make_status(run_dir)
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock.bind(str(run_dir / "issues.md"))
+                idx = build_report_index(run_dir, st, None)
+            finally:
+                sock.close()
+            self.assertIsNone(idx["artifacts"]["issues"])
+
+    def test_fix_ids_with_non_ascii_digits_are_invalid(self):
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td)
+            st = _make_status(run_dir)
+            for selector, kind in (("fix-report:١٢", "fix-report"), ("fix-task:١٢", "fix-task")):
+                with self.assertRaises(RunnerError, msg=selector) as ctx:
+                    read_artifact(run_dir, st, None, selector)
+                self.assertIn(f"invalid {kind} selector", str(ctx.exception))
+                self.assertNotIn("not found", str(ctx.exception))
+
+            # Files named with such ids never enter the index either
+            (run_dir / "fix-١٢-report.md").write_text("Fix report\n", encoding="utf-8")
+            (run_dir / "fix-١٢.md").write_text("Fix task\n", encoding="utf-8")
+            idx = build_report_index(run_dir, st, None)
+            self.assertEqual(idx["artifacts"]["fix_reports"], [])
+            self.assertEqual(idx["artifacts"]["fix_tasks"], [])
+
+    def test_oversized_fix_task_is_truncated_only_without_heading_before_cutoff(self):
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td)
+            st = _make_status(run_dir)
+            head = "## Fixes to apply\n- fix A"
+            (run_dir / "fix-1.md").write_text(
+                head + "\n\n## Files changed during the review\n" + "x" * (MAX_ARTIFACT_BYTES + 100),
+                encoding="utf-8",
+            )
+            (run_dir / "fix-2.md").write_text("y" * (MAX_ARTIFACT_BYTES + 100), encoding="utf-8")
+
+            with_heading = read_artifact(run_dir, st, None, "fix-task:1")
+            self.assertIs(with_heading["truncated"], False)
+            self.assertEqual(with_heading["content"], head)
+
+            without_heading = read_artifact(run_dir, st, None, "fix-task:2")
+            self.assertIs(without_heading["truncated"], True)
+            self.assertEqual(without_heading["content"], "y" * MAX_ARTIFACT_BYTES)
 
 
 if __name__ == "__main__":
