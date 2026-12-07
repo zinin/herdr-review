@@ -65,12 +65,12 @@ EOF
   HERDR_LINES="$(wc -l < "$FAKE_HERDR_LOG")"
 
   # Deterministically test decisions_expected with controlled orchestrator.md contents.
-  printf '# Orchestrator\nNo decision log mentioned.\n' > "$RUN/orchestrator.md"
+  printf '# Orchestrator\n- What was implemented: Phase 5 decisions.md persistence\n' > "$RUN/orchestrator.md"
   run "$HR" report --json
   [ "$status" -eq 0 ]
   json_has "$output" 'd["decisions_expected"] is False'
 
-  printf '# Orchestrator\nWrite Phase 5 notes to decisions.md.\n' > "$RUN/orchestrator.md"
+  printf '# Orchestrator\n**Decision log (`/run/decisions.md`).** Always append to the end of `/run/decisions.md`.\n' > "$RUN/orchestrator.md"
   run "$HR" report --json
   [ "$status" -eq 0 ]
   json_has "$output" 'd["decisions_expected"] is True and d["run_kind"]=="review" and d["artifacts"]["report"]["name"]=="report.md" and d["artifacts"]["issues"]["name"]=="issues.md" and d["artifacts"]["decisions"]["name"]=="decisions.md" and [x["id"] for x in d["artifacts"]["fix_reports"]]==["auto"] and [x["id"] for x in d["artifacts"]["fix_tasks"]]==["auto"] and [x["profile"] for x in d["artifacts"]["reviews"]]==["codex"]'

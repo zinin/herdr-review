@@ -8,10 +8,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from herdr_review import PROMPTS_DIR
 from herdr_review.pool import RunnerError
 from herdr_review.report import (
     MAX_ARTIFACT_BYTES,
     TRUNCATION_MARKER,
+    _DECISIONS_LOG_MARKER,
     _decode_bounded,
     _list_regular_files,
     _open_safe_dir,
@@ -92,7 +94,8 @@ class ReportEngineTest(unittest.TestCase):
             (run_dir / "issues.md").write_text(issues_text, encoding="utf-8")
             (run_dir / "decisions.md").write_text(decisions_text, encoding="utf-8")
             (run_dir / "orchestrator.md").write_text(
-                "Persist Phase 5 notes to decisions.md before waiting.\n", encoding="utf-8"
+                "**Decision log (`/run/decisions.md`).** Always append to the end of `/run/decisions.md`.\n",
+                encoding="utf-8",
             )
             # Internal files that must never be exposed
             (run_dir / "runner.log").write_text("SECRET_LOG_LINE\n", encoding="utf-8")
@@ -306,6 +309,24 @@ class ReportEngineTest(unittest.TestCase):
             self.assertEqual(idx_pref["artifacts"]["plan"]["name"], "spec.md")
             idx_fallback = build_report_index(run_dir, st, None)
             self.assertEqual(idx_fallback["artifacts"]["plan"]["name"], "a.md")
+
+    def test_decisions_expected_needs_the_decision_log_heading(self):
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td)
+            st = _make_status(run_dir)
+            legacy = "# Orchestrator\n- What was implemented: Phase 5 decisions.md persistence\n"
+            (run_dir / "orchestrator.md").write_text(legacy, encoding="utf-8")
+            self.assertIs(build_report_index(run_dir, st, None)["decisions_expected"], False)
+
+            (run_dir / "orchestrator.md").write_text(
+                legacy + "**Decision log (`/run/decisions.md`).** Always append to the end of `/run/decisions.md`.\n",
+                encoding="utf-8",
+            )
+            self.assertIs(build_report_index(run_dir, st, None)["decisions_expected"], True)
+
+    def test_orchestrator_prompt_keeps_the_decision_log_marker(self):
+        template = (PROMPTS_DIR / "orchestrator.md").read_text(encoding="utf-8")
+        self.assertIn(_DECISIONS_LOG_MARKER, template)
 
     def test_read_artifact_single_and_multi_selectors_and_errors(self):
         with tempfile.TemporaryDirectory() as td:
@@ -538,7 +559,10 @@ class ReportEngineTest(unittest.TestCase):
             secret_file.write_text("TOP SECRET\n", encoding="utf-8")
             (outside_dir / "passwd.md").write_text("root:x:0:0\n", encoding="utf-8")
             (outside_dir / "ext-plan.md").write_text("External plan\n", encoding="utf-8")
-            (outside_dir / "orch.md").write_text("decisions.md\n", encoding="utf-8")
+            (outside_dir / "orch.md").write_text(
+                "**Decision log (`/run/decisions.md`).** Always append to the end of `/run/decisions.md`.\n",
+                encoding="utf-8",
+            )
 
             # Case 1: symlinked leaf report.md, symlinked reviews/ dir, symlinked plan/ dir, FIFO issues.md, symlinked orchestrator.md
             run1 = base / "run1"

@@ -23,6 +23,7 @@ _FIX_TASK_RE = re.compile(r"^fix-(auto|[0-9]+)\.md$")
 _FIX_ID_RE = re.compile(r"^(?:auto|[0-9]+)$")
 _FILES_CHANGED_RE = re.compile(r"(?m)^## Files changed during the review[ \t]*\r?$")
 _PLAN_COPY_SEP = " (a copy of "
+_DECISIONS_LOG_MARKER = "**Decision log ("
 _SIMPLE_ARTIFACTS: dict[str, str] = {
     "report": "report.md",
     "issues": "issues.md",
@@ -202,7 +203,7 @@ def _plan_filename(run_root: Path, run_json: Mapping | None) -> str | None:
 
 def _decisions_expected(run_root: Path) -> bool:
     res = _read_run_file(run_root, "orchestrator.md")
-    return res is not None and "decisions.md" in res[0]
+    return res is not None and _DECISIONS_LOG_MARKER in res[0]
 
 
 def _uncommitted_paths(run_json: Mapping | None) -> list[str]:
