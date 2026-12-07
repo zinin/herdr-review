@@ -1,13 +1,14 @@
 """Read-only run artifact discovery, hardened file reading, and report formatting."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import copy
 import errno
 import os
 import re
 import stat
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Iterator, Mapping, Sequence
 
 from .gitutil import status_paths
 from .pool import RunnerError
@@ -60,56 +61,66 @@ def _is_safe_part(part: str) -> bool:
     return bool(part) and "/" not in part and "\\" not in part and "\x00" not in part and part not in (".", "..")
 
 
-def _safe_subdir(run_root: Path, *parts: str) -> Path | None:
+@contextmanager
+def _open_safe_dir(run_root: Path, *parts: str) -> Iterator[int | None]:
+    """Open resolved <run_root> and walk subdirectories step-by-step via dir_fd without following symlinks."""
+    if any(not _is_safe_part(part) for part in parts):
+        yield None
+        return
     root = Path(run_root).resolve()
     cur = root
-    for part in parts:
-        if not _is_safe_part(part):
-            return None
-        cur = cur / part
-        try:
-            st = os.lstat(cur)
-        except (FileNotFoundError, NotADirectoryError):
-            return None
-        except OSError as e:
-            raise RunnerError(f"cannot stat {cur}: {e}") from e
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            return None
     try:
-        resolved = cur.resolve(strict=True)
-    except (FileNotFoundError, NotADirectoryError, RuntimeError):
-        return None
+        dfd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     except OSError as e:
-        if e.errno == errno.ELOOP:
-            return None
-        raise RunnerError(f"cannot resolve {cur}: {e}") from e
-    if not resolved.is_relative_to(root):
-        return None
-    return cur
+        if e.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            yield None
+            return
+        raise RunnerError(f"cannot open {root}: {e}") from e
+    try:
+        step_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        for part in parts:
+            cur = cur / part
+            try:
+                next_fd = os.open(part, step_flags, dir_fd=dfd)
+            except OSError as e:
+                if e.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                    os.close(dfd)
+                    dfd = -1
+                    yield None
+                    return
+                raise RunnerError(f"cannot open {cur}: {e}") from e
+            prev_fd = dfd
+            dfd = next_fd
+            os.close(prev_fd)
+        yield dfd
+    finally:
+        if dfd >= 0:
+            os.close(dfd)
 
 
 def _list_regular_files(run_root: Path, *subdir_parts: str) -> list[str]:
     root = Path(run_root).resolve()
-    target = _safe_subdir(root, *subdir_parts) if subdir_parts else root
-    if target is None:
-        return []
     names: list[str] = []
-    try:
-        with os.scandir(target) as it:
-            for entry in it:
-                if not _is_safe_part(entry.name):
-                    continue
-                try:
-                    if entry.is_symlink():
+    with _open_safe_dir(root, *subdir_parts) as dfd:
+        if dfd is None:
+            return []
+        target = root.joinpath(*subdir_parts) if subdir_parts else root
+        try:
+            with os.scandir(dfd) as it:
+                for entry in it:
+                    if not _is_safe_part(entry.name):
                         continue
-                    if entry.is_file(follow_symlinks=False):
-                        names.append(entry.name)
-                except (FileNotFoundError, NotADirectoryError):
-                    continue
-    except (FileNotFoundError, NotADirectoryError):
-        return []
-    except OSError as e:
-        raise RunnerError(f"cannot list {target}: {e}") from e
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_file(follow_symlinks=False):
+                            names.append(entry.name)
+                    except (FileNotFoundError, NotADirectoryError):
+                        continue
+        except (FileNotFoundError, NotADirectoryError):
+            return []
+        except OSError as e:
+            raise RunnerError(f"cannot list {target}: {e}") from e
     return sorted(names)
 
 
@@ -118,46 +129,28 @@ def _read_run_file(run_root: Path, *parts: str) -> tuple[str, bool] | None:
     if not parts or any(not _is_safe_part(p) for p in parts):
         return None
     root = Path(run_root).resolve()
-    parent = _safe_subdir(root, *parts[:-1]) if len(parts) > 1 else root
-    if parent is None:
-        return None
-    candidate = parent / parts[-1]
-    try:
-        lst = os.lstat(candidate)
-    except (FileNotFoundError, NotADirectoryError):
-        return None
-    except OSError as e:
-        raise RunnerError(f"cannot stat {candidate}: {e}") from e
-    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
-        return None
-    try:
-        resolved = candidate.resolve(strict=True)
-    except (FileNotFoundError, NotADirectoryError, RuntimeError):
-        return None
-    except OSError as e:
-        if e.errno == errno.ELOOP:
-            return None
-        raise RunnerError(f"cannot resolve {candidate}: {e}") from e
-    if not resolved.is_relative_to(root):
-        return None
+    candidate = root.joinpath(*parts)
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0)
+    fd = -1
     try:
-        fd = os.open(candidate, flags)
-    except OSError as e:
-        if e.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EISDIR):
-            return None
-        raise RunnerError(f"cannot open {candidate}: {e}") from e
-    try:
-        fst = os.fstat(fd)
-        if not stat.S_ISREG(fst.st_mode):
-            os.close(fd)
-            fd = -1
-            return None
-        with os.fdopen(fd, "rb") as f:
-            fd = -1
-            raw = f.read(MAX_ARTIFACT_BYTES + 1)
-    except OSError as e:
-        raise RunnerError(f"cannot read {candidate}: {e}") from e
+        with _open_safe_dir(root, *parts[:-1]) as dfd:
+            if dfd is None:
+                return None
+            try:
+                fd = os.open(parts[-1], flags, dir_fd=dfd)
+            except OSError as e:
+                if e.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EISDIR):
+                    return None
+                raise RunnerError(f"cannot open {candidate}: {e}") from e
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                return None
+            with os.fdopen(fd, "rb") as f:
+                fd = -1
+                raw = f.read(MAX_ARTIFACT_BYTES + 1)
+        except OSError as e:
+            raise RunnerError(f"cannot read {candidate}: {e}") from e
     finally:
         if fd >= 0:
             os.close(fd)
@@ -300,6 +293,12 @@ def build_report_index(run_dir: Path, status: RunStatus, run_json: Mapping | Non
     run_root = Path(run_dir).resolve()
     run_kind = _run_kind_of(run_json)
     out = copy.deepcopy(status.data)
+    agents = out.get("agents")
+    if isinstance(agents, dict):
+        for agent in agents.values():
+            if isinstance(agent, dict):
+                agent.pop("codex_pane_baseline", None)
+                agent.pop("codex_pane_baseline_generation", None)
     rj = run_json if isinstance(run_json, Mapping) else {}
     raw_uncommitted = rj.get("uncommitted")
     merge_base = out.get("merge_base")

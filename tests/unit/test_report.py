@@ -12,8 +12,9 @@ from herdr_review.report import (
     MAX_ARTIFACT_BYTES,
     TRUNCATION_MARKER,
     _decode_bounded,
+    _list_regular_files,
+    _open_safe_dir,
     _read_run_file,
-    _safe_subdir,
     build_report_index,
     format_artifact_text,
     format_default_text,
@@ -599,19 +600,18 @@ class ReportEngineTest(unittest.TestCase):
                 finally:
                     unreadable.chmod(0o600)
 
-            # ELOOP from Path.resolve(strict=True) (Python 3.10+ symlink loop) returns None cleanly
+            # ELOOP from os.open (on root, subdir, or leaf) returns None cleanly without leaking fds
             (run2 / "report.md").write_text("ok\n", encoding="utf-8")
-            real_resolve = Path.resolve
-            target_sub = run2.resolve() / "reviews"
-            target_leaf = run2.resolve() / "report.md"
+            real_open = os.open
 
-            def fake_resolve(self_path: Path, strict: bool = False) -> Path:
-                if strict and self_path in (target_sub, target_leaf):
+            def fake_open_eloop(path, flags, mode=0o777, *, dir_fd=None):
+                if path in ("reviews", "report.md") and isinstance(dir_fd, int):
                     raise OSError(errno.ELOOP, "Too many levels of symbolic links")
-                return real_resolve(self_path, strict=strict)
+                return real_open(path, flags, mode, dir_fd=dir_fd)
 
-            with mock.patch.object(Path, "resolve", fake_resolve):
-                self.assertIsNone(_safe_subdir(run2, "reviews"))
+            with mock.patch("herdr_review.report.os.open", side_effect=fake_open_eloop):
+                with _open_safe_dir(run2, "reviews") as dfd:
+                    self.assertIsNone(dfd)
                 self.assertIsNone(_read_run_file(run2, "report.md"))
 
     def test_truncation_at_max_artifact_bytes_preserves_utf8_boundary(self):
@@ -711,6 +711,155 @@ class ReportEngineTest(unittest.TestCase):
             (run_dir / "report.md").write_text("# Done\nAll clean\n", encoding="utf-8")
             present2 = format_default_text(run_dir, st, None)
             self.assertEqual(present2, "# Done\nAll clean\n")
+
+    def test_build_report_index_strips_codex_pane_baseline(self):
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td)
+            st = _make_status(run_dir)
+            st.set_phase("finished")
+            large_baseline = "\n".join(f"pane baseline row {i}" for i in range(10_000))
+            st.add_agent(
+                "hrtest-codex",
+                role="reviewer",
+                profile="codex",
+                kind="codex",
+                state="collected",
+                result_ok=True,
+                last_screen="Codex final screen\n",
+                codex_launch_generation=2,
+                codex_pane_baseline=large_baseline,
+                codex_pane_baseline_generation=2,
+            )
+            st.add_agent(
+                "hrtest-claude-opus",
+                role="reviewer",
+                profile="claude-opus",
+                kind="claude",
+                state="collected",
+                result_ok=True,
+                last_screen="Claude final screen\n",
+            )
+            status_before = copy.deepcopy(st.data)
+
+            idx = build_report_index(run_dir, st, None)
+
+            codex_agent = idx["agents"]["hrtest-codex"]
+            self.assertNotIn("codex_pane_baseline", codex_agent)
+            self.assertNotIn("codex_pane_baseline_generation", codex_agent)
+            self.assertEqual(codex_agent["last_screen"], "Codex final screen\n")
+            self.assertEqual(codex_agent["codex_launch_generation"], 2)
+            self.assertEqual(idx["agents"]["hrtest-claude-opus"]["last_screen"], "Claude final screen\n")
+            self.assertNotIn("pane baseline row", json.dumps(idx))
+
+            # status.data must remain unmutated
+            self.assertEqual(st.data, status_before)
+            self.assertEqual(st.data["agents"]["hrtest-codex"]["codex_pane_baseline"], large_baseline)
+            self.assertEqual(st.data["agents"]["hrtest-codex"]["codex_pane_baseline_generation"], 2)
+
+    def test_dir_fd_traversal_prevents_intermediate_symlink_toctou_and_leaks(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            run_dir = base / "run"
+            (run_dir / "a" / "b").mkdir(parents=True)
+            (run_dir / "a" / "b" / "target.md").write_text("SAFE INSIDE\n", encoding="utf-8")
+            (run_dir / "a" / "b" / "other.md").write_text("OTHER\n", encoding="utf-8")
+            outside = base / "outside"
+            (outside / "b").mkdir(parents=True)
+            (outside / "b" / "target.md").write_text("OUTSIDE SECRET\n", encoding="utf-8")
+
+            fds_before = set(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else None
+
+            # Verify step-by-step dir_fd openat traversal and scandir(fd)
+            open_calls: list[tuple[object, int, object]] = []
+            scandir_args: list[object] = []
+            real_open = os.open
+            real_scandir = os.scandir
+
+            def spy_open(path, flags, mode=0o777, *, dir_fd=None):
+                open_calls.append((path, flags, dir_fd))
+                return real_open(path, flags, mode, dir_fd=dir_fd)
+
+            def spy_scandir(path="."):
+                scandir_args.append(path)
+                return real_scandir(path)
+
+            with mock.patch("herdr_review.report.os.open", side_effect=spy_open), mock.patch(
+                "herdr_review.report.os.scandir", side_effect=spy_scandir
+            ):
+                self.assertEqual(_read_run_file(run_dir, "a", "b", "target.md"), ("SAFE INSIDE\n", False))
+                self.assertEqual(_list_regular_files(run_dir, "a", "b"), ["other.md", "target.md"])
+
+            dir_fd_steps = [(p, fl, dfd) for p, fl, dfd in open_calls if isinstance(dfd, int)]
+            step_paths = [p for p, _, _ in dir_fd_steps]
+            self.assertIn("a", step_paths)
+            self.assertIn("b", step_paths)
+            self.assertIn("target.md", step_paths)
+            for p, fl, _ in dir_fd_steps:
+                self.assertTrue(fl & os.O_NOFOLLOW, f"expected O_NOFOLLOW for {p!r}")
+                if p in ("a", "b"):
+                    self.assertTrue(fl & os.O_DIRECTORY, f"expected O_DIRECTORY for subdir {p!r}")
+            self.assertTrue(scandir_args and all(isinstance(arg, int) for arg in scandir_args))
+
+            # Real TOCTOU simulation: swap `a` to symlink -> `outside` immediately after opening `a`
+            swapped = False
+
+            def swap_after_a(path, flags, mode=0o777, *, dir_fd=None):
+                nonlocal swapped
+                fd = real_open(path, flags, mode, dir_fd=dir_fd)
+                if not swapped and path == "a" and isinstance(dir_fd, int):
+                    swapped = True
+                    (run_dir / "a").rename(run_dir / "a_moved")
+                    (run_dir / "a").symlink_to(outside)
+                return fd
+
+            with mock.patch("herdr_review.report.os.open", side_effect=swap_after_a):
+                res = _read_run_file(run_dir, "a", "b", "target.md")
+            self.assertTrue(swapped)
+            self.assertEqual(res, ("SAFE INSIDE\n", False))
+            # Now that `a` is a symlink before traversal starts, both read and list reject it
+            self.assertIsNone(_read_run_file(run_dir, "a", "b", "target.md"))
+            self.assertEqual(_list_regular_files(run_dir, "a", "b"), [])
+
+            # Real on-disk symlink loops return None / [] cleanly
+            (run_dir / "loop_dir").symlink_to(run_dir / "loop_dir")
+            (run_dir / "loop_file.md").symlink_to(run_dir / "loop_file.md")
+            self.assertEqual(_list_regular_files(run_dir, "loop_dir"), [])
+            self.assertIsNone(_read_run_file(run_dir, "loop_dir", "x.md"))
+            self.assertIsNone(_read_run_file(run_dir, "loop_file.md"))
+
+            # Simulated ELOOP from os.open on subdir (macOS behavior) and leaf closes fds cleanly
+            (run_dir / "real_sub").mkdir()
+            (run_dir / "real_sub" / "ok.md").write_text("ok\n", encoding="utf-8")
+
+            def eloop_on_target(target_name: str):
+                def _fake_open(path, flags, mode=0o777, *, dir_fd=None):
+                    if path == target_name and isinstance(dir_fd, int):
+                        raise OSError(errno.ELOOP, "Too many levels of symbolic links")
+                    return real_open(path, flags, mode, dir_fd=dir_fd)
+                return _fake_open
+
+            with mock.patch("herdr_review.report.os.open", side_effect=eloop_on_target("real_sub")):
+                self.assertIsNone(_read_run_file(run_dir, "real_sub", "ok.md"))
+                self.assertEqual(_list_regular_files(run_dir, "real_sub"), [])
+            with mock.patch("herdr_review.report.os.open", side_effect=eloop_on_target("ok.md")):
+                self.assertIsNone(_read_run_file(run_dir, "real_sub", "ok.md"))
+
+            # Unreadable subdir raises RunnerError without leaking parent dir_fd
+            if os.geteuid() != 0:
+                locked = run_dir / "locked_sub"
+                locked.mkdir()
+                locked.chmod(0o000)
+                try:
+                    with self.assertRaises(RunnerError):
+                        _list_regular_files(run_dir, "locked_sub")
+                    with self.assertRaises(RunnerError):
+                        _read_run_file(run_dir, "locked_sub", "file.md")
+                finally:
+                    locked.chmod(0o700)
+
+            if fds_before is not None:
+                fds_after = set(os.listdir("/proc/self/fd"))
+                self.assertEqual(fds_after, fds_before, f"leaked file descriptors: {fds_after - fds_before}")
 
 
 if __name__ == "__main__":
