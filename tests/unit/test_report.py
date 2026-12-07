@@ -1,0 +1,690 @@
+import copy
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+from herdr_review.pool import RunnerError
+from herdr_review.report import (
+    MAX_ARTIFACT_BYTES,
+    TRUNCATION_MARKER,
+    _decode_bounded,
+    build_report_index,
+    format_artifact_text,
+    format_default_text,
+    format_reviews_text,
+    read_artifact,
+    read_reviews,
+)
+from herdr_review.status import RunStatus
+
+
+def _make_status(run_dir: Path, **fields) -> RunStatus:
+    defaults = {
+        "run_id": "hrtest",
+        "repo": "/tmp/repo",
+        "branch": "feat/demo",
+        "base": "main",
+        "merge_base": "aaaa1111",
+        "autodecide": False,
+        "layout": "tabs",
+    }
+    defaults.update(fields)
+    st = RunStatus.create(run_dir, **defaults)
+    return st
+
+
+class ReportEngineTest(unittest.TestCase):
+    def test_build_report_index_metadata_and_artifacts(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run_dir = root / "20261207-120000-hrtest"
+            run_dir.mkdir()
+            (run_dir / "plan").mkdir()
+            (run_dir / "reviews").mkdir()
+            (run_dir / "agy").mkdir()
+            (run_dir / "wrappers").mkdir()
+            latest = root / "latest"
+            latest.symlink_to(run_dir.name)
+
+            st = _make_status(run_dir, commits=["1111aaa", "2222bbb"])
+            st.set_phase("finished")
+            st.add_agent(
+                "hrtest-claude-opus",
+                role="reviewer",
+                profile="claude-opus",
+                kind="claude",
+                state="collected",
+                result_ok=True,
+            )
+            st.add_agent(
+                "hrtest-codex",
+                role="reviewer",
+                profile="codex",
+                kind="codex",
+                state="failed",
+                result_ok=False,
+            )
+            st.add_agent(
+                "hrtest-fixer",
+                role="fixer",
+                profile="claude-opus",
+                kind="claude",
+                state="idle",
+                result_ok=False,
+            )
+
+            plan_copy = run_dir / "plan" / "spec.md"
+            plan_text = "# Spec\nDo the thing.\n"
+            plan_copy.write_text(plan_text, encoding="utf-8")
+
+            report_text = "# Review Report\nAll done.\n"
+            issues_text = "| # | Severity |\n|---|---|\n| 1 | Critical |\n"
+            decisions_text = "## [Спорное 1/1] #1 Title\n### Итог\nOK\n"
+            (run_dir / "report.md").write_text(report_text, encoding="utf-8")
+            (run_dir / "issues.md").write_text(issues_text, encoding="utf-8")
+            (run_dir / "decisions.md").write_text(decisions_text, encoding="utf-8")
+            (run_dir / "orchestrator.md").write_text(
+                "Persist Phase 5 notes to decisions.md before waiting.\n", encoding="utf-8"
+            )
+            # Internal files that must never be exposed
+            (run_dir / "runner.log").write_text("SECRET_LOG_LINE\n", encoding="utf-8")
+            (run_dir / "agy" / "state.json").write_text('{"secret": true}\n', encoding="utf-8")
+            (run_dir / "wrappers" / "cmd").write_text("#!/bin/sh\n", encoding="utf-8")
+
+            fix_reports = {
+                "auto": "Auto fixes applied.\n",
+                "10": "Fix 10 applied.\nLine 2.\n",
+                "2": "Fix 2 applied.\n",
+            }
+            for fid, text in fix_reports.items():
+                (run_dir / f"fix-{fid}-report.md").write_text(text, encoding="utf-8")
+
+            fix_task_heads = {
+                "auto": "## Fixes to apply\n- fix A\n- fix B",
+                "10": "Issue: #10\nDecision: keep it simple",
+                "2": "Issue: #2\nLocation: a.py:10",
+            }
+            boilerplate = "\n\n## Files changed during the review\nLong boilerplate " + ("x" * 500) + "\n"
+            for fid, head in fix_task_heads.items():
+                (run_dir / f"fix-{fid}.md").write_text(head + boilerplate, encoding="utf-8")
+
+            rev_opus = "### Assessment\nLooks good.\n"
+            rev_codex = "Partial output"
+            rev_extra = "Extra reviewer notes.\n"
+            (run_dir / "reviews" / "claude-opus.md").write_text(rev_opus, encoding="utf-8")
+            (run_dir / "reviews" / "codex.md").write_text(rev_codex, encoding="utf-8")
+            (run_dir / "reviews" / "extra.md").write_text(rev_extra, encoding="utf-8")
+
+            run_json = {
+                "run_kind": "review",
+                "scope": "commits",
+                "head": "deadbeef",
+                "merge_base": "aaaa1111",
+                "description": "implement report",
+                "plan": f"{plan_copy} (a copy of /outside/spec.md)",
+                "close_agents_on_finish": True,
+                "herdr_socket_path": "/tmp/herdr.sock",
+                "herdr_session": "sess-secret",
+                "uncommitted": [
+                    " M a.txt",
+                    '?? "my notes/"',
+                    'R  "old name.txt" -> "new name.txt"',
+                    " M a.txt",
+                ],
+                "reviewers": [
+                    {
+                        "name": "hrtest-claude-opus",
+                        "profile": "claude-opus",
+                        "kind": "claude",
+                        "args": ["--model", "opus"],
+                        "env_keys": ["ANTHROPIC_API_KEY"],
+                    },
+                    {
+                        "name": "hrtest-codex",
+                        "profile": "codex",
+                        "kind": "codex",
+                        "args": ["--full-auto"],
+                        "env_keys": ["OPENAI_API_KEY"],
+                    },
+                ],
+            }
+
+            status_before = copy.deepcopy(st.data)
+            log_before = (run_dir / "runner.log").read_text(encoding="utf-8")
+            status_file_before = (run_dir / "status.json").read_text(encoding="utf-8")
+
+            # Pass via `latest` symlink to verify resolved run_dir
+            idx = build_report_index(latest, st, run_json)
+
+            self.assertEqual(idx["run_dir"], str(run_dir.resolve()))
+            self.assertEqual(idx["run_kind"], "review")
+            self.assertIs(idx["decisions_expected"], True)
+            self.assertEqual(idx["scope"], "commits")
+            self.assertEqual(idx["head"], "deadbeef")
+            self.assertEqual(idx["merge_base"], "aaaa1111")
+            self.assertEqual(idx["description"], "implement report")
+            self.assertEqual(idx["plan"], run_json["plan"])
+            self.assertIs(idx["close_agents_on_finish"], True)
+            self.assertEqual(
+                idx["uncommitted_paths"],
+                ["a.txt", "my notes/", "old name.txt", "new name.txt"],
+            )
+
+            for secret_key in ("herdr_socket_path", "herdr_session", "reviewers", "args", "env_keys"):
+                self.assertNotIn(secret_key, idx)
+            serialized = json.dumps(idx)
+            for secret_val in ("/tmp/herdr.sock", "sess-secret", "ANTHROPIC_API_KEY", "--full-auto", "SECRET_LOG_LINE"):
+                self.assertNotIn(secret_val, serialized)
+
+            # Caller's status.data and disk files must not be mutated
+            self.assertEqual(st.data, status_before)
+            self.assertNotIn("artifacts", st.data)
+            self.assertEqual((run_dir / "runner.log").read_text(encoding="utf-8"), log_before)
+            self.assertEqual((run_dir / "status.json").read_text(encoding="utf-8"), status_file_before)
+
+            artifacts = idx["artifacts"]
+            self.assertEqual(
+                artifacts["report"],
+                {"name": "report.md", "bytes": len(report_text.encode("utf-8")), "lines": 2},
+            )
+            self.assertEqual(
+                artifacts["issues"],
+                {"name": "issues.md", "bytes": len(issues_text.encode("utf-8")), "lines": 3},
+            )
+            self.assertEqual(
+                artifacts["decisions"],
+                {"name": "decisions.md", "bytes": len(decisions_text.encode("utf-8")), "lines": 3},
+            )
+            self.assertEqual(
+                artifacts["plan"],
+                {"name": "spec.md", "bytes": len(plan_text.encode("utf-8")), "lines": 2},
+            )
+
+            self.assertEqual([x["id"] for x in artifacts["fix_reports"]], ["auto", "2", "10"])
+            self.assertEqual(
+                artifacts["fix_reports"][0],
+                {"id": "auto", "name": "fix-auto-report.md", "bytes": len(fix_reports["auto"].encode("utf-8")), "lines": 1},
+            )
+            self.assertEqual(
+                artifacts["fix_reports"][2],
+                {"id": "10", "name": "fix-10-report.md", "bytes": len(fix_reports["10"].encode("utf-8")), "lines": 2},
+            )
+
+            self.assertEqual([x["id"] for x in artifacts["fix_tasks"]], ["auto", "2", "10"])
+            for entry in artifacts["fix_tasks"]:
+                expected_head = fix_task_heads[entry["id"]]
+                self.assertEqual(entry["name"], f"fix-{entry['id']}.md")
+                self.assertEqual(entry["bytes"], len(expected_head.encode("utf-8")))
+                self.assertEqual(entry["lines"], len(expected_head.splitlines()))
+
+            self.assertEqual([r["profile"] for r in artifacts["reviews"]], ["claude-opus", "codex", "extra"])
+            self.assertEqual(
+                artifacts["reviews"][0],
+                {
+                    "profile": "claude-opus",
+                    "name": "claude-opus.md",
+                    "state": "collected",
+                    "result_ok": True,
+                    "collected": True,
+                    "bytes": len(rev_opus.encode("utf-8")),
+                    "lines": 2,
+                },
+            )
+            self.assertEqual(
+                artifacts["reviews"][1],
+                {
+                    "profile": "codex",
+                    "name": "codex.md",
+                    "state": "failed",
+                    "result_ok": False,
+                    "collected": False,
+                    "bytes": len(rev_codex.encode("utf-8")),
+                    "lines": 1,
+                },
+            )
+            self.assertEqual(
+                artifacts["reviews"][2],
+                {
+                    "profile": "extra",
+                    "name": "extra.md",
+                    "state": None,
+                    "result_ok": False,
+                    "collected": False,
+                    "bytes": len(rev_extra.encode("utf-8")),
+                    "lines": 1,
+                },
+            )
+
+    def test_missing_run_json_and_non_staged_plan(self):
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td)
+            st = _make_status(run_dir, merge_base=None)
+
+            idx = build_report_index(run_dir, st, None)
+            self.assertEqual(idx["run_kind"], "review")
+            for key in ("scope", "head", "merge_base", "description", "plan", "uncommitted", "close_agents_on_finish"):
+                self.assertIsNone(idx[key], key)
+            self.assertEqual(idx["uncommitted_paths"], [])
+            self.assertIs(idx["decisions_expected"], False)
+            self.assertIsNone(idx["artifacts"]["plan"])
+            self.assertIsNone(idx["artifacts"]["report"])
+            self.assertEqual(idx["artifacts"]["fix_reports"], [])
+            self.assertEqual(idx["artifacts"]["fix_tasks"], [])
+            self.assertEqual(idx["artifacts"]["reviews"], [])
+
+            # Free-text plan or in-repo path with no plan/ directory => artifacts["plan"] is None
+            for plan_val in ("Build feature X with unit tests", "docs/plan.md", "(not provided)"):
+                idx_plan = build_report_index(
+                    run_dir,
+                    st,
+                    {"run_kind": "review", "plan": plan_val, "merge_base": "bbbb2222"},
+                )
+                self.assertIsNone(idx_plan["artifacts"]["plan"])
+                self.assertEqual(idx_plan["merge_base"], "bbbb2222")
+
+            # Invalid run_kind in run_json converts SessionError to RunnerError
+            with self.assertRaises(RunnerError):
+                build_report_index(run_dir, st, {"run_kind": "unknown-kind"})
+
+            # Staged plan/ directory: prefers basename from run_json["plan"], else first sorted filename
+            (run_dir / "plan").mkdir()
+            (run_dir / "plan" / "a.md").write_text("Plan A\n", encoding="utf-8")
+            (run_dir / "plan" / "spec.md").write_text("Plan Spec\n", encoding="utf-8")
+            idx_pref = build_report_index(
+                run_dir,
+                st,
+                {"run_kind": "review", "plan": f"{run_dir / 'plan' / 'spec.md'} (a copy of /outside/spec.md)"},
+            )
+            self.assertEqual(idx_pref["artifacts"]["plan"]["name"], "spec.md")
+            idx_fallback = build_report_index(run_dir, st, None)
+            self.assertEqual(idx_fallback["artifacts"]["plan"]["name"], "a.md")
+
+    def test_read_artifact_single_and_multi_selectors_and_errors(self):
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td)
+            resolved_dir = str(run_dir.resolve())
+            st = _make_status(run_dir)
+            (run_dir / "plan").mkdir()
+            (run_dir / "plan" / "plan.md").write_text("Step 1\n", encoding="utf-8")
+            (run_dir / "report.md").write_text("Final report\n", encoding="utf-8")
+            (run_dir / "issues.md").write_text("Issues table", encoding="utf-8")
+            (run_dir / "decisions.md").write_text("Decision log\n", encoding="utf-8")
+            (run_dir / "fix-auto-report.md").write_text("Auto done\n", encoding="utf-8")
+            (run_dir / "fix-2-report.md").write_text("Fix 2 done", encoding="utf-8")
+            (run_dir / "fix-10-report.md").write_text("Fix 10 done\n", encoding="utf-8")
+            (run_dir / "fix-auto.md").write_text(
+                "## Fixes to apply\n- a\n\n## Files changed during the review\nignored\n",
+                encoding="utf-8",
+            )
+            (run_dir / "fix-2.md").write_text(
+                "Issue: #2\nDecision: yes\n\n## Files changed during the review\nignored\n",
+                encoding="utf-8",
+            )
+
+            run_json = {"run_kind": "review", "plan": f"{run_dir / 'plan' / 'plan.md'} (a copy of /tmp/p.md)"}
+
+            for sel, expected_name, expected_content in (
+                ("report", "report.md", "Final report\n"),
+                ("issues", "issues.md", "Issues table"),
+                ("decisions", "decisions.md", "Decision log\n"),
+                ("plan", "plan.md", "Step 1\n"),
+                ("fix-report:auto", "fix-auto-report.md", "Auto done\n"),
+                ("fix-report:2", "fix-2-report.md", "Fix 2 done"),
+                ("fix-task:2", "fix-2.md", "Issue: #2\nDecision: yes"),
+            ):
+                payload = read_artifact(run_dir, st, run_json, sel)
+                self.assertEqual(
+                    payload,
+                    {
+                        "run_dir": resolved_dir,
+                        "artifact": sel,
+                        "name": expected_name,
+                        "content": expected_content,
+                        "truncated": False,
+                    },
+                )
+                rendered = format_artifact_text(payload)
+                expected_rendered = expected_content if expected_content.endswith("\n") else expected_content + "\n"
+                self.assertEqual(rendered, expected_rendered)
+
+            multi_reports = read_artifact(run_dir, st, run_json, "fix-reports")
+            self.assertEqual(
+                multi_reports,
+                {
+                    "run_dir": resolved_dir,
+                    "artifact": "fix-reports",
+                    "items": [
+                        {"id": "auto", "name": "fix-auto-report.md", "content": "Auto done\n", "truncated": False},
+                        {"id": "2", "name": "fix-2-report.md", "content": "Fix 2 done", "truncated": False},
+                        {"id": "10", "name": "fix-10-report.md", "content": "Fix 10 done\n", "truncated": False},
+                    ],
+                },
+            )
+            self.assertEqual(
+                format_artifact_text(multi_reports),
+                "--- fix-auto-report.md ---\nAuto done\n\n"
+                "--- fix-2-report.md ---\nFix 2 done\n\n"
+                "--- fix-10-report.md ---\nFix 10 done\n",
+            )
+
+            multi_tasks = read_artifact(run_dir, st, run_json, "fix-tasks")
+            self.assertEqual(
+                multi_tasks,
+                {
+                    "run_dir": resolved_dir,
+                    "artifact": "fix-tasks",
+                    "items": [
+                        {"id": "auto", "name": "fix-auto.md", "content": "## Fixes to apply\n- a", "truncated": False},
+                        {"id": "2", "name": "fix-2.md", "content": "Issue: #2\nDecision: yes", "truncated": False},
+                    ],
+                },
+            )
+            self.assertEqual(
+                format_artifact_text(multi_tasks),
+                "--- fix-auto.md ---\n## Fixes to apply\n- a\n\n"
+                "--- fix-2.md ---\nIssue: #2\nDecision: yes\n",
+            )
+
+            # Error cases: missing, empty lists, unknown selector, path-traversal / invalid ids
+            for bad in (
+                "bogus",
+                "fix-report:../status",
+                "fix-task:bogus",
+                "fix-report:99",
+                "fix-task:99",
+                "fix-report:",
+                "fix-report:2\n",
+                "fix-task:1/2",
+            ):
+                with self.assertRaises(RunnerError, msg=f"expected RunnerError for {bad!r}"):
+                    read_artifact(run_dir, st, run_json, bad)
+
+            with tempfile.TemporaryDirectory() as empty_td:
+                empty_dir = Path(empty_td)
+                empty_st = _make_status(empty_dir)
+                for sel in ("report", "issues", "decisions", "plan", "fix-reports", "fix-tasks"):
+                    with self.assertRaises(RunnerError, msg=f"expected RunnerError for missing {sel!r}"):
+                        read_artifact(empty_dir, empty_st, None, sel)
+
+    def test_fix_task_header_edge_cases(self):
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td)
+            st = _make_status(run_dir)
+            (run_dir / "fix-auto.md").write_bytes(
+                b"## Fixes to apply\r\n- item 1\r\n\r\n## Files changed during the review  \r\nboilerplate\r\n"
+            )
+            no_heading_text = "Standalone fix instructions\nwith two lines\n"
+            (run_dir / "fix-1.md").write_text(no_heading_text, encoding="utf-8")
+            (run_dir / "fix-2.md").write_text("", encoding="utf-8")
+            (run_dir / "fix-3.md").write_text("## Files changed during the review\nonly boilerplate\n", encoding="utf-8")
+
+            idx = build_report_index(run_dir, st, None)
+            tasks_idx = {entry["id"]: entry for entry in idx["artifacts"]["fix_tasks"]}
+            self.assertEqual(list(tasks_idx), ["auto", "1", "2", "3"])
+
+            auto_res = read_artifact(run_dir, st, None, "fix-task:auto")
+            self.assertEqual(auto_res["content"], "## Fixes to apply\r\n- item 1")
+            self.assertEqual(tasks_idx["auto"]["bytes"], len(auto_res["content"].encode("utf-8")))
+            self.assertEqual(tasks_idx["auto"]["lines"], 2)
+
+            one_res = read_artifact(run_dir, st, None, "fix-task:1")
+            self.assertEqual(one_res["content"], no_heading_text)
+            self.assertEqual(tasks_idx["1"]["bytes"], len(no_heading_text.encode("utf-8")))
+            self.assertEqual(tasks_idx["1"]["lines"], 2)
+
+            two_res = read_artifact(run_dir, st, None, "fix-task:2")
+            self.assertEqual(two_res["content"], "")
+            self.assertEqual(tasks_idx["2"]["bytes"], 0)
+            self.assertEqual(tasks_idx["2"]["lines"], 0)
+
+            three_res = read_artifact(run_dir, st, None, "fix-task:3")
+            self.assertEqual(three_res["content"], "")
+            self.assertEqual(tasks_idx["3"]["bytes"], 0)
+            self.assertEqual(tasks_idx["3"]["lines"], 0)
+
+    def test_read_reviews_selective_dedup_and_traversal_rejection(self):
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td)
+            resolved_dir = str(run_dir.resolve())
+            (run_dir / "reviews").mkdir()
+            (run_dir / "reviews" / "claude-opus.md").write_text("Opus review\n", encoding="utf-8")
+            (run_dir / "reviews" / "codex.md").write_text("Codex review", encoding="utf-8")
+            st = _make_status(run_dir)
+            st.add_agent(
+                "hrtest-claude-opus",
+                role="reviewer",
+                profile="claude-opus",
+                kind="claude",
+                state="collected",
+                result_ok=True,
+            )
+            st.add_agent(
+                "hrtest-codex",
+                role="reviewer",
+                profile="codex",
+                kind="codex",
+                state="failed",
+                result_ok=False,
+            )
+            run_json = {
+                "run_kind": "review",
+                "reviewers": [{"profile": "claude-opus"}, {"profile": "codex"}],
+            }
+
+            single = read_reviews(run_dir, st, run_json, ["codex"])
+            self.assertEqual(
+                single,
+                {
+                    "run_dir": resolved_dir,
+                    "reviews": {
+                        "codex": {
+                            "path": str(run_dir.resolve() / "reviews" / "codex.md"),
+                            "state": "failed",
+                            "result_ok": False,
+                            "collected": False,
+                            "content": "Codex review",
+                            "truncated": False,
+                        }
+                    },
+                },
+            )
+            self.assertEqual(format_reviews_text(single), "Codex review\n")
+
+            multi = read_reviews(run_dir, st, run_json, ["codex", "claude-opus", "codex"])
+            self.assertEqual(list(multi["reviews"]), ["codex", "claude-opus"])
+            self.assertTrue(multi["reviews"]["claude-opus"]["collected"])
+            self.assertEqual(
+                format_reviews_text(multi),
+                "--- review: codex ---\nCodex review\n\n"
+                "--- review: claude-opus ---\nOpus review\n",
+            )
+
+            with self.assertRaises(RunnerError) as ctx:
+                read_reviews(run_dir, st, run_json, ["gemini"])
+            msg = str(ctx.exception)
+            self.assertIn("gemini", msg)
+            self.assertIn("claude-opus", msg)
+            self.assertIn("codex", msg)
+
+            for bad_profile in ("../run", "a/b", "..", ".", "", "a\\b"):
+                with self.assertRaises(RunnerError, msg=f"expected RunnerError for {bad_profile!r}"):
+                    read_reviews(run_dir, st, run_json, [bad_profile])
+
+            with self.assertRaises(RunnerError):
+                read_reviews(run_dir, st, run_json, [])
+
+    def test_symlink_rejection_leaf_and_directories(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            outside_dir = base / "outside"
+            outside_dir.mkdir()
+            secret_file = outside_dir / "secret.txt"
+            secret_file.write_text("TOP SECRET\n", encoding="utf-8")
+            (outside_dir / "passwd.md").write_text("root:x:0:0\n", encoding="utf-8")
+            (outside_dir / "ext-plan.md").write_text("External plan\n", encoding="utf-8")
+            (outside_dir / "orch.md").write_text("decisions.md\n", encoding="utf-8")
+
+            # Case 1: symlinked leaf report.md, symlinked reviews/ dir, symlinked plan/ dir, FIFO issues.md, symlinked orchestrator.md
+            run1 = base / "run1"
+            run1.mkdir()
+            st1 = _make_status(run1)
+            (run1 / "report.md").symlink_to(secret_file)
+            (run1 / "reviews").symlink_to(outside_dir)
+            (run1 / "plan").symlink_to(outside_dir)
+            (run1 / "orchestrator.md").symlink_to(outside_dir / "orch.md")
+            os.mkfifo(run1 / "issues.md")
+
+            idx1 = build_report_index(run1, st1, None)
+            self.assertIsNone(idx1["artifacts"]["report"])
+            self.assertIsNone(idx1["artifacts"]["issues"])
+            self.assertIsNone(idx1["artifacts"]["plan"])
+            self.assertEqual(idx1["artifacts"]["reviews"], [])
+            self.assertIs(idx1["decisions_expected"], False)
+
+            for sel in ("report", "issues", "plan"):
+                with self.assertRaises(RunnerError):
+                    read_artifact(run1, st1, None, sel)
+            with self.assertRaises(RunnerError):
+                read_reviews(run1, st1, None, ["passwd"])
+            # format_default_text must fall back rather than leaking symlinked report.md
+            fallback = format_default_text(run1, st1, None)
+            self.assertNotIn("TOP SECRET", fallback)
+            self.assertIn("report.md ещё не создан", fallback)
+
+            # Case 2: real reviews/ dir containing symlinked evil.md, intra-dir symlink to runner.log,
+            # plus subdirectory named issues.md
+            run2 = base / "run2"
+            run2.mkdir()
+            st2 = _make_status(run2)
+            (run2 / "reviews").mkdir()
+            (run2 / "runner.log").write_text("INTERNAL LOG\n", encoding="utf-8")
+            (run2 / "decisions.md").symlink_to(run2 / "runner.log")
+            (run2 / "reviews" / "evil.md").symlink_to(secret_file)
+            (run2 / "reviews" / "good.md").write_text("Good review\n", encoding="utf-8")
+            (run2 / "issues.md").mkdir()
+
+            idx2 = build_report_index(run2, st2, None)
+            self.assertIsNone(idx2["artifacts"]["issues"])
+            self.assertIsNone(idx2["artifacts"]["decisions"])
+            self.assertEqual([r["profile"] for r in idx2["artifacts"]["reviews"]], ["good"])
+            with self.assertRaises(RunnerError):
+                read_artifact(run2, st2, None, "issues")
+            with self.assertRaises(RunnerError):
+                read_artifact(run2, st2, None, "decisions")
+            with self.assertRaises(RunnerError):
+                read_reviews(run2, st2, None, ["evil"])
+
+            # Unexpected OSError (e.g. permission denied on regular file) raises RunnerError
+            if os.geteuid() != 0:
+                unreadable = run2 / "report.md"
+                unreadable.write_text("hidden\n", encoding="utf-8")
+                unreadable.chmod(0o000)
+                try:
+                    with self.assertRaises(RunnerError):
+                        read_artifact(run2, st2, None, "report")
+                finally:
+                    unreadable.chmod(0o600)
+
+    def test_truncation_at_max_artifact_bytes_preserves_utf8_boundary(self):
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td)
+            (run_dir / "reviews").mkdir()
+            st = _make_status(run_dir)
+            # 1-byte 'a' + repeated 2-byte 'ж' so byte MAX_ARTIFACT_BYTES splits a 2-byte character
+            big_text = "a" + ("ж" * (MAX_ARTIFACT_BYTES // 2 + 100))
+            (run_dir / "report.md").write_text(big_text, encoding="utf-8")
+            (run_dir / "fix-1-report.md").write_text(big_text, encoding="utf-8")
+            (run_dir / "reviews" / "codex.md").write_text(big_text, encoding="utf-8")
+            (run_dir / "reviews" / "opus.md").write_text("Short review\n", encoding="utf-8")
+
+            art = read_artifact(run_dir, st, None, "report")
+            self.assertIs(art["truncated"], True)
+            self.assertNotIn("\ufffd", art["content"])
+            self.assertLessEqual(len(art["content"].encode("utf-8")), MAX_ARTIFACT_BYTES)
+            self.assertTrue(art["content"].startswith("aж"))
+
+            default_text = format_default_text(run_dir, st, None)
+            self.assertTrue(default_text.endswith(TRUNCATION_MARKER + "\n"))
+            self.assertNotIn("\ufffd", default_text)
+
+            single_art_text = format_artifact_text(art)
+            self.assertTrue(single_art_text.endswith(TRUNCATION_MARKER + "\n"))
+
+            multi_art = read_artifact(run_dir, st, None, "fix-reports")
+            self.assertIs(multi_art["items"][0]["truncated"], True)
+            self.assertNotIn("\ufffd", multi_art["items"][0]["content"])
+            multi_art_text = format_artifact_text(multi_art)
+            self.assertIn(TRUNCATION_MARKER, multi_art_text)
+
+            rev = read_reviews(run_dir, st, None, ["codex"])
+            self.assertIs(rev["reviews"]["codex"]["truncated"], True)
+            self.assertNotIn("\ufffd", rev["reviews"]["codex"]["content"])
+            self.assertTrue(format_reviews_text(rev).endswith(TRUNCATION_MARKER + "\n"))
+
+            multi_rev = read_reviews(run_dir, st, None, ["codex", "opus"])
+            multi_rev_text = format_reviews_text(multi_rev)
+            self.assertIn("--- review: codex ---\n", multi_rev_text)
+            self.assertIn(TRUNCATION_MARKER + "\n\n--- review: opus ---\nShort review\n", multi_rev_text)
+
+            # Verify 3-byte (€) and 4-byte (😀) UTF-8 splits at every intermediate cut byte
+            for ch in ("€", "😀"):
+                raw = ("a" + ch * 3).encode("utf-8")
+                char_len = len(ch.encode("utf-8"))
+                for cut in range(1, char_len):
+                    text, trunc = _decode_bounded(raw, limit=1 + cut)
+                    self.assertIs(trunc, True)
+                    self.assertEqual(text, "a")
+                    self.assertNotIn("\ufffd", text)
+                text_full, trunc_full = _decode_bounded(raw, limit=1 + char_len)
+                self.assertIs(trunc_full, True)
+                self.assertEqual(text_full, "a" + ch)
+                self.assertNotIn("\ufffd", text_full)
+
+    def test_format_default_text_present_empty_and_aborted_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td)
+            resolved_dir = str(run_dir.resolve())
+            st = _make_status(run_dir)
+            st.set_phase("reviewing")
+
+            # Missing report.md
+            missing = format_default_text(run_dir, st, None)
+            self.assertEqual(
+                missing,
+                f"run hrtest  phase: reviewing — report.md ещё не создан\ndir: {resolved_dir}\n",
+            )
+
+            # Whitespace-only report.md
+            (run_dir / "report.md").write_text("   \n\t\n", encoding="utf-8")
+            blank = format_default_text(run_dir, st, None)
+            self.assertEqual(
+                blank,
+                f"run hrtest  phase: reviewing — report.md ещё не создан\ndir: {resolved_dir}\n",
+            )
+
+            # Aborted with abort_reason
+            st.set("abort_reason", "orchestrator failed to start")
+            st.set_phase("aborted")
+            aborted = format_default_text(run_dir, st, None)
+            self.assertEqual(
+                aborted,
+                f"run hrtest  phase: aborted — report.md ещё не создан\n"
+                f"dir: {resolved_dir}\n"
+                f"abort_reason: orchestrator failed to start\n",
+            )
+
+            # Non-empty report.md (without trailing newline -> gets trailing newline)
+            (run_dir / "report.md").write_text("# Done\nAll clean", encoding="utf-8")
+            present = format_default_text(run_dir, st, None)
+            self.assertEqual(present, "# Done\nAll clean\n")
+
+            # Non-empty report.md (already with trailing newline -> verbatim)
+            (run_dir / "report.md").write_text("# Done\nAll clean\n", encoding="utf-8")
+            present2 = format_default_text(run_dir, st, None)
+            self.assertEqual(present2, "# Done\nAll clean\n")
+
+
+if __name__ == "__main__":
+    unittest.main()
