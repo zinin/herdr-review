@@ -269,6 +269,11 @@ class SkillAgyContractTest(unittest.TestCase):
         self.assertRegex(text, r"(?i)re-?check.*once|once.*re-?check")
         # Git audit discipline, scope/attribution safeguards, lost-context fallback, and read-only guard.
         self.assertIn('git -C "<repo>"', text)
+        self.assertIn('git -C "<repo>" diff HEAD --stat', text)
+        self.assertIn('git -C "<repo>" diff HEAD -- <paths>', text)
+        self.assertNotIn('git -C "<repo>" diff --stat', text)
+        self.assertNotIn('git -C "<repo>" diff -- <paths>', text)
+        self.assertRegex(text, r"(?i)untracked.*\?\?.*read.*<repo>")
         self.assertIn("после прогона (не фиксер)", text)
         self.assertIn("uncommitted_paths", text)
         self.assertIn("worktree", text)

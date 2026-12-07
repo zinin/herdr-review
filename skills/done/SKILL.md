@@ -110,15 +110,16 @@ git -C "<repo>" log --oneline --first-parent <start_ref>..HEAD
   - Check that no commit in `commits` touched any path in `uncommitted_paths`, alongside checking `drift` and `drift_status`.
 
 - **In `worktree` scope, or whenever `report` / `fix-reports` note `applied, not committed` / «применено, не закоммичено»:**
-  - Start with `status --short` and `diff --stat`, then inspect `diff` only for the paths named in `issues` / `fix-tasks` / `fix-reports`:
+  - Start with `status --short` and `diff HEAD --stat` (using `HEAD` so staged hunks are included), then inspect `diff HEAD` only for the paths named in `issues` / `fix-tasks` / `fix-reports`:
 
 ```bash
 git -C "<repo>" status --short
-git -C "<repo>" diff --stat
-git -C "<repo>" diff -- <paths>
+git -C "<repo>" diff HEAD --stat
+git -C "<repo>" diff HEAD -- <paths>
 ```
 
-  - Explicitly tell the user that in `worktree` or uncommitted-fix mode the fixer's edits live alongside the user's own uncommitted work and cannot be cleanly attributed from `git diff` alone — never claim «фиксер изменил X» based solely on an uncommitted diff.
+  - For any new untracked (`??`) file shown by `status --short` and named in `issues` / `fix-tasks` / `fix-reports`, read that file directly in `<repo>`.
+  - Explicitly tell the user that in `worktree` or uncommitted-fix mode the fixer's edits live alongside the user's own uncommitted work and cannot be cleanly attributed from `git diff HEAD` alone — never claim «фиксер изменил X» based solely on an uncommitted diff.
 
 ## 6. Close the finished run's tabs
 
