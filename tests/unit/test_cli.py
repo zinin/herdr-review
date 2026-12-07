@@ -984,5 +984,346 @@ class MultiKindCliTest(unittest.TestCase):
         self.assertEqual((dl_dir / "status.json").read_bytes(), status_before)
 
 
+class ReportCliTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.runs = self.root / "runs"
+        self.config = self.root / "config.yaml"
+        self.config.write_text(
+            "profiles:\n  codex: {kind: codex}\n"
+            "presets:\n  default: {reviewers: [codex], orchestrator: codex, fixer: codex}\n"
+            f"settings: {{runs_dir: {self.runs}}}\n",
+            encoding="utf-8",
+        )
+        self.config_env = {"HERDR_REVIEW_CONFIG": str(self.config)}
+
+    def _make_git_repo(self, name: str = "app") -> Path:
+        repo = self.root / name
+        repo.mkdir(parents=True)
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True, capture_output=True)
+        return gitutil.repo_root(repo)
+
+    def _make_run(
+        self,
+        project: str,
+        dirname: str,
+        *,
+        run_kind: str = "review",
+        repo: Path,
+        phase: str = "finished",
+        symlink_name: str | None = None,
+        extra_run: dict | None = None,
+        extra_status: dict | None = None,
+    ) -> Path:
+        run_dir = self.runs / project / dirname
+        run_dir.mkdir(parents=True, exist_ok=True)
+        run_json = {
+            "run_kind": run_kind,
+            "run_id": dirname.split("-")[-1],
+            "repo": str(repo),
+            "branch": "feat/demo",
+            "base": "master",
+            "scope": "commits",
+            "head": "deadbeef",
+            "merge_base": "1111aaaa",
+            "layout": "tabs",
+            "reviewers": [{"profile": "codex", "name": f"{dirname.split('-')[-1]}-codex", "kind": "codex"}],
+            **(extra_run or {}),
+        }
+        (run_dir / "run.json").write_text(json.dumps(run_json), encoding="utf-8")
+        st = RunStatus.create(
+            run_dir,
+            run_id=run_json["run_id"],
+            run_kind=run_kind,
+            repo=str(repo),
+            branch="feat/demo",
+            base="master",
+            layout="tabs",
+            phase=phase,
+            **(extra_status or {}),
+        )
+        st.save()
+        if symlink_name:
+            link = self.runs / project / symlink_name
+            link.unlink(missing_ok=True)
+            link.symlink_to(run_dir.name)
+        return run_dir.resolve()
+
+    def test_report_parser_flags_and_errors(self):
+        p = build_parser()
+
+        args = p.parse_args(["report"])
+        self.assertEqual(args.cmd, "report")
+        self.assertIsNone(status_run_spec(args))
+        self.assertIsNone(args.kind)
+        self.assertIsNone(args.artifact)
+        self.assertIsNone(args.review)
+        self.assertIs(args.json, False)
+
+        args = p.parse_args(["report", "latest", "--kind", "review", "--json"])
+        self.assertEqual(status_run_spec(args), "latest")
+        self.assertEqual(args.kind, "review")
+        self.assertIs(args.json, True)
+
+        args = p.parse_args(["report", "--run", "/r", "--review", "a", "--review", "b"])
+        self.assertEqual(status_run_spec(args), "/r")
+        self.assertEqual(args.review, ["a", "b"])
+        self.assertIsNone(args.artifact)
+
+        args = p.parse_args(["report", "/r", "--artifact", "issues", "--json"])
+        self.assertEqual(status_run_spec(args), "/r")
+        self.assertEqual(args.artifact, "issues")
+        self.assertIsNone(args.review)
+        self.assertIs(args.json, True)
+
+        for kind in ("review", "design-review", "delegate"):
+            self.assertEqual(p.parse_args(["report", "--kind", kind]).kind, kind)
+
+        for bad in (
+            ["report", "--kind", "bogus"],
+            ["report", "--artifact", "issues", "--review", "codex"],
+        ):
+            with self.subTest(argv=bad):
+                with redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as ctx:
+                        p.parse_args(bad)
+                self.assertEqual(ctx.exception.code, 2)
+
+    def test_cmd_report_resolution_parity_and_read_only(self):
+        from herdr_review.cli import cmd_report
+
+        repo = self._make_git_repo("reporepo")
+        slug = project_slug(repo)
+        review_dir = self._make_run(
+            slug,
+            "20261207-100001-hr0001",
+            run_kind="review",
+            repo=repo,
+            symlink_name="latest",
+        )
+        design_dir = self._make_run(
+            slug,
+            "20261207-100002-dr0001",
+            run_kind="design-review",
+            repo=repo,
+            symlink_name="latest-design-review",
+            extra_run={"scope": None, "head": None, "merge_base": None},
+        )
+        # 0. Before report.md exists, default text falls back cleanly with exit 0
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.config_env, clear=True), \
+                mock.patch("herdr_review.cli.Path.cwd", return_value=repo), \
+                mock.patch("herdr_review.cli.Herdr") as mock_herdr, \
+                redirect_stdout(out):
+            self.assertEqual(main(["report"]), 0)
+        self.assertIn("report.md ещё не создан", out.getvalue())
+        mock_herdr.assert_not_called()
+
+        (review_dir / "report.md").write_text("# Final Report\nAll clear.\n", encoding="utf-8")
+        (review_dir / "issues.md").write_text("| # | Title |\n", encoding="utf-8")
+        (design_dir / "report.md").write_text("# Design Report\nLooks solid.\n", encoding="utf-8")
+
+        review_status_before = (review_dir / "status.json").read_bytes()
+        design_status_before = (design_dir / "status.json").read_bytes()
+
+        # 1. Bare `report` resolves `latest` (code review): text prints report.md, --json prints metadata+index
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.config_env, clear=True), \
+                mock.patch("herdr_review.cli.Path.cwd", return_value=repo), \
+                mock.patch("herdr_review.cli.Herdr") as mock_herdr, \
+                redirect_stdout(out):
+            self.assertEqual(main(["report"]), 0)
+        self.assertEqual(out.getvalue(), "# Final Report\nAll clear.\n")
+        mock_herdr.assert_not_called()
+
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.config_env, clear=True), \
+                mock.patch("herdr_review.cli.Path.cwd", return_value=repo), \
+                mock.patch("herdr_review.cli.Herdr") as mock_herdr, \
+                redirect_stdout(out):
+            self.assertEqual(main(["report", "--json"]), 0)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["run_id"], "hr0001")
+        self.assertEqual(payload["run_kind"], "review")
+        self.assertEqual(payload["run_dir"], str(review_dir))
+        self.assertEqual(payload["artifacts"]["report"]["name"], "report.md")
+        self.assertEqual(payload["artifacts"]["issues"]["name"], "issues.md")
+        self.assertNotIn("content", payload["artifacts"]["report"])
+        mock_herdr.assert_not_called()
+
+        # 2. Explicit <design-review-dir> succeeds with default --kind=None, fails with --kind review
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch("herdr_review.cli.Herdr") as mock_herdr, \
+                redirect_stdout(out):
+            self.assertEqual(main(["report", str(design_dir)]), 0)
+        self.assertEqual(out.getvalue(), "# Design Report\nLooks solid.\n")
+        mock_herdr.assert_not_called()
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(main(["report", "--kind", "review", str(design_dir)]), 1)
+        self.assertIn(f"{design_dir} is a design-review run, not review", err.getvalue())
+
+        # 3. HERDR_REVIEW_RUN is honored when --kind is omitted; works with missing HERDR_REVIEW_CONFIG & no HERDR_ENV
+        env_with_run = {
+            "HERDR_REVIEW_RUN": str(design_dir),
+            "HERDR_REVIEW_CONFIG": str(self.root / "nonexistent-config.yaml"),
+        }
+        out = io.StringIO()
+        with mock.patch("herdr_review.cli.Herdr") as mock_herdr, redirect_stdout(out):
+            rc = cmd_report(build_parser().parse_args(["report"]), env_with_run)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.getvalue(), "# Design Report\nLooks solid.\n")
+        mock_herdr.assert_not_called()
+
+        # HERDR_REVIEW_RUN pointing at design-review is ignored when --kind review is explicit (resolves latest review)
+        env_with_design_and_cfg = {**self.config_env, "HERDR_REVIEW_RUN": str(design_dir)}
+        out = io.StringIO()
+        with mock.patch("herdr_review.cli.Path.cwd", return_value=repo), \
+                mock.patch("herdr_review.cli.Herdr") as mock_herdr, \
+                redirect_stdout(out):
+            rc = cmd_report(build_parser().parse_args(["report", "--kind", "review"]), env_with_design_and_cfg)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.getvalue(), "# Final Report\nAll clear.\n")
+        mock_herdr.assert_not_called()
+
+        # Direct cmd_report with completely empty environ + explicit run_dir
+        out = io.StringIO()
+        with mock.patch("herdr_review.cli.Herdr") as mock_herdr, redirect_stdout(out):
+            rc = cmd_report(build_parser().parse_args(["report", "--run", str(review_dir), "--json"]), {})
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out.getvalue())["run_id"], "hr0001")
+        mock_herdr.assert_not_called()
+
+        # 4. Read-only invariants: no runner.log created, status.json byte-for-byte unchanged
+        self.assertFalse((review_dir / "runner.log").exists())
+        self.assertFalse((design_dir / "runner.log").exists())
+        self.assertEqual((review_dir / "status.json").read_bytes(), review_status_before)
+        self.assertEqual((design_dir / "status.json").read_bytes(), design_status_before)
+
+        # 5. Missing or corrupt status.json exits 1
+        missing_dir = self.root / "empty-run"
+        missing_dir.mkdir()
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), redirect_stderr(err):
+            self.assertEqual(main(["report", str(missing_dir)]), 1)
+        self.assertIn("status.json", err.getvalue())
+
+        corrupt_dir = self.root / "corrupt-run"
+        corrupt_dir.mkdir()
+        (corrupt_dir / "status.json").write_text("{not-json", encoding="utf-8")
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), redirect_stderr(err):
+            self.assertEqual(main(["report", str(corrupt_dir)]), 1)
+        self.assertIn("status.json", err.getvalue())
+
+        # 6. Invalid run_kind in run.json exits 1
+        bad_kind_dir = self.root / "bad-kind-run"
+        bad_kind_dir.mkdir()
+        RunStatus.create(bad_kind_dir, run_id="hrbad", repo=str(repo), layout="tabs")
+        (bad_kind_dir / "run.json").write_text(json.dumps({"run_kind": "bogus"}), encoding="utf-8")
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), redirect_stderr(err):
+            self.assertEqual(main(["report", str(bad_kind_dir)]), 1)
+        self.assertIn("unknown run kind", err.getvalue())
+
+    def test_cmd_report_artifact_and_review_modes(self):
+        repo = self._make_git_repo("artrepo")
+        slug = project_slug(repo)
+        run_dir = self._make_run(
+            slug,
+            "20261207-110001-hr0002",
+            run_kind="review",
+            repo=repo,
+            symlink_name="latest",
+            extra_run={
+                "reviewers": [
+                    {"profile": "codex", "name": "hr0002-codex", "kind": "codex"},
+                    {"profile": "opus", "name": "hr0002-opus", "kind": "claude"},
+                ],
+            },
+        )
+        st = RunStatus.load(run_dir)
+        st.add_agent("hr0002-codex", role="reviewer", profile="codex", kind="codex", state="collected", result_ok=True)
+        st.add_agent("hr0002-opus", role="reviewer", profile="opus", kind="claude", state="collected", result_ok=True)
+
+        issues_text = "| # | Severity | Title |\n|---|---|---|\n| 1 | Critical | Race |\n"
+        (run_dir / "issues.md").write_text(issues_text, encoding="utf-8")
+        (run_dir / "fix-auto.md").write_text(
+            "## Fixes to apply\n- guard lock\n\n## Files changed during the review\nBOILERPLATE\n",
+            encoding="utf-8",
+        )
+        (run_dir / "reviews").mkdir(exist_ok=True)
+        codex_text = "### Assessment\n**Ready to merge:** No\n"
+        opus_text = "### Assessment\n**Ready to merge:** Yes\n"
+        (run_dir / "reviews" / "codex.md").write_text(codex_text, encoding="utf-8")
+        (run_dir / "reviews" / "opus.md").write_text(opus_text, encoding="utf-8")
+
+        # --artifact issues (plain text and --json)
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), redirect_stdout(out):
+            self.assertEqual(main(["report", str(run_dir), "--artifact", "issues"]), 0)
+        self.assertEqual(out.getvalue(), issues_text)
+
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), redirect_stdout(out):
+            self.assertEqual(main(["report", str(run_dir), "--artifact", "issues", "--json"]), 0)
+        art_payload = json.loads(out.getvalue())
+        self.assertEqual(art_payload["artifact"], "issues")
+        self.assertEqual(art_payload["content"], issues_text)
+        self.assertIs(art_payload["truncated"], False)
+
+        # --artifact fix-tasks strips boilerplate
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), redirect_stdout(out):
+            self.assertEqual(main(["report", str(run_dir), "--artifact", "fix-tasks"]), 0)
+        self.assertIn("--- fix-auto.md ---\n", out.getvalue())
+        self.assertIn("- guard lock", out.getvalue())
+        self.assertNotIn("BOILERPLATE", out.getvalue())
+
+        # --review codex (plain text and --json)
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), redirect_stdout(out):
+            self.assertEqual(main(["report", str(run_dir), "--review", "codex"]), 0)
+        self.assertEqual(out.getvalue(), codex_text)
+
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), redirect_stdout(out):
+            self.assertEqual(main(["report", str(run_dir), "--review", "codex", "--json"]), 0)
+        rev_payload = json.loads(out.getvalue())
+        self.assertIn("codex", rev_payload["reviews"])
+        self.assertEqual(rev_payload["reviews"]["codex"]["content"], codex_text)
+        self.assertIs(rev_payload["reviews"]["codex"]["collected"], True)
+        self.assertIs(rev_payload["reviews"]["codex"]["truncated"], False)
+
+        # Repeatable --review preserves order and adds headers in plain text
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), redirect_stdout(out):
+            self.assertEqual(main(["report", str(run_dir), "--review", "opus", "--review", "codex"]), 0)
+        self.assertIn("--- review: opus ---\n", out.getvalue())
+        self.assertIn("--- review: codex ---\n", out.getvalue())
+        self.assertLess(out.getvalue().index("--- review: opus ---"), out.getvalue().index("--- review: codex ---"))
+
+        # Missing artifact, unknown/empty artifact, traversal/empty --review -> exit 1 with stderr
+        for bad_flags, expected_substr in (
+            (["--artifact", "decisions"], "decisions"),
+            (["--artifact", "unknown-selector"], "unknown artifact"),
+            (["--artifact", ""], "unknown artifact"),
+            (["--review", "../run"], "invalid reviewer profile"),
+            (["--review", ""], "invalid reviewer profile"),
+            (["--review", "missing-prof"], "not found"),
+        ):
+            with self.subTest(bad_flags=bad_flags):
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.dict(os.environ, {}, clear=True), redirect_stdout(out), redirect_stderr(err):
+                    rc = main(["report", str(run_dir), *bad_flags])
+                self.assertEqual(rc, 1)
+                self.assertEqual(out.getvalue(), "")
+                self.assertIn(expected_substr, err.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
