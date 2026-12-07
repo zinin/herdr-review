@@ -2,6 +2,38 @@
 
 All notable changes to herdr-review will be documented here.
 
+## [0.10.0] - 2026-12-07
+
+### Added
+- `/herdr-review:done` Agent Skill (`skills/done/SKILL.md`, cross-linked from `skills/review/SKILL.md`) for post-review
+  audit and safe tab cleanup from the calling session: reads a finished code review's artifacts via `herdr-review report`,
+  audits actual read-only `git -C` diffs (`commits`, `worktree`, legacy `scope: null`, and staged `applied, not committed`
+  fixes via `diff HEAD`), cross-checks commit hashes against `fix-reports` before attributing commits to the fixer (listing
+  other mid-run and post-run commits separately), compares orchestrator/fixer decisions against this session's context
+  (or `description` + `plan` after `/clear`/compaction), closes tabs by exact resolved `run_dir` (`close --run "<run_dir>" --json`)
+  only when `phase == "finished"` (skipping when `no-close`/`keep-open` or already-set `closed_at`), and stays strictly
+  read-only on the repository.
+- Read-only `herdr-review report` CLI subcommand (`herdr_review/report.py`, `herdr_review/cli.py`) with exact
+  run-resolution parity with `status`/`close` (`--kind` defaulting to `None`, no `HERDR_ENV=1` or `herdr` dependency):
+  - `--json` returns compact metadata + an `artifacts` index (byte/line counts, reviewer `state`/`result_ok`/`collected`,
+    `decisions_expected` matched by the prompt's `**Decision log (` heading, and `uncommitted_paths` via
+    `gitutil.status_paths`) while stripping internal `codex_pane_baseline` / `codex_pane_baseline_generation` and
+    non-public `run.json` fields.
+  - Selective retrieval via `--artifact report|issues|decisions|plan|fix-reports|fix-report:<id>|fix-tasks|fix-task:<id>`
+    (with `fix-tasks` stripping boilerplate after `## Files changed during the review`) and repeatable `--review <profile>`.
+  - Hardened artifact reads using step-by-step `dir_fd` traversal (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`), `fstat`
+    regular-file verification (skipping symlinks, FIFOs, Unix sockets, and directories), and 1 MiB UTF-8-boundary-safe
+    truncation.
+- Phase 5 decision persistence in `prompts/orchestrator.md`: appends each disputed issue's analysis
+  (`## [Спорное i/D] #N <title>` through `### Рекомендация` and `### Проверка решения`) to `{RUN_DIR}/decisions.md`
+  before waiting or applying (preserving prior entries), then appends `### Итог` linking `fix-<n>-report.md` (plus
+  deferral/unsettled stubs on «стоп» and Phase 4 / mid-Phase 5 fixer failures).
+
+### Fixed
+- `AgentPool.close()` (`herdr_review/pool.py`) now records `closed_at` only when no tab failed to close (reverting
+  `closed_at` if closing the caller's own tab fails), so a failed `close` attempt is never mistaken for completed tab
+  cleanup on retry.
+
 ## [0.9.1] - 2026-12-05
 
 ### Fixed
