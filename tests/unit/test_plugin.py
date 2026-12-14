@@ -405,6 +405,7 @@ class SkillAgyContractTest(unittest.TestCase):
                 apply_, r"wrapper itself fails.*rejects the commit.*commit nothing: never bypass the wrapper or the hooks"
             ),
             "no hash without a commit": (apply_, r"or that nothing was committed and why"),
+            "checks cover the whole tree": (apply_, r"checks ran on the whole working tree, uncommitted changes included"),
             "checks run in the reviewed repo": (apply_, r"run the project's checks in `<repo>`"),
             "agy may write .git": (apply_, r"BypassSandbox"),
             "files left behind are named": (apply_, r"checks fail, do not commit.*name the files you changed"),
