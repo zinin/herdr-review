@@ -1,6 +1,6 @@
 ---
 name: done
-description: Audit a finished herdr-review code review against this session's context and actual git changes, report discrepancies or open questions, and close its remaining herdr tabs. Use when the user invokes /herdr-review:done, says «ревью закончилось», «проверь итоги ревью и закрой вкладки», or «посмотри что сделал оркестратор». For a plain request to only close tabs without auditing results (e.g. «Закрой вкладки ревью»), use herdr-review close (see the review skill), not this skill. Requires HERDR_ENV=1.
+description: Audit a finished herdr-review code review against this session's context and actual git changes, report discrepancies, walk through open questions one at a time, and close its remaining herdr tabs. Use when the user invokes /herdr-review:done, says «ревью закончилось», «проверь итоги ревью и закрой вкладки», or «посмотри что сделал оркестратор». For a plain request to only close tabs without auditing results (e.g. «Закрой вкладки ревью»), use herdr-review close (see the review skill), not this skill. Requires HERDR_ENV=1.
 ---
 
 # herdr-review: audit a finished review and close its tabs
@@ -83,7 +83,7 @@ Read all run artifacts strictly through `<runner> report --run "<run_dir>"` — 
 <runner> report --run "<run_dir>" --review "<profile>"
 ```
 
-**Verify actual git changes (read-only):** always pass `-C "<repo>"` to every `git` command (an explicit `--run` may target another repository). Until the user confirms the summary, never edit files and never run mutating git commands (`add`, `commit`, `revert`, `checkout`, `switch`, `stash`, `reset`, `clean`). Let `<start_ref>` be `head` if non-null, else `merge_base`.
+**Verify actual git changes (read-only):** always pass `-C "<repo>"` to every `git` command (an explicit `--run` may target another repository). Until the user confirms the summary, never edit files and never run mutating git commands (`add`, `commit`, `revert`, `checkout`, `restore`, `switch`, `stash`, `reset`, `clean`). Let `<start_ref>` be `head` if non-null, else `merge_base`.
 
 - **In `commits` scope, for a legacy run whose `scope` is `null`, and in any scope whenever `commits` is non-empty:**
   - `scope: null` means a run launched before the `scope` field existed (plugin 0.2.0) or whose `run.json` is unreadable: say so in the audit. Such runs reviewed the live working tree and their fixer committed its fixes, so apply both this branch (with `<start_ref>` = `merge_base`, as already defined when `head` is null) and the working-tree branch below.
@@ -147,6 +147,7 @@ The reply has three parts, in Russian:
    - Коротко: что исправлено по делу (без дословного переписывания таблицы `report.md`).
    - **Предупреждения:** упавшие ревьюеры (`failed`/`gone`), `drift`, `exclusive_stopped`, отсутствующий `decisions.md` при `decisions_expected: true` и наличии спорных пунктов, любые пересечения коммитов фиксера с `uncommitted_paths`.
    - **Незакоммиченные исправления:** «применено, не закоммичено» — перечислить с путями и причиной (в `worktree` так остаётся каждое исправление, коммит за пользователем).
+   - **Пропущенные исправления:** `skipped` («не применено»), о которых нет вопроса, — с причиной фиксера и тем, почему доделывать не нужно.
 3. **Первый вопрос:** «Вопросов: <N>» and, in the same message, question 1 in the format of step 8. No open questions → say directly that there is nothing to decide (and that everything agrees with this session's context, when it does), and stop.
 
 Leave out of parts 1 and 2 everything that needs the user's decision, and never list the questions: each one is raised only in step 8.
@@ -179,6 +180,7 @@ Each message carries exactly one question: the reply of step 7 ends with questio
 Answers:
 
 - A variant letter or a variant of the user's own → record it and ask the next question.
+- A variant of the user's own that step 9 cannot carry out (a push, a commit in a `worktree` run or of their own work) → say so and agree on one it can before you record it.
 - A bare «да», «ок» or «согласен» takes the recommended variant.
 - A request for clarification → answer it; the same question stays open.
 - «стоп» → the current and remaining questions stay undecided; go to step 9.
@@ -205,25 +207,25 @@ git -C "<repo>" rev-parse --abbrev-ref HEAD
 git -C "<repo>" -c core.quotePath=false status --short --untracked-files=normal
 ```
 
-   A branch other than the run's `branch` → stop and say so. Every path that `status` lists, and every one in `uncommitted_paths`, holds the user's work.
+   A branch other than the run's `branch` → stop and say so. When `branch` is `HEAD` (a review of a detached HEAD), also stop unless `git -C "<repo>" merge-base --is-ancestor <start_ref> HEAD` succeeds. Every path that `status` lists, and every one in `uncommitted_paths`, holds the user's work (an entry ending in `/` covers every path under it, and `old -> new` both paths).
 
-2. Apply only what was decided, by editing files, and only under `<repo>` (not always the current directory). Undoing a fixer change undoes that change, not the whole commit that holds other fixes. The only git writes of this step are item 4's `add` and `commit`: no `revert`, `checkout`, `restore`, `stash`, `reset`, `clean`, `switch` or `commit -a`, which can commit before the checks or destroy the user's work.
+2. Apply only what was decided, by editing files, and only under `<repo>` (not always the current directory). Undoing a fixer change undoes that change, not the whole commit that holds other fixes. The only git writes of this step are item 4's `add` and `commit`: no `revert`, `checkout`, `restore`, `stash`, `reset`, `clean`, `switch` or `commit -a`, which can commit before the checks or destroy the user's work. In a file that holds the user's work (item 1), keep their changes: edit only the decided lines, and never delete, move, rename or rewrite the whole file; a decision that cannot be applied that way stays unapplied: say why.
 3. Run the project's checks in `<repo>` through the build queue, so that they take turns with any review running on this machine:
 
 ```bash
 <runner> exclusive -- sh -c 'cd "<repo>" && <command>'
 ```
 
-   Give the call a timeout that covers the command and 60 s of waiting. Exit code 75 with a `herdr-review exclusive: busy` line means it did not run: run the same call again later, never in a shell loop, and never run the command without the wrapper. If the checks fail, do not commit: show the output, name the files you changed (left uncommitted), and stop.
-4. Unless the scope is `worktree` or the user said not to, commit your own changes only. The commit takes its turn in the queue too, since its hooks may build or test (when `BypassSandbox` is available, pass it for `add` and `commit`, since the sandbox keeps `.git` read-only, and for checks that need the network):
+   Give your shell tool's call a timeout that covers the command and up to 60 s of waiting for the turn, or run it in the tool's own background mode (never a shell `&`) and wait for it to end; checks that run longer than 30 minutes need `--timeout <seconds>` before the `--`. Exit code 75 with a `herdr-review exclusive: busy` line means it did not run: run the same call again later, never in a shell loop, and never run the command without the wrapper. If the checks fail, do not commit: show the output, name the files you changed (left uncommitted), and stop.
+4. Unless the scope is `worktree` or the user said not to, commit your own changes only. The commit takes its turn in the queue too, since its hooks may build or test (when `BypassSandbox` is available, pass it for `add` as well, since the sandbox keeps `.git` read-only; the checks and the commit are `<runner>` calls and take it anyway, as step 1 says):
 
 ```bash
-git -C "<repo>" add -- <paths>
-<runner> exclusive -- git -C "<repo>" commit -m "<message>" -- <paths>
+git -C "<repo>" --literal-pathspecs add -- <paths>
+<runner> exclusive -- git -C "<repo>" --literal-pathspecs commit -m "<message>" -- <paths>
 ```
 
-   List the files in `<paths>` one by one, never a directory or `.`. A decision is committed whole or not at all: when any file it changes already held the user's work, commit none of its files and none of any decision that shares a file with it (repeat until nothing changes); leave them uncommitted and name them. Nothing left to commit → commit nothing. Never push.
+   List the files in `<paths>` one by one, never a directory or `.`. A decision is committed whole or not at all: when any file it changes already held the user's work, commit none of its files and none of any decision that shares a file with it (repeat until nothing changes); leave them uncommitted and name them. Nothing left to commit → commit nothing. Exit code 75 on the commit means nothing was committed: run the same commit again later, never in a shell loop. If the wrapper itself fails (exit 1 with a `herdr-review exclusive:` line) or git rejects the commit (a hook, a signature), commit nothing: never bypass the wrapper or the hooks, show the output, name the files left staged but uncommitted, and stop. Never push.
 
-5. Report what changed, the check results and the commit hash.
+5. Report what changed, the check results and the commit hash, or that nothing was committed and why.
 
 **Hard rule:** never edit files, revert commits or commit before the user confirms the summary.

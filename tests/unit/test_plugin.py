@@ -311,7 +311,7 @@ class SkillAgyContractTest(unittest.TestCase):
             self.assertNotIn("--force", block)
             self.assertNotRegex(block, r"(?m)^\s*herdr\b", "done skill must not invoke herdr directly")
             for line in block.splitlines():
-                stripped = line.strip()
+                stripped = line.strip().removeprefix("<runner> exclusive -- ")
                 if stripped.startswith("git "):
                     self.assertTrue(
                         stripped.startswith('git -C "<repo>" '),
@@ -348,7 +348,7 @@ class SkillAgyContractTest(unittest.TestCase):
             "Изменю:", "Оставляю как есть:", "Не решено:",
             'git -C "<repo>" rev-parse --abbrev-ref HEAD',
             'git -C "<repo>" -c core.quotePath=false status --short --untracked-files=normal',
-            'git -C "<repo>" commit -m "<message>" -- <paths>',
+            'git -C "<repo>" --literal-pathspecs commit -m "<message>" -- <paths>',
             "`branch`", "uncommitted_paths",
         ):
             self.assertIn(copy, apply_)
@@ -370,15 +370,20 @@ class SkillAgyContractTest(unittest.TestCase):
         checks = {
             # A `worktree` run leaves every fix uncommitted, so that alone asks the user nothing.
             "uncommitted fixes are notes": (report, r"«применено, не закоммичено»"),
+            "skipped fixes that ask nothing are still reported": (report, r"\*\*Пропущенные исправления:\*\*.*`skipped`"),
             "uncommitted fix is no question": (walk, r"«применено, не закоммичено» is not a question by itself"),
             "only variants step 9 can carry out": (walk, r"only variants step 9 can carry out"),
+            "an own variant must be one step 9 can carry out": (walk, r"variant of the user's own that step 9 cannot carry out.*say so"),
             # Applying must neither commit before the checks nor throw away the user's work.
             "no mutating git until the yes": (
                 text, r"until the user confirms the summary, never edit files and never run mutating git commands"
             ),
+            "a detached HEAD is checked by ancestry": (apply_, r"`branch` is `HEAD`.*merge-base --is-ancestor <start_ref> HEAD"),
+            "an untracked directory covers its files": (apply_, r"an entry ending in `/` covers every path under it"),
             "no destructive git while applying": (
                 apply_, r"no `revert`, `checkout`, `restore`, `stash`, `reset`, `clean`, `switch` or `commit -a`"
             ),
+            "the user's lines survive an edit": (apply_, r"keep their changes.*never delete, move, rename or rewrite the whole file"),
             "files are staged one by one": (apply_, r"never a directory or `\.`"),
             "a decision is committed whole or not at all": (apply_, r"committed whole or not at all"),
             "a shared file keeps the other decision out too": (
@@ -389,9 +394,16 @@ class SkillAgyContractTest(unittest.TestCase):
                 apply_, re.escape("<runner> exclusive -- sh -c 'cd \"<repo>\" && <command>'")
             ),
             "the commit takes its turn too": (
-                apply_, re.escape('<runner> exclusive -- git -C "<repo>" commit -m "<message>" -- <paths>')
+                apply_, re.escape('<runner> exclusive -- git -C "<repo>" --literal-pathspecs commit -m "<message>" -- <paths>')
             ),
+            "paths are literal": (apply_, re.escape('git -C "<repo>" --literal-pathspecs add -- <paths>')),
             "a busy queue is retried, not bypassed": (apply_, r"exit code 75.*never in a shell loop"),
+            "long checks get their own timeout": (apply_, r"--timeout <seconds>"),
+            "a busy commit is retried": (apply_, r"exit code 75 on the commit.*run the same commit again later"),
+            "a failed commit is not bypassed": (
+                apply_, r"wrapper itself fails.*rejects the commit.*commit nothing: never bypass the wrapper or the hooks"
+            ),
+            "no hash without a commit": (apply_, r"or that nothing was committed and why"),
             "checks run in the reviewed repo": (apply_, r"run the project's checks in `<repo>`"),
             "agy may write .git": (apply_, r"BypassSandbox"),
             "files left behind are named": (apply_, r"checks fail, do not commit.*name the files you changed"),
