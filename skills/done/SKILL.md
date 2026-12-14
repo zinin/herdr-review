@@ -189,7 +189,7 @@ Answers:
 
 ## 9. Sum up, confirm, apply
 
-After the last question (or «стоп»), sum up in Russian under «Изменю:», «Оставляю как есть:» and «Не решено:» (only the non-empty groups), one line per item. Each line is understandable on its own, so that an item taken by recommendation can be vetoed. Nothing to change → say so and stop, without a confirmation question.
+After the last question (or «стоп»), sum up in Russian under «Изменю:», «Оставляю как есть:» and «Не решено:» (only the non-empty groups), one line per item. Each line is understandable on its own, so that an item taken by recommendation can be vetoed. In a `commits` or legacy `null` run, run item 1's `status` command first (it only reads) and end every «Изменю:» line that item 4 would leave uncommitted (a file of it holds the user's work, or it shares a file with such a decision) with «— останется незакоммиченным: <файл> с вашей работой»; item 1 runs it again after the yes. Nothing to change → say so and stop, without a confirmation question.
 
 Otherwise close the summary with the question that matches the run's `scope`, in plain text, and end your turn:
 

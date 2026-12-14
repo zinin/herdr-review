@@ -389,6 +389,7 @@ class SkillAgyContractTest(unittest.TestCase):
             "a shared file keeps the other decision out too": (
                 apply_, r"shares a file with it.*repeat until nothing changes"
             ),
+            "the summary marks what stays uncommitted": (apply_, r"«— останется незакоммиченным: <файл> с вашей работой»"),
             # Another review may be building on this machine.
             "checks take their turn in the build queue": (
                 apply_, re.escape("<runner> exclusive -- sh -c 'cd \"<repo>\" && <command>'")
