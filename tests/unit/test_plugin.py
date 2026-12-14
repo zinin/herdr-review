@@ -113,6 +113,11 @@ class SkillAgyContractTest(unittest.TestCase):
     def _bash_blocks(self, text: str) -> list[str]:
         return re.findall(r"```bash\n(.*?)```", text, re.S)
 
+    def _section(self, text: str, heading: str) -> str:
+        m = re.search(rf"(?ms)^{re.escape(heading)}\n(.*?)(?=^## |\Z)", text)
+        self.assertIsNotNone(m, f"missing section: {heading}")
+        return m.group(1)
+
     def test_review_skill_supports_agy_host(self):
         text = self._read("review")
         self.assertIn("ask_question", text)
@@ -314,6 +319,48 @@ class SkillAgyContractTest(unittest.TestCase):
                     )
             bare = re.sub(r"<[\w.]+>", "", block)
             self.assertNotRegex(bare, r"[<>]")
+
+        # Open questions are raised one per message; the decisions are applied after one confirmation.
+        report = self._section(text, "## 7. Deliver the critical audit in Russian")
+        walk = self._section(text, "## 8. Walk through open questions one at a time")
+        apply_ = self._section(text, "## 9. Sum up, confirm, apply")
+        self.assertRegex(text, r"(?i)stays untouched until the user confirms the summary")
+
+        self.assertIn("Вопросов: <N>", report)
+        self.assertRegex(report, r"(?i)needs the user's decision")
+        self.assertRegex(report, r"(?i)never list the questions")
+
+        for copy in (
+            "Вопрос <i>/<N>: <название> (замечание #<n>)", "О чём речь:", "Вариант A:", "Вариант B:",
+            "Плюсы:", "Минусы:", "Рекомендую <X>, потому что", "Уже решено:",
+            "Ответьте буквой, своим вариантом, «стоп» или «остальное по рекомендациям».",
+            "«дальше сам»", "«решай сам»",
+        ):
+            self.assertIn(copy, walk)
+        for rule in (
+            r"never put more than one question in a message", r"end your turn", r"plain text",
+            r"at least two", r"exactly one", r"same question",
+            r"«да», «ок».*recommended variant", r"settles or changes a later question",
+        ):
+            self.assertRegex(walk, rf"(?i){rule}")
+
+        for copy in (
+            "Изменю:", "Оставляю как есть:", "Не решено:",
+            'git -C "<repo>" rev-parse --abbrev-ref HEAD',
+            'git -C "<repo>" -c core.quotePath=false status --short --untracked-files=normal',
+            'git -C "<repo>" commit -m "<message>" -- <paths>',
+            "`branch`", "uncommitted_paths",
+        ):
+            self.assertIn(copy, apply_)
+        for rule in (
+            r"nothing to change", r"only a yes applies", r"ask again", r"not the whole commit",
+            r"not always the current directory", r"run the project's checks",
+            r"checks fail, do not commit", r"never push",
+        ):
+            self.assertRegex(apply_, rf"(?i){rule}")
+        self.assertRegex(apply_, r"(?s)`commits`.*`null`.*«Внести эти правки и закоммитить\?»")
+        self.assertRegex(apply_, r"(?s)`worktree`.*«Внести эти правки без коммита\?»")
+        self.assertRegex(apply_, r"(?m)^\*\*Hard rule:\*\*.*before the user confirms the summary")
 
     def test_runner_discovery_preserves_symlink_resolution_and_sandbox_coverage(self):
         for skill in EXPECTED_SKILLS:
