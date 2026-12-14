@@ -194,7 +194,7 @@ After the last question (or «стоп»), sum up in Russian under «Измен�
 Otherwise close the summary with the question that matches the run's `scope`, in plain text, and end your turn:
 
 - `commits` or a legacy `null` → «Внести эти правки и закоммитить?»
-- `worktree` → «Внести эти правки без коммита?»
+- `worktree`, or every «Изменю:» line marked «останется незакоммиченным» → «Внести эти правки без коммита?»
 
 Only a yes applies anything: an amendment updates the summary, a question gets an answer, and you ask again. «Нет» or «отмена» → apply nothing, say so and stop.
 
@@ -217,7 +217,7 @@ git -C "<repo>" -c core.quotePath=false status --short --untracked-files=normal
 ```
 
    Give your shell tool's call a timeout that covers the command and up to 60 s of waiting for the turn, or run it in the tool's own background mode (never a shell `&`) and wait for it to end; checks that run longer than 30 minutes need `--timeout <seconds>` before the `--`. Exit code 75 with a `herdr-review exclusive: busy` line means it did not run: run the same call again later, never in a shell loop, and never run the command without the wrapper. If the checks fail, do not commit: show the output, name the files you changed (left uncommitted), and stop.
-4. Unless the scope is `worktree` or the user said not to, commit your own changes only. The commit takes its turn in the queue too, since its hooks may build or test (when `BypassSandbox` is available, pass it for `add` as well, since the sandbox keeps `.git` read-only; the checks and the commit are `<runner>` calls and take it anyway, as step 1 says):
+4. Unless the scope is `worktree`, you asked «без коммита» or the user said not to, commit your own changes only. The commit takes its turn in the queue too, since its hooks may build or test (when `BypassSandbox` is available, pass it for `add` as well, since the sandbox keeps `.git` read-only; the checks and the commit are `<runner>` calls and take it anyway, as step 1 says):
 
 ```bash
 git -C "<repo>" --literal-pathspecs add -- <paths>
@@ -226,6 +226,6 @@ git -C "<repo>" --literal-pathspecs add -- <paths>
 
    Inside the double quotes the shell runs a backticked word as a command and expands `$`: escape every backtick, `$`, `"` and `\` in `<message>` with a backslash. List the files in `<paths>` one by one, never a directory or `.`. A decision is committed whole or not at all: when any file it changes already held the user's work, commit none of its files and none of any decision that shares a file with it (repeat until nothing changes); leave them uncommitted and name them. Nothing left to commit → commit nothing. Exit code 75 on the commit means nothing was committed: run the same commit again later, never in a shell loop. If the wrapper itself fails (exit 1 with a `herdr-review exclusive:` line) or git rejects the commit (a hook, a signature), commit nothing: never bypass the wrapper or the hooks, show the output, name the files left staged but uncommitted, and stop. Never push.
 
-5. Report what changed, the check results and the commit hash, or that nothing was committed and why. When anything stayed uncommitted, say that the checks ran on the whole working tree, uncommitted changes included, so they do not vouch for the commit alone.
+5. Report what changed, the check results and the commit hash, or that nothing was committed and why. When a commit was made and anything stayed uncommitted, say that the checks ran on the whole working tree, uncommitted changes included, so they do not vouch for the commit alone.
 
 **Hard rule:** never edit files, revert commits or commit before the user confirms the summary.

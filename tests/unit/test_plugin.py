@@ -407,6 +407,12 @@ class SkillAgyContractTest(unittest.TestCase):
             ),
             "no hash without a commit": (apply_, r"or that nothing was committed and why"),
             "checks cover the whole tree": (apply_, r"checks ran on the whole working tree, uncommitted changes included"),
+            # With nothing to commit, neither the question nor the report speaks of a commit.
+            "nothing to commit asks without a commit": (
+                apply_, re.escape("`worktree`, or every «Изменю:» line marked «останется незакоммиченным» → «Внести эти правки без коммита?»")
+            ),
+            "asked without a commit, nothing is committed": (apply_, r"you asked «без коммита»"),
+            "the whole-tree note follows a commit": (apply_, r"when a commit was made and anything stayed uncommitted"),
             "checks run in the reviewed repo": (apply_, r"run the project's checks in `<repo>`"),
             "agy may write .git": (apply_, r"BypassSandbox"),
             "files left behind are named": (apply_, r"checks fail, do not commit.*name the files you changed"),
