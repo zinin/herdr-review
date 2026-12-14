@@ -113,6 +113,11 @@ class SkillAgyContractTest(unittest.TestCase):
     def _bash_blocks(self, text: str) -> list[str]:
         return re.findall(r"```bash\n(.*?)```", text, re.S)
 
+    def _section(self, text: str, heading: str) -> str:
+        m = re.search(rf"(?ms)^{re.escape(heading)}\n(.*?)(?=^## |\Z)", text)
+        self.assertIsNotNone(m, f"missing section: {heading}")
+        return m.group(1)
+
     def test_review_skill_supports_agy_host(self):
         text = self._read("review")
         self.assertIn("ask_question", text)
@@ -306,7 +311,7 @@ class SkillAgyContractTest(unittest.TestCase):
             self.assertNotIn("--force", block)
             self.assertNotRegex(block, r"(?m)^\s*herdr\b", "done skill must not invoke herdr directly")
             for line in block.splitlines():
-                stripped = line.strip()
+                stripped = line.strip().removeprefix("<runner> exclusive -- ")
                 if stripped.startswith("git "):
                     self.assertTrue(
                         stripped.startswith('git -C "<repo>" '),
@@ -314,6 +319,110 @@ class SkillAgyContractTest(unittest.TestCase):
                     )
             bare = re.sub(r"<[\w.]+>", "", block)
             self.assertNotRegex(bare, r"[<>]")
+
+        # Open questions are raised one per message; the decisions are applied after one confirmation.
+        report = self._section(text, "## 7. Deliver the critical audit in Russian")
+        walk = self._section(text, "## 8. Walk through open questions one at a time")
+        apply_ = self._section(text, "## 9. Sum up, confirm, apply")
+        self.assertRegex(text, r"(?i)stays untouched until the user confirms the summary")
+
+        self.assertIn("Вопросов: <N>", report)
+        self.assertRegex(report, r"(?i)needs the user's decision")
+        self.assertRegex(report, r"(?i)never list the questions")
+
+        for copy in (
+            "Вопрос <i>/<N>: <название> (замечание #<n>)", "О чём речь:", "Вариант A:", "Вариант B:",
+            "Плюсы:", "Минусы:", "Рекомендую <X>, потому что", "Уже решено:",
+            "Ответьте буквой, своим вариантом, «стоп» или «остальное по рекомендациям».",
+            "«дальше сам»", "«решай сам»",
+        ):
+            self.assertIn(copy, walk)
+        for rule in (
+            r"never put more than one question in a message", r"end your turn", r"plain text",
+            r"at least two", r"exactly one", r"same question",
+            r"«да», «ок».*recommended variant", r"settles or changes a later question",
+        ):
+            self.assertRegex(walk, rf"(?i){rule}")
+
+        for copy in (
+            "Изменю:", "Оставляю как есть:", "Не решено:",
+            'git -C "<repo>" rev-parse --abbrev-ref HEAD',
+            'git -C "<repo>" -c core.quotePath=false status --short --untracked-files=normal',
+            'git -C "<repo>" --literal-pathspecs commit -m "<message>" -- <paths>',
+            "`branch`", "uncommitted_paths",
+        ):
+            self.assertIn(copy, apply_)
+        for rule in (
+            r"nothing to change", r"only a yes applies", r"ask again", r"not the whole commit",
+            r"not always the current directory", r"run the project's checks",
+            r"checks fail, do not commit", r"never push",
+        ):
+            self.assertRegex(apply_, rf"(?i){rule}")
+        self.assertRegex(apply_, r"(?s)`commits`.*`null`.*«Внести эти правки и закоммитить\?»")
+        self.assertRegex(apply_, r"(?s)`worktree`.*«Внести эти правки без коммита\?»")
+        self.assertRegex(apply_, r"(?m)^\*\*Hard rule:\*\*.*before the user confirms the summary")
+
+    def test_done_walkthrough_safety(self):
+        text = self._read("done")
+        report = self._section(text, "## 7. Deliver the critical audit in Russian")
+        walk = self._section(text, "## 8. Walk through open questions one at a time")
+        apply_ = self._section(text, "## 9. Sum up, confirm, apply")
+        checks = {
+            # A `worktree` run leaves every fix uncommitted, so that alone asks the user nothing.
+            "uncommitted fixes are notes": (report, r"«применено, не закоммичено»"),
+            "skipped fixes that ask nothing are still reported": (report, r"\*\*Пропущенные исправления:\*\*.*`skipped`"),
+            "uncommitted fix is no question": (walk, r"«применено, не закоммичено» is not a question by itself"),
+            "only variants step 9 can carry out": (walk, r"only variants step 9 can carry out"),
+            "an own variant must be one step 9 can carry out": (walk, r"variant of the user's own that step 9 cannot carry out.*say so"),
+            # Applying must neither commit before the checks nor throw away the user's work.
+            "no mutating git until the yes": (
+                text, r"until the user confirms the summary, never edit files and never run mutating git commands"
+            ),
+            "a detached HEAD is checked by ancestry": (apply_, r"`branch` is `HEAD`.*merge-base --is-ancestor <start_ref> HEAD"),
+            "an untracked directory covers its files": (apply_, r"an entry ending in `/` covers every path under it"),
+            "no destructive git while applying": (
+                apply_, r"no `revert`, `checkout`, `restore`, `stash`, `reset`, `clean`, `switch` or `commit -a`"
+            ),
+            "the user's lines survive an edit": (apply_, r"keep their changes.*never delete, move, rename or rewrite the whole file"),
+            "files are staged one by one": (apply_, r"never a directory or `\.`"),
+            "a decision is committed whole or not at all": (apply_, r"committed whole or not at all"),
+            "a shared file keeps the other decision out too": (
+                apply_, r"shares a file with it.*repeat until nothing changes"
+            ),
+            "the summary marks what stays uncommitted": (apply_, r"«— останется незакоммиченным: <файл> с вашей работой»"),
+            # Another review may be building on this machine.
+            "checks take their turn in the build queue": (
+                apply_, re.escape("<runner> exclusive -- sh -c 'cd \"<repo>\" && <command>'")
+            ),
+            "the commit takes its turn too": (
+                apply_, re.escape('<runner> exclusive -- git -C "<repo>" --literal-pathspecs commit -m "<message>" -- <paths>')
+            ),
+            "paths are literal": (apply_, re.escape('git -C "<repo>" --literal-pathspecs add -- <paths>')),
+            "the message cannot run a command": (apply_, r"escape every backtick.*in `<message>` with a backslash"),
+            "a busy queue is retried, not bypassed": (apply_, r"exit code 75.*never in a shell loop"),
+            "long checks get their own timeout": (apply_, r"--timeout <seconds>"),
+            "a busy commit is retried": (apply_, r"exit code 75 on the commit.*run the same commit again later"),
+            "a failed commit is not bypassed": (
+                apply_, r"wrapper itself fails.*rejects the commit.*commit nothing: never bypass the wrapper or the hooks"
+            ),
+            "no hash without a commit": (apply_, r"or that nothing was committed and why"),
+            "checks cover the whole tree": (apply_, r"checks ran on the whole working tree, uncommitted changes included"),
+            # With nothing to commit, neither the question nor the report speaks of a commit.
+            "nothing to commit asks without a commit": (
+                apply_, re.escape("`worktree`, or every «Изменю:» line marked «останется незакоммиченным» → «Внести эти правки без коммита?»")
+            ),
+            "asked without a commit, nothing is committed": (apply_, r"you asked «без коммита»"),
+            "the whole-tree note follows a commit": (apply_, r"when a commit was made and anything stayed uncommitted"),
+            "checks run in the reviewed repo": (apply_, r"run the project's checks in `<repo>`"),
+            "agy may write .git": (apply_, r"BypassSandbox"),
+            "files left behind are named": (apply_, r"checks fail, do not commit.*name the files you changed"),
+            "a refusal applies nothing": (apply_, r"«нет».*apply nothing"),
+            "the confirmation is plain text": (apply_, r"plain text"),
+            "stop phrases stay in the walkthrough": (walk, r"do not invoke `/herdr-review:auto-decide`"),
+        }
+        for name, (section, pattern) in checks.items():
+            with self.subTest(name):
+                self.assertRegex(section, rf"(?i){pattern}")
 
     def test_runner_discovery_preserves_symlink_resolution_and_sandbox_coverage(self):
         for skill in EXPECTED_SKILLS:
@@ -414,6 +523,17 @@ class DocsAgyContractTest(unittest.TestCase):
         self.assertIn("decisions.md", item20)
         self.assertRegex(item20, r"(?i)in-progress.*(?:refus|not close|leaves? tabs? open)")
         self.assertRegex(item20, r"(?i)aborted.*(?:refus|not close|leaves? tabs? open)")
+        m = re.search(r"(?ms)^### `done` — .*?\n(.*?)(?=^### |\Z)", readme)
+        self.assertIsNotNone(m, "README must have a '### `done`' section")
+        self.assertIn("one at a time", m.group(1))
+        self.assertIn("Read-only until you confirm", m.group(1))
+        self.assertNotIn("Strictly read-only", m.group(1))
+        self.assertIn("«да»", m.group(1))
+        self.assertIn("checks pass", m.group(1))
+        self.assertIn("uncommitted as a whole", m.group(1))
+        self.assertIn("build queue", m.group(1))
+        self.assertRegex(item20, r"(?i)one question per message")
+        self.assertRegex(item20, r"(?i)until you confirm")
 
 
 if __name__ == "__main__":

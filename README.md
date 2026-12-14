@@ -2,7 +2,7 @@
 
 Multi-agent code review, parallel design/plan review, and superpowers plan delegation orchestrated inside [herdr](https://herdr.dev). Every participant is a visible, interactive agent in its own herdr tab: in code review, N **reviewers** (any agent kind and model), one **orchestrator** that drives them, and one **fixer** that commits the fixes; in design review, N read-only reviewers critiquing your design, plan, or brainstorming draft while your current session triages and applies fixes directly; in delegation, one interactive tab executing an approved plan via `superpowers` while your current session stays free.
 
-The plugin is five [Agent Skills](https://agentskills.io) — `review` launches a code review, `done` audits a finished code review against the current session's context and closes its tabs, `design-review` runs a parallel design/plan review, `delegate` hands plan execution to a clean herdr tab, and `auto-decide` switches a running review to automatic decisions — and the `herdr-review` CLI behind them. The skills run in Claude Code, Grok, Antigravity CLI (`agy`), Codex, OpenCode and any other host that reads Agent Skills; the reviewers, orchestrator, fixer, and delegated agents can be any agent herdr starts.
+The plugin is five [Agent Skills](https://agentskills.io) — `review` launches a code review, `done` audits a finished code review against the current session's context, walks through its open questions one at a time and closes its tabs, `design-review` runs a parallel design/plan review, `delegate` hands plan execution to a clean herdr tab, and `auto-decide` switches a running review to automatic decisions — and the `herdr-review` CLI behind them. The skills run in Claude Code, Grok, Antigravity CLI (`agy`), Codex, OpenCode and any other host that reads Agent Skills; the reviewers, orchestrator, fixer, and delegated agents can be any agent herdr starts.
 
 ## Requirements
 
@@ -195,6 +195,8 @@ The skill prints the run directory, the orchestrator's agent name, what is under
 
 Audits a finished code review (`--kind review`) from the calling session that holds the full task context (goals, settled architectural decisions, non-goals, scope boundaries) and closes the run's remaining herdr tabs. The skill fetches run metadata and artifacts selectively through `herdr-review report` (`report.md`, `issues.md`, `decisions.md`, `fix-reports`, compact `fix-tasks` headers, staged `plan` when prior session context was cleared or compacted, and single-profile `--review <profile>` only when warranted), inspects actual read-only `git -C "<repo>"` commits or working-tree changes, flags divergences or open questions against this session's context, and then runs `herdr-review close --run "<run_dir>" --json`.
 
+What needs your decision is not listed in one go: the report ends with the number of questions and the first of them, and the questions come one at a time, each saying what it is about, with the options, their pros and cons and one recommendation. Answer with a variant letter or a variant of your own; a bare «да» or «ок» takes the recommended variant, «стоп» ends the walkthrough, «остальное по рекомендациям» takes the recommended variant for the rest. After the last question the skill sums up your decisions and asks you to confirm before it changes anything.
+
 Optional arguments, in any order:
 
 | Argument | Meaning |
@@ -209,7 +211,7 @@ Optional arguments, in any order:
 /herdr-review:done ~/.local/state/herdr-review/runs/<project>/<timestamp>-<run_id>
 ```
 
-- **Strictly read-only:** `/herdr-review:done` never edits repository files, reverts commits, or creates commits — it reports its findings and waits for your explicit decision.
+- **Read-only until you confirm:** `/herdr-review:done` does not edit files, revert commits or create commits while it audits and asks. Once you confirm the summary, it applies your decisions and runs the project's checks. The checks and the commit take their turn in the build queue, with the reviews running on this machine. If the checks pass, after a review of commits it commits its own changes without pushing; after a `worktree` review it leaves them uncommitted. Your own uncommitted work is never committed: a decision that touches a file holding it stays uncommitted as a whole, together with the decisions that share files with it.
 - **Phase guards and safe closing:** tabs are closed only when `phase == "finished"`, always targeting the exact resolved `run_dir` (never `latest`, never `--force`), and skipped when `closed_at` is already set. On an in-progress run (`starting`, `reviewing`, `aggregating`, `fixing`, `disputed`), it refuses to close and reports `run_id`, `phase`, agent states, and whether the orchestrator is waiting for you. On an `aborted` run, it refuses to close, shows `abort_reason` (and `report.md` if present), leaves tabs open for inspection, and prints the explicit `close --run` command.
 - **Plain tab closing:** if you only want to close tabs without auditing the review's results (e.g. «Закрой вкладки ревью»), use `herdr-review close` directly (as noted in `review`), not `/herdr-review:done`.
 

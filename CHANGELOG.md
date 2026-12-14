@@ -2,6 +2,24 @@
 
 All notable changes to herdr-review will be documented here.
 
+## [0.11.0] - 2026-12-14
+
+### Changed
+- `/herdr-review:done` (`skills/done/SKILL.md`) raises its open questions one per message instead of ending the audit with
+  a short list of them, and applies the user's decisions after one confirmation. Until then it changes nothing in the
+  repository.
+  - The audit ends with the number of questions and the first one. Uncommitted and `skipped` fixes that ask nothing are
+    reported as notes.
+  - Each question says what it is about, gives at least two variants with their pros and cons and recommends one.
+    «стоп» leaves the rest undecided, «остальное по рекомендациям» takes the recommendations.
+  - The summary marks what would stay uncommitted and names what happens in git: a commit after a review of commits,
+    none after a `worktree` review or when nothing can be committed.
+  - Applying edits only the run's repository, keeps the user's lines in a file that holds their uncommitted work and runs
+    no git command that discards work. A decision is committed whole or not at all, with `--literal-pathspecs`. The
+    project's checks and the commit take their turn in the build queue (`herdr-review exclusive`), a failed commit is not
+    worked around, and nothing is pushed.
+- README and smoke checklist item 20 describe the walkthrough and its safety rules.
+
 ## [0.10.0] - 2026-12-07
 
 ### Added
