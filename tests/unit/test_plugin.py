@@ -362,6 +362,35 @@ class SkillAgyContractTest(unittest.TestCase):
         self.assertRegex(apply_, r"(?s)`worktree`.*«Внести эти правки без коммита\?»")
         self.assertRegex(apply_, r"(?m)^\*\*Hard rule:\*\*.*before the user confirms the summary")
 
+    def test_done_walkthrough_safety(self):
+        text = self._read("done")
+        report = self._section(text, "## 7. Deliver the critical audit in Russian")
+        walk = self._section(text, "## 8. Walk through open questions one at a time")
+        apply_ = self._section(text, "## 9. Sum up, confirm, apply")
+        checks = {
+            # A `worktree` run leaves every fix uncommitted, so that alone asks the user nothing.
+            "uncommitted fixes are notes": (report, r"«применено, не закоммичено»"),
+            "uncommitted fix is no question": (walk, r"«применено, не закоммичено» is not a question by itself"),
+            "only variants step 9 can carry out": (walk, r"only variants step 9 can carry out"),
+            # Applying must neither commit before the checks nor throw away the user's work.
+            "no mutating git until the yes": (
+                text, r"until the user confirms the summary, never edit files and never run mutating git commands"
+            ),
+            "no destructive git while applying": (
+                apply_, r"no `revert`, `checkout`, `restore`, `stash`, `reset`, `clean`, `switch` or `commit -a`"
+            ),
+            "files are staged one by one": (apply_, r"never a directory or `\.`"),
+            "checks run in the reviewed repo": (apply_, r"run the project's checks in `<repo>`"),
+            "agy may write .git": (apply_, r"BypassSandbox"),
+            "files left behind are named": (apply_, r"checks fail, do not commit.*name the files you changed"),
+            "a refusal applies nothing": (apply_, r"«нет».*apply nothing"),
+            "the confirmation is plain text": (apply_, r"plain text"),
+            "stop phrases stay in the walkthrough": (walk, r"do not invoke `/herdr-review:auto-decide`"),
+        }
+        for name, (section, pattern) in checks.items():
+            with self.subTest(name):
+                self.assertRegex(section, rf"(?i){pattern}")
+
     def test_runner_discovery_preserves_symlink_resolution_and_sandbox_coverage(self):
         for skill in EXPECTED_SKILLS:
             text = self._read(skill)
@@ -466,6 +495,8 @@ class DocsAgyContractTest(unittest.TestCase):
         self.assertIn("one at a time", m.group(1))
         self.assertIn("Read-only until you confirm", m.group(1))
         self.assertNotIn("Strictly read-only", m.group(1))
+        self.assertIn("«да»", m.group(1))
+        self.assertIn("checks pass", m.group(1))
         self.assertRegex(item20, r"(?i)one question per message")
         self.assertRegex(item20, r"(?i)until you confirm")
 

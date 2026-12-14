@@ -83,7 +83,7 @@ Read all run artifacts strictly through `<runner> report --run "<run_dir>"` — 
 <runner> report --run "<run_dir>" --review "<profile>"
 ```
 
-**Verify actual git changes (read-only):** always pass `-C "<repo>"` to every `git` command (an explicit `--run` may target another repository). During the audit never edit files and never run mutating git commands (`add`, `commit`, `revert`, `checkout`, `switch`, `stash`, `reset`, `clean`). Let `<start_ref>` be `head` if non-null, else `merge_base`.
+**Verify actual git changes (read-only):** always pass `-C "<repo>"` to every `git` command (an explicit `--run` may target another repository). Until the user confirms the summary, never edit files and never run mutating git commands (`add`, `commit`, `revert`, `checkout`, `switch`, `stash`, `reset`, `clean`). Let `<start_ref>` be `head` if non-null, else `merge_base`.
 
 - **In `commits` scope, for a legacy run whose `scope` is `null`, and in any scope whenever `commits` is non-empty:**
   - `scope: null` means a run launched before the `scope` field existed (plugin 0.2.0) or whose `run.json` is unreadable: say so in the audit. Such runs reviewed the live working tree and their fixer committed its fixes, so apply both this branch (with `<start_ref>` = `merge_base`, as already defined when `head` is null) and the working-tree branch below.
@@ -146,13 +146,14 @@ The reply has three parts, in Russian:
 2. **Оценка действий оркестратора и фиксера** — only what asks nothing of the user:
    - Коротко: что исправлено по делу (без дословного переписывания таблицы `report.md`).
    - **Предупреждения:** упавшие ревьюеры (`failed`/`gone`), `drift`, `exclusive_stopped`, отсутствующий `decisions.md` при `decisions_expected: true` и наличии спорных пунктов, любые пересечения коммитов фиксера с `uncommitted_paths`.
+   - **Незакоммиченные исправления:** «применено, не закоммичено» — перечислить с путями и причиной (в `worktree` так остаётся каждое исправление, коммит за пользователем).
 3. **Первый вопрос:** «Вопросов: <N>» and, in the same message, question 1 in the format of step 8. No open questions → say directly that there is nothing to decide (and that everything agrees with this session's context, when it does), and stop.
 
 Leave out of parts 1 and 2 everything that needs the user's decision, and never list the questions: each one is raised only in step 8.
 
 ## 8. Walk through open questions one at a time
 
-An open question is anything worth confirming, reverting or redoing, one decision per question: an AUTO or DISPUTED decision (especially under `autodecide`) that goes against what was intended or agreed here, changes the contract, the architecture or the task boundaries, adds needless refactoring, or differs between `decisions.md`, `fix-tasks` and the real diff; a suspicious `DISMISSED` item (the reviewer may be right); an item «под вопросом», deferred by «стоп» or never sorted out; a fix `skipped` or «применено, не закоммичено».
+An open question is anything worth confirming, reverting or redoing, one decision per question: an AUTO or DISPUTED decision (especially under `autodecide`) that goes against what was intended or agreed here, changes the contract, the architecture or the task boundaries, adds needless refactoring, or differs between `decisions.md`, `fix-tasks` and the real diff; a suspicious `DISMISSED` item (the reviewer may be right); an item «под вопросом», deferred by «стоп» or never sorted out; a `skipped` fix still worth doing. «Применено, не закоммичено» is not a question by itself (a `worktree` run leaves every fix so): ask about such a fix only when you doubt the fix. Offer only variants step 9 can carry out: it never commits a file that holds the user's uncommitted work, commits nothing in a `worktree` run, and never pushes.
 
 Each message carries exactly one question: the reply of step 7 ends with question 1, and every later message holds the next one. Never put more than one question in a message. Write it as plain text, not through the host's question tool, and end your turn after it.
 
@@ -181,19 +182,19 @@ Answers:
 - A bare «да», «ок» or «согласен» takes the recommended variant.
 - A request for clarification → answer it; the same question stays open.
 - «стоп» → the current and remaining questions stay undecided; go to step 9.
-- «остальное по рекомендациям» (also «дальше сам», «решай сам», or the same in English) → the current and remaining questions take the recommended variant; go to step 9.
+- «остальное по рекомендациям» (also «дальше сам», «решай сам», or the same in English) → the current and remaining questions take the recommended variant; go to step 9. Here these phrases end this walkthrough: do not invoke `/herdr-review:auto-decide`, which steers a running review.
 - When a decision settles or changes a later question, say so and update N.
 
 ## 9. Sum up, confirm, apply
 
 After the last question (or «стоп»), sum up in Russian under «Изменю:», «Оставляю как есть:» and «Не решено:» (only the non-empty groups), one line per item. Each line is understandable on its own, so that an item taken by recommendation can be vetoed. Nothing to change → say so and stop, without a confirmation question.
 
-Otherwise close the summary with the question that matches the run's `scope`, and end your turn:
+Otherwise close the summary with the question that matches the run's `scope`, in plain text, and end your turn:
 
 - `commits` or a legacy `null` → «Внести эти правки и закоммитить?»
 - `worktree` → «Внести эти правки без коммита?»
 
-Only a yes applies anything: an amendment updates the summary, a question gets an answer, and you ask again.
+Only a yes applies anything: an amendment updates the summary, a question gets an answer, and you ask again. «Нет» or «отмена» → apply nothing, say so and stop.
 
 After the yes:
 
@@ -206,16 +207,16 @@ git -C "<repo>" -c core.quotePath=false status --short --untracked-files=normal
 
    A branch other than the run's `branch` → stop and say so. Every path that `status` lists, and every one in `uncommitted_paths`, holds the user's work.
 
-2. Apply only what was decided, editing only under `<repo>` (not always the current directory). Undoing a fixer change undoes that change, not the whole commit that holds other fixes.
-3. Run the project's checks. If the checks fail, do not commit: show the output and stop.
-4. Unless the scope is `worktree` or the user said not to, commit your own changes only:
+2. Apply only what was decided, by editing files, and only under `<repo>` (not always the current directory). Undoing a fixer change undoes that change, not the whole commit that holds other fixes. The only git writes of this step are item 4's `add` and `commit`: no `revert`, `checkout`, `restore`, `stash`, `reset`, `clean`, `switch` or `commit -a`, which can commit before the checks or destroy the user's work.
+3. Run the project's checks in `<repo>`. If the checks fail, do not commit: show the output, name the files you changed (left uncommitted), and stop.
+4. Unless the scope is `worktree` or the user said not to, commit your own changes only (when `BypassSandbox` is available, pass it for `add` and `commit`, since the sandbox keeps `.git` read-only, and for checks that need the network):
 
 ```bash
 git -C "<repo>" add -- <paths>
 git -C "<repo>" commit -m "<message>" -- <paths>
 ```
 
-   A file that already held the user's work stays out of `<paths>`; name it. Never push.
+   List the files in `<paths>` one by one, never a directory or `.`. A file that already held the user's work stays out of `<paths>`; name it. Never push.
 
 5. Report what changed, the check results and the commit hash.
 
