@@ -216,7 +216,7 @@ git -C "<repo>" add -- <paths>
 git -C "<repo>" commit -m "<message>" -- <paths>
 ```
 
-   List the files in `<paths>` one by one, never a directory or `.`. A file that already held the user's work stays out of `<paths>`; name it. Never push.
+   List the files in `<paths>` one by one, never a directory or `.`. A decision is committed whole or not at all: when any file it changes already held the user's work, commit none of its files and none of any decision that shares a file with it (repeat until nothing changes); leave them uncommitted and name them. Nothing left to commit → commit nothing. Never push.
 
 5. Report what changed, the check results and the commit hash.
 

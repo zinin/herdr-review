@@ -380,6 +380,10 @@ class SkillAgyContractTest(unittest.TestCase):
                 apply_, r"no `revert`, `checkout`, `restore`, `stash`, `reset`, `clean`, `switch` or `commit -a`"
             ),
             "files are staged one by one": (apply_, r"never a directory or `\.`"),
+            "a decision is committed whole or not at all": (apply_, r"committed whole or not at all"),
+            "a shared file keeps the other decision out too": (
+                apply_, r"shares a file with it.*repeat until nothing changes"
+            ),
             "checks run in the reviewed repo": (apply_, r"run the project's checks in `<repo>`"),
             "agy may write .git": (apply_, r"BypassSandbox"),
             "files left behind are named": (apply_, r"checks fail, do not commit.*name the files you changed"),
@@ -497,6 +501,7 @@ class DocsAgyContractTest(unittest.TestCase):
         self.assertNotIn("Strictly read-only", m.group(1))
         self.assertIn("«да»", m.group(1))
         self.assertIn("checks pass", m.group(1))
+        self.assertIn("uncommitted as a whole", m.group(1))
         self.assertRegex(item20, r"(?i)one question per message")
         self.assertRegex(item20, r"(?i)until you confirm")
 
