@@ -461,6 +461,13 @@ class DocsAgyContractTest(unittest.TestCase):
         self.assertIn("decisions.md", item20)
         self.assertRegex(item20, r"(?i)in-progress.*(?:refus|not close|leaves? tabs? open)")
         self.assertRegex(item20, r"(?i)aborted.*(?:refus|not close|leaves? tabs? open)")
+        m = re.search(r"(?ms)^### `done` — .*?\n(.*?)(?=^### |\Z)", readme)
+        self.assertIsNotNone(m, "README must have a '### `done`' section")
+        self.assertIn("one at a time", m.group(1))
+        self.assertIn("Read-only until you confirm", m.group(1))
+        self.assertNotIn("Strictly read-only", m.group(1))
+        self.assertRegex(item20, r"(?i)one question per message")
+        self.assertRegex(item20, r"(?i)until you confirm")
 
 
 if __name__ == "__main__":

@@ -195,6 +195,8 @@ The skill prints the run directory, the orchestrator's agent name, what is under
 
 Audits a finished code review (`--kind review`) from the calling session that holds the full task context (goals, settled architectural decisions, non-goals, scope boundaries) and closes the run's remaining herdr tabs. The skill fetches run metadata and artifacts selectively through `herdr-review report` (`report.md`, `issues.md`, `decisions.md`, `fix-reports`, compact `fix-tasks` headers, staged `plan` when prior session context was cleared or compacted, and single-profile `--review <profile>` only when warranted), inspects actual read-only `git -C "<repo>"` commits or working-tree changes, flags divergences or open questions against this session's context, and then runs `herdr-review close --run "<run_dir>" --json`.
 
+What needs your decision is not listed in one go: the report ends with the number of questions and the first of them, and the questions come one at a time, each saying what it is about, with the options, their pros and cons and one recommendation. Answer with a variant letter or a variant of your own; «стоп» ends the walkthrough, «остальное по рекомендациям» takes the recommended variant for the rest. After the last question the skill sums up your decisions and asks you to confirm before it changes anything.
+
 Optional arguments, in any order:
 
 | Argument | Meaning |
@@ -209,7 +211,7 @@ Optional arguments, in any order:
 /herdr-review:done ~/.local/state/herdr-review/runs/<project>/<timestamp>-<run_id>
 ```
 
-- **Strictly read-only:** `/herdr-review:done` never edits repository files, reverts commits, or creates commits — it reports its findings and waits for your explicit decision.
+- **Read-only until you confirm:** `/herdr-review:done` does not edit files, revert commits or create commits while it audits and asks. Once you confirm the summary, it applies your decisions and runs the project's checks; after a review of commits it then commits its own changes without pushing, after a `worktree` review it leaves them uncommitted. Your own uncommitted work is never committed.
 - **Phase guards and safe closing:** tabs are closed only when `phase == "finished"`, always targeting the exact resolved `run_dir` (never `latest`, never `--force`), and skipped when `closed_at` is already set. On an in-progress run (`starting`, `reviewing`, `aggregating`, `fixing`, `disputed`), it refuses to close and reports `run_id`, `phase`, agent states, and whether the orchestrator is waiting for you. On an `aborted` run, it refuses to close, shows `abort_reason` (and `report.md` if present), leaves tabs open for inspection, and prints the explicit `close --run` command.
 - **Plain tab closing:** if you only want to close tabs without auditing the review's results (e.g. «Закрой вкладки ревью»), use `herdr-review close` directly (as noted in `review`), not `/herdr-review:done`.
 
