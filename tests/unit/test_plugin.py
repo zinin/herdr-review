@@ -398,6 +398,7 @@ class SkillAgyContractTest(unittest.TestCase):
                 apply_, re.escape('<runner> exclusive -- git -C "<repo>" --literal-pathspecs commit -m "<message>" -- <paths>')
             ),
             "paths are literal": (apply_, re.escape('git -C "<repo>" --literal-pathspecs add -- <paths>')),
+            "the message cannot run a command": (apply_, r"escape every backtick.*in `<message>` with a backslash"),
             "a busy queue is retried, not bypassed": (apply_, r"exit code 75.*never in a shell loop"),
             "long checks get their own timeout": (apply_, r"--timeout <seconds>"),
             "a busy commit is retried": (apply_, r"exit code 75 on the commit.*run the same commit again later"),
