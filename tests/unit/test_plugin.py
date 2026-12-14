@@ -384,6 +384,14 @@ class SkillAgyContractTest(unittest.TestCase):
             "a shared file keeps the other decision out too": (
                 apply_, r"shares a file with it.*repeat until nothing changes"
             ),
+            # Another review may be building on this machine.
+            "checks take their turn in the build queue": (
+                apply_, re.escape("<runner> exclusive -- sh -c 'cd \"<repo>\" && <command>'")
+            ),
+            "the commit takes its turn too": (
+                apply_, re.escape('<runner> exclusive -- git -C "<repo>" commit -m "<message>" -- <paths>')
+            ),
+            "a busy queue is retried, not bypassed": (apply_, r"exit code 75.*never in a shell loop"),
             "checks run in the reviewed repo": (apply_, r"run the project's checks in `<repo>`"),
             "agy may write .git": (apply_, r"BypassSandbox"),
             "files left behind are named": (apply_, r"checks fail, do not commit.*name the files you changed"),
@@ -502,6 +510,7 @@ class DocsAgyContractTest(unittest.TestCase):
         self.assertIn("«да»", m.group(1))
         self.assertIn("checks pass", m.group(1))
         self.assertIn("uncommitted as a whole", m.group(1))
+        self.assertIn("build queue", m.group(1))
         self.assertRegex(item20, r"(?i)one question per message")
         self.assertRegex(item20, r"(?i)until you confirm")
 

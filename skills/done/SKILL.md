@@ -208,12 +208,18 @@ git -C "<repo>" -c core.quotePath=false status --short --untracked-files=normal
    A branch other than the run's `branch` → stop and say so. Every path that `status` lists, and every one in `uncommitted_paths`, holds the user's work.
 
 2. Apply only what was decided, by editing files, and only under `<repo>` (not always the current directory). Undoing a fixer change undoes that change, not the whole commit that holds other fixes. The only git writes of this step are item 4's `add` and `commit`: no `revert`, `checkout`, `restore`, `stash`, `reset`, `clean`, `switch` or `commit -a`, which can commit before the checks or destroy the user's work.
-3. Run the project's checks in `<repo>`. If the checks fail, do not commit: show the output, name the files you changed (left uncommitted), and stop.
-4. Unless the scope is `worktree` or the user said not to, commit your own changes only (when `BypassSandbox` is available, pass it for `add` and `commit`, since the sandbox keeps `.git` read-only, and for checks that need the network):
+3. Run the project's checks in `<repo>` through the build queue, so that they take turns with any review running on this machine:
+
+```bash
+<runner> exclusive -- sh -c 'cd "<repo>" && <command>'
+```
+
+   Give the call a timeout that covers the command and 60 s of waiting. Exit code 75 with a `herdr-review exclusive: busy` line means it did not run: run the same call again later, never in a shell loop, and never run the command without the wrapper. If the checks fail, do not commit: show the output, name the files you changed (left uncommitted), and stop.
+4. Unless the scope is `worktree` or the user said not to, commit your own changes only. The commit takes its turn in the queue too, since its hooks may build or test (when `BypassSandbox` is available, pass it for `add` and `commit`, since the sandbox keeps `.git` read-only, and for checks that need the network):
 
 ```bash
 git -C "<repo>" add -- <paths>
-git -C "<repo>" commit -m "<message>" -- <paths>
+<runner> exclusive -- git -C "<repo>" commit -m "<message>" -- <paths>
 ```
 
    List the files in `<paths>` one by one, never a directory or `.`. A decision is committed whole or not at all: when any file it changes already held the user's work, commit none of its files and none of any decision that shares a file with it (repeat until nothing changes); leave them uncommitted and name them. Nothing left to commit → commit nothing. Never push.
