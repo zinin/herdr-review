@@ -65,6 +65,14 @@ Work directly in `{WORKDIR}` (on branch `{BRANCH}` when inside a git repository)
    - Do **NOT** open a pull request.
    - Do **NOT** delete any branch or worktree.
    - Do **NOT** run `git rm` on `docs/superpowers/` (leave design and plan documents intact for the user).
-3. Once all tasks and full verification pass, run:
+3. Once all tasks and full verification pass, write a concise Russian completion report to `{RUN_DIR}/report.md` BEFORE calling `run finish`, covering:
+   - **Выполнено:** задачи плана (что сделано, что пропущено или изменено относительно плана и почему).
+   - **Коммиты:** список созданных коммитов (хэш и тема).
+   - **Проверки:** какие сборки/тесты/линтеры запускались и их результат.
+   - **Решения и замечания:** принятые по ходу решения, исправленные и отложенные Minor-замечания (с причинами).
+   - **Незакоммиченные файлы:** что оставлено незакоммиченным (если есть).
+
+   If writing `{RUN_DIR}/report.md` fails or is blocked by harness permissions, do NOT stop — still run `{RUNNER} run finish --run "{RUN_DIR}"` and print the complete summary in this tab.
+4. Run:
    `{RUNNER} run finish --run "{RUN_DIR}"`
-4. Print a concise completion summary in Russian (implemented scope, commits created, verification results, and any rulings or deferred minor findings) and wait for the user. This tab stays open so the user can continue directly here or return to their originating session.{KIND_RULES}
+5. Print a concise completion summary in Russian (implemented scope, commits created, verification results, rulings or deferred minor findings, and any uncommitted files) and wait for the user. This tab stays open so the user can continue directly here or return to their originating session.{KIND_RULES}

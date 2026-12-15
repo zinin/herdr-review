@@ -980,6 +980,281 @@ class ReportEngineTest(unittest.TestCase):
             self.assertIs(without_heading["truncated"], True)
             self.assertEqual(without_heading["content"], "y" * MAX_ARTIFACT_BYTES)
 
+    def test_delegate_report_index_exposes_metadata_sanitized_docs_and_staged_artifacts(self):
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td)
+            resolved_dir = str(run_dir.resolve())
+            (run_dir / "docs").mkdir()
+
+            report_text = "# Отчёт\nВыполнено всё.\n"
+            handoff_text = "# Delegated Plan Execution\nRun dl01\n"
+            plan_text = "# Plan\nTask 1\n"
+            design_text = "# Design\nDetails\n"
+            context_text = "# Context\nSession notes\n"
+            instructions_text = "Keep changes minimal.\n"
+
+            (run_dir / "report.md").write_text(report_text, encoding="utf-8")
+            (run_dir / "handoff.md").write_text(handoff_text, encoding="utf-8")
+            (run_dir / "docs" / "plan.md").write_text(plan_text, encoding="utf-8")
+            (run_dir / "docs" / "design.md").write_text(design_text, encoding="utf-8")
+            (run_dir / "docs" / "context.md").write_text(context_text, encoding="utf-8")
+            (run_dir / "docs" / "instructions.md").write_text(instructions_text, encoding="utf-8")
+
+            st = RunStatus.create(
+                run_dir,
+                run_id="dl01",
+                run_kind="delegate",
+                tab_title="  tab-names  ",
+                is_git=True,
+                repo="/tmp/repo",
+                branch="feat/tab-names",
+                mode="subagent",
+                skill="superpowers:subagent-driven-development",
+                layout="tabs",
+            )
+            st.set_phase("finished")
+            st.add_agent(
+                "dl01-codex",
+                role="delegate",
+                profile="codex",
+                kind="codex",
+                state="done",
+                tab="w1:t2",
+                pane="w1:p2",
+                tab_label="dl: tab-names",
+            )
+
+            staged_plan = str(run_dir / "docs" / "plan.md")
+            staged_design = str(run_dir / "docs" / "design.md")
+            staged_context = str(run_dir / "docs" / "context.md")
+            staged_instructions = str(run_dir / "docs" / "instructions.md")
+            run_json = {
+                "run_kind": "delegate",
+                "run_id": "dl01",
+                "is_git": True,
+                "tab_title": "  tab-names  ",
+                "mode": "subagent",
+                "skill": "superpowers:subagent-driven-development",
+                "head": "deadbeef",
+                "uncommitted": [" M local.txt", "?? scratch.txt"],
+                "herdr_session": "sess-secret",
+                "herdr_socket_path": "/tmp/herdr.sock",
+                "worker": {
+                    "name": "dl01-codex",
+                    "profile": "codex",
+                    "kind": "codex",
+                    "args": ["--full-auto"],
+                    "env_keys": ["OPENAI_API_KEY"],
+                },
+                "docs": {
+                    "plan": {
+                        "original": "/ext/plan.md",
+                        "canonical": "/ext/plan.md",
+                        "staged": staged_plan,
+                        "path": staged_plan,
+                        "env": {"SECRET_KEY": "secret-val"},
+                        "args": ["--secret-arg"],
+                    },
+                    "design": {
+                        "original": "/repo/docs/design.md",
+                        "staged": None,
+                        "path": "/repo/docs/design.md",
+                    },
+                    "draft": {
+                        "original": "/ext/draft.md",
+                        "staged": str(run_dir / "docs" / "draft.md"),
+                        "path": str(run_dir / "docs" / "draft.md"),
+                    },
+                    "context": {
+                        "original": "/ext/context.md",
+                        "staged": staged_context,
+                        "path": staged_context,
+                    },
+                    "instructions": {
+                        "original": None,
+                        "staged": staged_instructions,
+                        "path": staged_instructions,
+                    },
+                    "notes": {
+                        "original": "/ext/notes.md",
+                        "staged": "/run/docs/notes.md",
+                        "path": "/run/docs/notes.md",
+                    },
+                    "unknown_role": {
+                        "original": "/ext/evil.md",
+                        "staged": True,
+                        "path": "/ext/evil.md",
+                    },
+                },
+            }
+
+            idx = build_report_index(run_dir, st, run_json)
+            self.assertEqual(idx["run_kind"], "delegate")
+            self.assertEqual(idx["tab_title"], "tab-names")
+            self.assertEqual(idx["mode"], "subagent")
+            self.assertEqual(idx["skill"], "superpowers:subagent-driven-development")
+            self.assertEqual(idx["uncommitted"], [" M local.txt", "?? scratch.txt"])
+            self.assertEqual(idx["uncommitted_paths"], ["local.txt", "scratch.txt"])
+            self.assertIs(idx["caller_is_run_tab"], False)
+            self.assertEqual(
+                idx["docs"],
+                {
+                    "plan": {"original": "/ext/plan.md", "canonical": "/ext/plan.md", "staged": True},
+                    "design": {"original": "/repo/docs/design.md", "canonical": None, "staged": False},
+                    "draft": {"original": "/ext/draft.md", "canonical": None, "staged": True},
+                    "context": {"original": "/ext/context.md", "canonical": None, "staged": True},
+                    "instructions": {"original": None, "canonical": None, "staged": True},
+                },
+            )
+            # No raw run.json internals or staged paths leaked
+            serialized = json.dumps(idx)
+            for forbidden in (
+                "sess-secret",
+                "/tmp/herdr.sock",
+                "--full-auto",
+                "OPENAI_API_KEY",
+                "SECRET_KEY",
+                "secret-val",
+                "--secret-arg",
+                staged_plan,
+                staged_design,
+                staged_context,
+                staged_instructions,
+                "unknown_role",
+                "/ext/notes.md",
+            ):
+                self.assertNotIn(forbidden, serialized)
+            for entry in idx["docs"].values():
+                self.assertEqual(set(entry), {"original", "canonical", "staged"})
+
+            artifacts = idx["artifacts"]
+            for key, filename, text in (
+                ("report", "report.md", report_text),
+                ("handoff", "handoff.md", handoff_text),
+                ("plan", "plan.md", plan_text),
+                ("design", "design.md", design_text),
+                ("context", "context.md", context_text),
+                ("instructions", "instructions.md", instructions_text),
+            ):
+                self.assertEqual(
+                    artifacts[key],
+                    {"name": filename, "bytes": len(text.encode("utf-8")), "lines": len(text.splitlines())},
+                    key,
+                )
+                payload = read_artifact(run_dir, st, run_json, key)
+                self.assertEqual(
+                    payload,
+                    {
+                        "run_dir": resolved_dir,
+                        "artifact": key,
+                        "name": filename,
+                        "content": text,
+                        "truncated": False,
+                    },
+                )
+                self.assertEqual(format_artifact_text(payload), text)
+
+            # Whitespace-only tab_title normalizes to None
+            st_ws = RunStatus.create(run_dir, run_id="dl01", run_kind="delegate", tab_title="   \t  ", layout="tabs")
+            idx_ws = build_report_index(run_dir, st_ws, {**run_json, "tab_title": "   "})
+            self.assertIsNone(idx_ws["tab_title"])
+
+            # Unknown selector error lists the new selectors
+            with self.assertRaises(RunnerError) as ctx:
+                read_artifact(run_dir, st, run_json, "bogus")
+            for sel in ("handoff", "design", "context", "instructions"):
+                self.assertIn(sel, str(ctx.exception))
+
+            # plan/ still takes precedence over docs/plan.* when both exist
+            (run_dir / "plan").mkdir()
+            (run_dir / "plan" / "spec.md").write_text("Review plan\n", encoding="utf-8")
+            idx_both = build_report_index(run_dir, st, run_json)
+            self.assertEqual(idx_both["artifacts"]["plan"]["name"], "spec.md")
+            self.assertEqual(read_artifact(run_dir, st, run_json, "plan")["content"], "Review plan\n")
+
+        # Non-matching prefix file (e.g. docs/design-review.md) must not match role 'design';
+        # exact name without suffix (docs/instructions) and alternative suffix (docs/context.txt) do match.
+        with tempfile.TemporaryDirectory() as td2:
+            rd2 = Path(td2)
+            (rd2 / "docs").mkdir()
+            (rd2 / "docs" / "design-review.md").write_text("Not design\n", encoding="utf-8")
+            (rd2 / "docs" / "context.txt").write_text("Plain context\n", encoding="utf-8")
+            (rd2 / "docs" / "instructions").write_text("Raw instructions\n", encoding="utf-8")
+            st2 = _make_status(rd2)
+            idx2 = build_report_index(rd2, st2, None)
+            self.assertIsNone(idx2["artifacts"]["design"])
+            self.assertEqual(idx2["artifacts"]["context"]["name"], "context.txt")
+            self.assertEqual(idx2["artifacts"]["instructions"]["name"], "instructions")
+            self.assertEqual(read_artifact(rd2, st2, None, "context")["content"], "Plain context\n")
+            self.assertEqual(read_artifact(rd2, st2, None, "instructions")["content"], "Raw instructions\n")
+            with self.assertRaises(RunnerError):
+                read_artifact(rd2, st2, None, "design")
+
+    def test_staged_docs_symlinks_are_ignored_and_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            outside = base / "outside"
+            outside.mkdir()
+            for fname in ("plan.md", "design.md", "context.md", "instructions.md", "handoff.md"):
+                (outside / fname).write_text(f"OUTSIDE {fname}\n", encoding="utf-8")
+
+            # Case 1: real docs/ dir containing symlinked files + symlinked handoff.md
+            run1 = base / "run1"
+            (run1 / "docs").mkdir(parents=True)
+            st1 = _make_status(run1, run_kind="delegate")
+            (run1 / "handoff.md").symlink_to(outside / "handoff.md")
+            for fname in ("plan.md", "design.md", "context.md", "instructions.md"):
+                (run1 / "docs" / fname).symlink_to(outside / fname)
+
+            idx1 = build_report_index(run1, st1, {"run_kind": "delegate"})
+            for key in ("handoff", "plan", "design", "context", "instructions"):
+                self.assertIsNone(idx1["artifacts"][key], key)
+                with self.assertRaises(RunnerError, msg=f"expected RunnerError for symlinked {key}"):
+                    read_artifact(run1, st1, {"run_kind": "delegate"}, key)
+
+            # Case 2: symlinked docs/ directory pointing outside
+            run2 = base / "run2"
+            run2.mkdir()
+            st2 = _make_status(run2, run_kind="delegate")
+            (run2 / "docs").symlink_to(outside)
+
+            idx2 = build_report_index(run2, st2, {"run_kind": "delegate"})
+            for key in ("plan", "design", "context", "instructions"):
+                self.assertIsNone(idx2["artifacts"][key], key)
+                with self.assertRaises(RunnerError, msg=f"expected RunnerError for symlinked docs/ on {key}"):
+                    read_artifact(run2, st2, {"run_kind": "delegate"}, key)
+
+    def test_caller_is_run_tab_true_only_in_same_session(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+
+            # Case 1: delegate run with worker agent tab w1:t2
+            dl_dir = base / "dl"
+            dl_dir.mkdir()
+            st_dl = _make_status(dl_dir, run_id="dl01", run_kind="delegate")
+            st_dl.add_agent("dl01-codex", role="delegate", profile="codex", kind="codex", state="done", tab="w1:t2", pane="w1:p2")
+            rj_dl = {"run_kind": "delegate"}
+
+            self.assertIs(build_report_index(dl_dir, st_dl, rj_dl, caller_tab="w1:t2", same_session=True)["caller_is_run_tab"], True)
+            self.assertIs(build_report_index(dl_dir, st_dl, rj_dl, caller_tab="w1:t1", same_session=True)["caller_is_run_tab"], False)
+            self.assertIs(build_report_index(dl_dir, st_dl, rj_dl, caller_tab="w1:t2", same_session=False)["caller_is_run_tab"], False)
+            self.assertIs(build_report_index(dl_dir, st_dl, rj_dl)["caller_is_run_tab"], False)
+            self.assertIs(build_report_index(dl_dir, st_dl, rj_dl, caller_tab="", same_session=True)["caller_is_run_tab"], False)
+
+            # Case 2: review run with orchestrator tab w1:t2 and reviewer tab w1:t3
+            rv_dir = base / "rv"
+            rv_dir.mkdir()
+            st_rv = _make_status(rv_dir, run_id="hr01", run_kind="review")
+            st_rv.set("orchestrator", {"name": "hr01-orch", "profile": "codex", "kind": "codex", "tab": "w1:t2", "pane": "w1:p2"})
+            st_rv.add_agent("hr01-codex", role="reviewer", profile="codex", kind="codex", state="collected", tab="w1:t3", pane="w1:p3")
+            rj_rv = {"run_kind": "review"}
+
+            self.assertIs(build_report_index(rv_dir, st_rv, rj_rv, caller_tab="w1:t2", same_session=True)["caller_is_run_tab"], True)
+            self.assertIs(build_report_index(rv_dir, st_rv, rj_rv, caller_tab="w1:t3", same_session=True)["caller_is_run_tab"], True)
+            self.assertIs(build_report_index(rv_dir, st_rv, rj_rv, caller_tab="w1:t1", same_session=True)["caller_is_run_tab"], False)
+            self.assertIs(build_report_index(rv_dir, st_rv, rj_rv, caller_tab="w1:t2", same_session=False)["caller_is_run_tab"], False)
+            self.assertIs(build_report_index(rv_dir, st_rv, rj_rv, caller_tab="w1:t3", same_session=False)["caller_is_run_tab"], False)
+
 
 if __name__ == "__main__":
     unittest.main()

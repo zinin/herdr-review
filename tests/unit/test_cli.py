@@ -1457,6 +1457,85 @@ class ReportCliTest(unittest.TestCase):
                 self.assertEqual(out.getvalue(), "")
                 self.assertIn(expected_substr, err.getvalue())
 
+    def test_cmd_report_caller_is_run_tab_and_delegate_artifacts(self):
+        from herdr_review.cli import cmd_report
+
+        repo = self._make_git_repo("dlreport")
+        slug = project_slug(repo)
+        dl_dir = self._make_run(
+            slug,
+            "20261215-120001-dl0001",
+            run_kind="delegate",
+            repo=repo,
+            symlink_name="latest-delegate",
+            extra_run={
+                "scope": None,
+                "merge_base": None,
+                "tab_title": "tab-names",
+                "mode": "subagent",
+                "skill": "superpowers:subagent-driven-development",
+                "herdr_session": "sess-1",
+                "herdr_socket_path": "/tmp/herdr.sock",
+                "docs": {
+                    "plan": {"original": "/ext/plan.md", "canonical": "/ext/plan.md", "staged": str(self.runs / "p"), "path": str(self.runs / "p")},
+                },
+            },
+            extra_status={"tab_title": "tab-names", "mode": "subagent", "skill": "superpowers:subagent-driven-development"},
+        )
+        st = RunStatus.load(dl_dir)
+        st.add_agent("dl0001-codex", role="delegate", profile="codex", kind="codex", state="done", tab="w1:t2", pane="w1:p2")
+        (dl_dir / "handoff.md").write_text("# Handoff\n", encoding="utf-8")
+        (dl_dir / "docs").mkdir()
+        (dl_dir / "docs" / "plan.md").write_text("# Plan\n", encoding="utf-8")
+        (dl_dir / "docs" / "context.md").write_text("# Context\n", encoding="utf-8")
+        (dl_dir / "docs" / "instructions.md").write_text("# Instructions\n", encoding="utf-8")
+
+        p = build_parser()
+        args = p.parse_args(["report", "--run", str(dl_dir), "--json"])
+
+        # Same session & matching tab -> caller_is_run_tab: True
+        same_env = {"HERDR_SESSION": "sess-1", "HERDR_SOCKET_PATH": "/tmp/herdr.sock", "HERDR_TAB_ID": "w1:t2"}
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(cmd_report(args, same_env), 0)
+        payload = json.loads(out.getvalue())
+        self.assertIs(payload["caller_is_run_tab"], True)
+        self.assertEqual(payload["tab_title"], "tab-names")
+
+        # Same session & different tab -> caller_is_run_tab: False
+        other_tab_env = {**same_env, "HERDR_TAB_ID": "w1:t1"}
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(cmd_report(args, other_tab_env), 0)
+        self.assertIs(json.loads(out.getvalue())["caller_is_run_tab"], False)
+
+        # Different session & same tab ID -> caller_is_run_tab: False
+        other_sess_env = {"HERDR_SESSION": "sess-2", "HERDR_SOCKET_PATH": "/tmp/other.sock", "HERDR_TAB_ID": "w1:t2"}
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(cmd_report(args, other_sess_env), 0)
+        self.assertIs(json.loads(out.getvalue())["caller_is_run_tab"], False)
+
+        # Delegate artifact selectors work through CLI
+        for sel, expected in (
+            ("handoff", "# Handoff\n"),
+            ("plan", "# Plan\n"),
+            ("context", "# Context\n"),
+            ("instructions", "# Instructions\n"),
+        ):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(cmd_report(p.parse_args(["report", "--run", str(dl_dir), "--artifact", sel]), {}), 0)
+            self.assertEqual(out.getvalue(), expected)
+
+        # Help text lists the new artifact selectors
+        help_text = io.StringIO()
+        with redirect_stdout(help_text):
+            with self.assertRaises(SystemExit):
+                p.parse_args(["report", "--help"])
+        for sel in ("handoff", "design", "context", "instructions"):
+            self.assertIn(sel, help_text.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

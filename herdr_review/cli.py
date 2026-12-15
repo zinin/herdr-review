@@ -28,7 +28,15 @@ from .report import (
 )
 from .runner import Runner, RunnerError
 from .scope import uncommitted_counts
-from .session import RUN_KINDS, SessionError, basename_slug, project_slug, resolve_workspace, spec_for
+from .session import (
+    RUN_KINDS,
+    SessionError,
+    basename_slug,
+    matches_herdr_session,
+    project_slug,
+    resolve_workspace,
+    spec_for,
+)
 from .status import RunStatus, StatusError
 
 EXCLUSIVE_USAGE = "herdr-review exclusive [--wait SEC] [--timeout SEC] -- COMMAND [ARG...]"
@@ -130,7 +138,10 @@ def build_parser() -> argparse.ArgumentParser:
     rg.add_argument(
         "--artifact",
         metavar="NAME",
-        help="artifact to print: report, issues, decisions, plan, fix-reports, fix-report:<id>, fix-tasks, fix-task:<id>",
+        help=(
+            "artifact to print: report, issues, decisions, handoff, plan, design, context, instructions, "
+            "fix-reports, fix-report:<id>, fix-tasks, fix-task:<id>"
+        ),
     )
     rg.add_argument("--review", action="append", metavar="PROFILE", help="reviewer profile to print (repeatable)")
     p.add_argument("--json", action="store_true")
@@ -598,7 +609,15 @@ def cmd_report(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
             print(format_reviews_text(payload), end="")
         return 0
     if args.json:
-        print(json.dumps(build_report_index(run_dir, st, run_json), ensure_ascii=False, indent=2))
+        same_session = matches_herdr_session(run_json, environ)
+        payload = build_report_index(
+            run_dir,
+            st,
+            run_json,
+            caller_tab=environ.get("HERDR_TAB_ID"),
+            same_session=same_session,
+        )
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
     print(format_default_text(run_dir, st, run_json), end="")
     return 0
