@@ -133,6 +133,14 @@ class Herdr:
         """`result` holds `{"tab": {"tab_id": …, "label": …, …}}`; a missing tab is error `tab_not_found`."""
         return self.run("tab", "get", tab, timeout=30)
 
+    def tab_list(self) -> HerdrResult:
+        """`result` holds `{"tabs": [{"tab_id": …, "label": …, "workspace_id": …}, …]}`."""
+        return self.run("tab", "list", timeout=30)
+
+    def pane_get(self, pane: str) -> HerdrResult:
+        """`result` holds `{"pane": {"pane_id": …, "tab_id": …, "terminal_id": …, …}}`; a missing pane is error `pane_not_found`."""
+        return self.run("pane", "get", pane, timeout=30)
+
     def tab_close(self, tab: str) -> HerdrResult:
         return self.run("tab", "close", tab, timeout=30)
 

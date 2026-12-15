@@ -24,6 +24,10 @@ class FakeHerdr:
         self.wait_error = ("timeout", "wait timed out")
         self.close_errors: dict[str, tuple[str, str]] = {}
         self.tab_labels: dict[str, str] = {}                # the tabs herdr has, by id; a test may relabel one
+        self.pane_terminals: dict[str, str] = {}            # pane_id -> terminal_id for open panes
+        self.pane_tabs: dict[str, str] = {}                 # pane_id -> tab_id for open panes
+        self.tab_list_error: tuple[str, str] | None = None
+        self.pane_get_errors: dict[str, tuple[str, str]] = {}
         self.on_close: dict[str, Callable[[], None]] = {}   # per tab, run while it closes: what happens meanwhile
         self.keep_screen_on_wait = False
         self.screens: dict[str, str] = {}
@@ -44,14 +48,28 @@ class FakeHerdr:
     def tab_create(self, workspace, cwd, label, env, focus=False):
         self.tab_counter += 1
         self.pane_counter += 1
+        tab_id = f"w1:t{self.tab_counter}"
+        pane_id = f"w1:p{self.pane_counter}"
+        tid = f"term_fake_{self.pane_counter}"
         self.calls.append(("tab_create", workspace, str(cwd), label, dict(env), focus))
-        self.tab_labels[f"w1:t{self.tab_counter}"] = label
-        return HerdrResult(True, 0, result={"type": "tab_created", "tab": {"tab_id": f"w1:t{self.tab_counter}", "label": label}, "root_pane": {"pane_id": f"w1:p{self.pane_counter}"}})
+        self.tab_labels[tab_id] = label
+        self.pane_terminals[pane_id] = tid
+        self.pane_tabs[pane_id] = tab_id
+        return HerdrResult(True, 0, result={
+            "type": "tab_created",
+            "tab": {"tab_id": tab_id, "label": label},
+            "root_pane": {"pane_id": pane_id, "terminal_id": tid},
+        })
 
     def pane_split(self, pane, direction, ratio, cwd, env):
         self.pane_counter += 1
+        pane_id = f"w1:p{self.pane_counter}"
+        tid = f"term_fake_{self.pane_counter}"
         self.calls.append(("pane_split", pane, direction, round(ratio, 3), str(cwd), dict(env)))
-        return HerdrResult(True, 0, result={"type": "pane_info", "pane": {"pane_id": f"w1:p{self.pane_counter}"}})
+        self.pane_terminals[pane_id] = tid
+        if pane in self.pane_tabs:
+            self.pane_tabs[pane_id] = self.pane_tabs[pane]
+        return HerdrResult(True, 0, result={"type": "pane_info", "pane": {"pane_id": pane_id, "terminal_id": tid}})
 
     def agent_start(self, name, kind, pane, args, timeout_ms=300000):
         self.calls.append(("agent_start", name, kind, pane, list(args)))
@@ -127,6 +145,28 @@ class FakeHerdr:
             return HerdrResult(False, 1, error_code="tab_not_found", message=f"tab {tab} not found")
         return HerdrResult(True, 0, result={"type": "tab_info", "tab": {"tab_id": tab, "label": self.tab_labels[tab], "workspace_id": "w1"}})
 
+    def tab_list(self):
+        self.calls.append(("tab_list",))
+        if self.tab_list_error is not None:
+            code, msg = self.tab_list_error
+            return HerdrResult(False, 1, error_code=code, message=msg)
+        return HerdrResult(True, 0, result={
+            "type": "tab_list",
+            "tabs": [{"tab_id": t, "label": lbl, "workspace_id": "w1"} for t, lbl in self.tab_labels.items()],
+        })
+
+    def pane_get(self, pane):
+        self.calls.append(("pane_get", pane))
+        if pane in self.pane_get_errors:
+            code, msg = self.pane_get_errors[pane]
+            return HerdrResult(False, 1, error_code=code, message=msg)
+        if pane not in self.pane_terminals:
+            return HerdrResult(False, 1, error_code="pane_not_found", message=f"pane {pane} not found")
+        return HerdrResult(True, 0, result={
+            "type": "pane_info",
+            "pane": {"pane_id": pane, "tab_id": self.pane_tabs.get(pane), "terminal_id": self.pane_terminals[pane]},
+        })
+
     def tab_close(self, tab):
         self.calls.append(("tab_close", tab))
         if tab in self.on_close:
@@ -135,6 +175,9 @@ class FakeHerdr:
             code, msg = self.close_errors[tab]
             return HerdrResult(False, 1, error_code=code, message=msg)
         self.tab_labels.pop(tab, None)
+        for p in [p for p, t in self.pane_tabs.items() if t == tab]:
+            self.pane_tabs.pop(p, None)
+            self.pane_terminals.pop(p, None)
         return OK
 
     def pane_close(self, pane):
@@ -142,6 +185,8 @@ class FakeHerdr:
         if pane in self.close_errors:
             code, msg = self.close_errors[pane]
             return HerdrResult(False, 1, error_code=code, message=msg)
+        self.pane_terminals.pop(pane, None)
+        self.pane_tabs.pop(pane, None)
         return OK
 
     def tab_focus(self, tab):
