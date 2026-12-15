@@ -276,7 +276,7 @@ class DelegateTest(unittest.TestCase):
         self.assertEqual(oc_json["permission"]["external_directory"], {f"{oc_dir}/*": "allow"})
 
         oc_tc = herdr_oc.calls_named("tab_create")[-1]
-        self.assertEqual(oc_tc[3], "dl: demo/My Project")
+        self.assertEqual(oc_tc[3], "dl: demo")
         oc_env = oc_tc[4]
         self.assertEqual(oc_env["OPENCODE_CONFIG"], str(oc_dir / OPENCODE_CONFIG_NAME))
         self.assertNotIn("OPENCODE_DISABLE_PROJECT_CONFIG", oc_env)
@@ -549,7 +549,7 @@ class DelegateTest(unittest.TestCase):
         fin2 = wf2.finish()
         self.assertEqual(fin2, {"phase": "finished", "commits": [h3], "closed": []})
         self.assertEqual(herdr2.calls_named("tab_close"), [])
-        self.assertEqual(herdr2.tab_labels["w1:t2"], "dl: demo/My Project ✓")
+        self.assertEqual(herdr2.tab_labels["w1:t2"], "dl: demo ✓")
         aborted_st_after = json.loads((aborted_dir / "status.json").read_text(encoding="utf-8"))
         self.assertEqual(aborted_st_after["phase"], "finished")
         self.assertIsNone(aborted_st_after["abort_reason"])
@@ -625,13 +625,13 @@ class DelegateTest(unittest.TestCase):
         # notify with sound="done" does not set waiting_for_user or ❓
         wf2.notify("herdr-review: info", body="working", sound="done")
         self.assertFalse(json.loads((run_dir2 / "status.json").read_text(encoding="utf-8"))["waiting_for_user"])
-        self.assertEqual(herdr2.tab_labels[res2["tab"]], "dl: demo/My Project")
+        self.assertEqual(herdr2.tab_labels[res2["tab"]], "dl: demo")
 
         wf2.status.set("abort_reason", "manual stall")
         wf2.status.set_phase("aborted", allowed_phases=wf2.spec.phases)
         out2 = wf2.fail("dlfl02-codex", "superpowers unavailable: superpowers:executing-plans")
         self.assertEqual(out2["phase"], "failed")
-        self.assertEqual(herdr2.tab_labels[res2["tab"]], "dl: demo/My Project ✗")
+        self.assertEqual(herdr2.tab_labels[res2["tab"]], "dl: demo ✗")
         st2 = json.loads((run_dir2 / "status.json").read_text(encoding="utf-8"))
         self.assertEqual(st2["phase"], "failed")
         self.assertIsNone(st2["abort_reason"])
@@ -1089,11 +1089,11 @@ class DelegateTest(unittest.TestCase):
         tab_own = res_own["tab"]
         wf_own = self.make_workflow(Path(res_own["run_dir"]), herdr=herdr_own)
         wf_own.notify("herdr-review: нужен ответ", body="Уточните", sound="request")
-        self.assertEqual(herdr_own.tab_labels[tab_own], "dl: demo/My Project ❓")
+        self.assertEqual(herdr_own.tab_labels[tab_own], "dl: demo ❓")
         wf_own.phase("delegated")
-        self.assertEqual(herdr_own.tab_labels[tab_own], "dl: demo/My Project")
+        self.assertEqual(herdr_own.tab_labels[tab_own], "dl: demo")
         wf_own.finish()
-        self.assertEqual(herdr_own.tab_labels[tab_own], "dl: demo/My Project ✓")
+        self.assertEqual(herdr_own.tab_labels[tab_own], "dl: demo ✓")
 
     def test_hints_quote_runner_path_only_when_needed(self):
         safe = launch_delegate(

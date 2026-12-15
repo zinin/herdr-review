@@ -1410,6 +1410,55 @@ class ReportEngineTest(unittest.TestCase):
             selected, _ = select_any_candidate([(rv_dir, st_rv, rj_rv), (dl_dir, st_dl, rj_dl)])
             self.assertEqual(selected, rv_dir.resolve())
 
+    def test_activity_sort_key_uses_valid_started_at_when_finished_at_malformed(self):
+        from datetime import datetime
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            rv_dir = base / "rv"
+            dl_dir = base / "dl"
+            rv_dir.mkdir()
+            dl_dir.mkdir()
+
+            started_iso = "2026-12-15T10:00:00+00:00"
+            started_ts = datetime.fromisoformat(started_iso).timestamp()
+
+            st_rv = _make_status(
+                rv_dir,
+                run_id="hr0001",
+                run_kind="review",
+                phase="finished",
+                started_at=started_iso,
+                finished_at="not-a-timestamp",
+                closed_at="2026-12-15T13:05:00+00:00",
+            )
+            os.utime(rv_dir / "status.json", (1_700_000_100, 1_700_000_100))
+            self.assertEqual(_activity_sort_key(rv_dir, st_rv), (started_ts, started_ts, 1_700_000_100.0))
+
+            # Offset-naive finished_at also falls back to valid aware started_at rather than mtime
+            st_rv.set("finished_at", "2026-12-15T11:00:00")
+            st_rv.save()
+            os.utime(rv_dir / "status.json", (1_700_000_100, 1_700_000_100))
+            self.assertEqual(_activity_sort_key(rv_dir, st_rv), (started_ts, started_ts, 1_700_000_100.0))
+
+            # Therefore rv (started 2026-12-15, old mtime 2023) beats dl (started/finished 2025, newer mtime 2024)
+            st_dl = _make_status(
+                dl_dir,
+                run_id="dl0001",
+                run_kind="delegate",
+                phase="finished",
+                started_at="2025-01-01T10:00:00+00:00",
+                finished_at="2025-01-01T11:00:00+00:00",
+                closed_at="2025-01-01T11:05:00+00:00",
+            )
+            os.utime(dl_dir / "status.json", (1_735_000_000, 1_735_000_000))
+            selected, cands = select_any_candidate([
+                (rv_dir, st_rv, {"run_kind": "review"}),
+                (dl_dir, st_dl, {"run_kind": "delegate"}),
+            ])
+            self.assertEqual(selected, rv_dir.resolve())
+            self.assertEqual(cands, [])
+
 
 if __name__ == "__main__":
     unittest.main()

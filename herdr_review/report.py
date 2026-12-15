@@ -378,12 +378,9 @@ def _activity_sort_key(run_dir: Path, status: RunStatus) -> tuple[float, float, 
     """Sort key for candidate activity: (finished_at or started_at, started_at, status.json mtime)."""
     mtime = _status_mtime(run_dir)
     data = status.data if isinstance(status.data, Mapping) else {}
-    raw_finished = data.get("finished_at")
-    raw_started = data.get("started_at")
-    has_finished = raw_finished is not None and not (isinstance(raw_finished, str) and not raw_finished.strip())
-    raw_activity = raw_finished if has_finished else raw_started
-    activity_ts = _parse_iso_timestamp(raw_activity)
-    started_ts = _parse_iso_timestamp(raw_started)
+    finished_ts = _parse_iso_timestamp(data.get("finished_at"))
+    started_ts = _parse_iso_timestamp(data.get("started_at"))
+    activity_ts = finished_ts if finished_ts is not None else started_ts
     return (
         activity_ts if activity_ts is not None else mtime,
         started_ts if started_ts is not None else mtime,

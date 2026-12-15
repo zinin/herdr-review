@@ -1029,6 +1029,217 @@ class SessionTest(unittest.TestCase):
         self.assertNotIn("dl: already-closed", disk_labels)
         self.assertNotIn("dl: foreign-session", disk_labels)
         self.assertFalse(any(lbl.startswith("dl:  ") or lbl == "dl: " for lbl in disk_labels), disk_labels)
+        self.assertNotIn("dl-dl0004: delegate", disk_labels)
+        self.assertFalse(any("dl0004" in lbl for lbl in disk_labels), disk_labels)
+
+    def test_collect_active_tab_labels_avoids_phantom_collisions_when_tab_list_ok(self):
+        runs_dir = self.root / "runs-phantom"
+        environ = {"HERDR_SESSION": "sess-1"}
+
+        def write_run(proj: str, name: str, run_json: dict, status_json: dict) -> None:
+            d = runs_dir / proj / name
+            d.mkdir(parents=True)
+            (d / "run.json").write_text(json.dumps(run_json), encoding="utf-8")
+            (d / "status.json").write_text(json.dumps(status_json), encoding="utf-8")
+
+        # 1) Manually-closed runs across closable phases (finished/aborted/failed) and delegated
+        #    have closed_at=None on disk, but are NOT in herdr.tab_list() -> NO phantom collisions.
+        write_run(
+            "repo-a-111111", "20261216-000001-dl0001",
+            {"run_kind": "delegate", "run_id": "dl0001", "tab_title": "dl-fin", "herdr_session": "sess-1"},
+            {"phase": "finished", "closed_at": None, "agents": {"dl0001-codex": {"tab_label": "dl: dl-fin"}}},
+        )
+        write_run(
+            "repo-a-111111", "20261216-000002-dl0002",
+            {"run_kind": "delegate", "run_id": "dl0002", "tab_title": "dl-fail", "herdr_session": "sess-1"},
+            {"phase": "failed", "closed_at": None, "agents": {"dl0002-codex": {"tab_label": "dl: dl-fail"}}},
+        )
+        write_run(
+            "repo-a-111111", "20261216-000003-dl0003",
+            {"run_kind": "delegate", "run_id": "dl0003", "tab_title": "dl-abort", "herdr_session": "sess-1"},
+            {"phase": "aborted", "closed_at": None, "agents": {"dl0003-codex": {"tab_label": "dl: dl-abort"}}},
+        )
+        write_run(
+            "repo-a-111111", "20261216-000004-dl0004",
+            {"run_kind": "delegate", "run_id": "dl0004", "tab_title": "dl-open", "herdr_session": "sess-1"},
+            {"phase": "delegated", "closed_at": None, "agents": {"dl0004-codex": {"tab_label": "dl: dl-open"}}},
+        )
+        write_run(
+            "repo-a-111111", "20261216-000005-hr0001",
+            {"run_kind": "review", "run_id": "hr0001", "tab_title": "rv-fin", "herdr_session": "sess-1",
+             "reviewers": [{"profile": "codex"}]},
+            {"phase": "finished", "closed_at": None, "orchestrator": {"tab": "w1:t2", "tab_label": "rv rv-fin: orch"}, "agents": {}},
+        )
+        write_run(
+            "repo-a-111111", "20261216-000006-hr0002",
+            {"run_kind": "review", "run_id": "hr0002", "tab_title": "rv-abort", "herdr_session": "sess-1",
+             "reviewers": [{"profile": "codex"}]},
+            {"phase": "aborted", "closed_at": None, "orchestrator": {"tab": "w1:t3", "tab_label": "rv rv-abort: orch"}, "agents": {}},
+        )
+        # Non-starting design-review whose reviewer tab was manually closed (absent from tab_list)
+        write_run(
+            "repo-a-111111", "20261216-000007-dr0001",
+            {"run_kind": "design-review", "run_id": "dr0001", "tab_title": "dr-rev", "herdr_session": "sess-1",
+             "reviewers": [{"profile": "codex"}]},
+            {"phase": "reviewing", "closed_at": None, "agents": {"dr0001-codex": {"tab": "w1:t4", "tab_label": "dr: dr-rev"}}},
+        )
+        # Active review whose orchestrator tab was manually closed (w1:t5 not in live_tab_ids)
+        write_run(
+            "repo-a-111111", "20261216-000008-hr0003",
+            {"run_kind": "review", "run_id": "hr0003", "tab_title": "rv-dead-orch", "herdr_session": "sess-1",
+             "reviewers": [{"profile": "codex"}]},
+            {"phase": "reviewing", "closed_at": None, "orchestrator": {"tab": "w1:t5", "tab_label": "rv rv-dead-orch: orch"}, "agents": {}},
+        )
+
+        # 2) Runs that CAN still spawn future tabs MUST reserve planned labels even with working tab_list:
+        #    - Prepared design-review (phase == "starting")
+        write_run(
+            "repo-a-111111", "20261216-000009-dr0002",
+            {"run_kind": "design-review", "run_id": "dr0002", "tab_title": "dr-start", "herdr_session": "sess-1",
+             "reviewers": [{"profile": "codex"}, {"profile": "opus"}]},
+            {"phase": "starting", "closed_at": None, "agents": {}},
+        )
+        #    - Active review with live orchestrator tab in live_tab_ids (may still spawn reviewers/fixer)
+        write_run(
+            "repo-a-111111", "20261216-000010-hr0004",
+            {"run_kind": "review", "run_id": "hr0004", "tab_title": "rv-live", "herdr_session": "sess-1",
+             "reviewers": [{"profile": "codex"}]},
+            {"phase": "reviewing", "closed_at": None, "orchestrator": {"tab": "w1:t10", "tab_label": "rv rv-live: orch"}, "agents": {}},
+        )
+        #    - Active review with orchestrator tab not yet recorded (still starting/launching)
+        write_run(
+            "repo-a-111111", "20261216-000011-hr0005",
+            {"run_kind": "review", "run_id": "hr0005", "tab_title": "rv-notab", "herdr_session": "sess-1",
+             "reviewers": [{"profile": "codex"}]},
+            {"phase": "reviewing", "closed_at": None, "orchestrator": None, "agents": {}},
+        )
+        #    - Review in phase == "starting"
+        write_run(
+            "repo-a-111111", "20261216-000012-hr0006",
+            {"run_kind": "review", "run_id": "hr0006", "tab_title": "rv-start", "herdr_session": "sess-1",
+             "reviewers": [{"profile": "codex"}]},
+            {"phase": "starting", "closed_at": None, "orchestrator": {"tab": "w1:t12"}, "agents": {}},
+        )
+        #    - Delegate in phase == "starting" (concurrent launch before tab creation completes)
+        write_run(
+            "repo-a-111111", "20261216-000013-dl0005",
+            {"run_kind": "delegate", "run_id": "dl0005", "tab_title": "dl-start", "herdr_session": "sess-1"},
+            {"phase": "starting", "closed_at": None, "agents": {}},
+        )
+
+        live_herdr = FakeHerdr()
+        live_herdr.tab_labels["w1:t10"] = "rv rv-live: orch ❓"
+        live_herdr.tab_labels["w1:t99"] = "dl: live-only ✓"
+
+        labels = collect_active_tab_labels(live_herdr, runs_dir, environ)
+
+        # Live tabs from tab_list()
+        self.assertIn("rv rv-live: orch", labels)
+        self.assertIn("dl: live-only", labels)
+
+        # Planned labels reserved for runs that can still create future tabs
+        self.assertIn("dr dr-start: codex", labels)
+        self.assertIn("dr dr-start: opus", labels)
+        self.assertIn("rv rv-live: codex", labels)
+        self.assertIn("rv rv-live: fixer", labels)
+        self.assertIn("rv rv-notab: orch", labels)
+        self.assertIn("rv rv-notab: fixer", labels)
+        self.assertIn("rv rv-start: orch", labels)
+        self.assertIn("rv rv-start: fixer", labels)
+        self.assertIn("dl: dl-start", labels)
+
+        # Manually-closed runs produce ZERO phantom collisions
+        for phantom in (
+            "dl: dl-fin",
+            "dl: dl-fail",
+            "dl: dl-abort",
+            "dl: dl-open",
+            "rv rv-fin: orch",
+            "rv rv-fin: codex",
+            "rv rv-fin: fixer",
+            "rv rv-abort: orch",
+            "dr: dr-rev",
+            "rv rv-dead-orch: orch",
+            "rv rv-dead-orch: codex",
+            "rv rv-dead-orch: fixer",
+        ):
+            self.assertNotIn(phantom, labels, f"phantom collision leaked: {phantom}")
+
+        # 3) When tab_list() fails, full disk fallback still harvests unclosed same-session runs
+        failing_herdr = FakeHerdr()
+        failing_herdr.tab_list_error = ("herdr_failed", "socket error")
+        fallback_labels = collect_active_tab_labels(failing_herdr, runs_dir, environ)
+        for expected in (
+            "dl: dl-fin",
+            "dl: dl-fail",
+            "dl: dl-abort",
+            "dl: dl-open",
+            "rv rv-fin: orch",
+            "dr: dr-rev",
+            "rv rv-dead-orch: orch",
+            "dr dr-start: codex",
+        ):
+            self.assertIn(expected, fallback_labels)
+
+    def test_non_utf8_corrupted_json_skipped_by_session_scanners(self):
+        runs_dir = self.root / "runs-corrupt"
+        proj_dir = runs_dir / "repo-a-111111"
+
+        bad_status = proj_dir / "20261216-000001-dl0001"
+        bad_status.mkdir(parents=True)
+        (bad_status / "status.json").write_bytes(b"\xff\xfe")
+        (bad_status / "run.json").write_text(
+            json.dumps({"run_kind": "delegate", "run_id": "dl0001", "herdr_session": "sess-1"}),
+            encoding="utf-8",
+        )
+
+        bad_run = proj_dir / "20261216-000002-hr0001"
+        bad_run.mkdir(parents=True)
+        (bad_run / "status.json").write_text(
+            json.dumps({"phase": "reviewing", "closed_at": None, "agents": {}}),
+            encoding="utf-8",
+        )
+        (bad_run / "run.json").write_bytes(b"\xff\xfe")
+
+        valid_run = proj_dir / "20261216-000003-dr0001"
+        valid_run.mkdir(parents=True)
+        (valid_run / "run.json").write_text(
+            json.dumps({
+                "run_kind": "design-review",
+                "run_id": "dr0001",
+                "tab_title": "valid-dr",
+                "herdr_session": "sess-1",
+                "reviewers": [{"profile": "codex"}],
+            }),
+            encoding="utf-8",
+        )
+        (valid_run / "status.json").write_text(
+            json.dumps({"phase": "starting", "closed_at": None, "agents": {}}),
+            encoding="utf-8",
+        )
+
+        environ = {"HERDR_SESSION": "sess-1"}
+        herdr_ok = FakeHerdr()
+        self.assertEqual(collect_active_tab_labels(herdr_ok, runs_dir, environ), {"dr: valid-dr"})
+
+        herdr_fail = FakeHerdr()
+        herdr_fail.tab_list_error = ("herdr_failed", "down")
+        self.assertEqual(collect_active_tab_labels(herdr_fail, runs_dir, environ), {"dr: valid-dr"})
+
+        self.assertEqual(
+            unfinished_run_entries(proj_dir),
+            [
+                ("review", "20261216-000002-hr0001", "reviewing"),
+                ("design-review", "20261216-000003-dr0001", "starting"),
+            ],
+        )
+        self.assertEqual(
+            unfinished_runs(proj_dir),
+            [
+                "another code review is not finished: 20261216-000002-hr0001 (reviewing)",
+                "another design-review is not finished: 20261216-000003-dr0001 [valid-dr] (starting)",
+            ],
+        )
 
     def test_unfinished_runs_includes_tab_title_when_present(self):
         project_dir = self.root / "runs" / "proj-titles"

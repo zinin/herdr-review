@@ -1116,6 +1116,76 @@ class MultiKindCliTest(unittest.TestCase):
             "очередь сборок: занята — hr1234-codex (прогон hr1234): pytest, 12 с",
         )
 
+    def test_status_json_normalizes_tab_title_and_falls_back_to_run_json(self):
+        repo = self._make_git_repo("status-title")
+        slug = project_slug(repo)
+
+        # 1) run.json-only tab_title fallback (status.json omits tab_title)
+        run_only = self._make_run(
+            slug,
+            "20261216-100001-hr0001",
+            run_kind="review",
+            repo=repo,
+            phase="finished",
+            extra_run={"tab_title": "  from-run  "},
+        )
+        out_json = io.StringIO()
+        out_txt = io.StringIO()
+        with redirect_stdout(out_json):
+            self.assertEqual(main(["status", "--run", str(run_only), "--json"]), 0)
+        with redirect_stdout(out_txt):
+            self.assertEqual(main(["status", "--run", str(run_only)]), 0)
+        self.assertEqual(json.loads(out_json.getvalue())["tab_title"], "from-run")
+        self.assertIn("title: from-run", out_txt.getvalue())
+
+        # 2) Whitespace-only status.json tab_title falls back to run.json tab_title in --json
+        ws_with_run = self._make_run(
+            slug,
+            "20261216-100002-hr0002",
+            run_kind="review",
+            repo=repo,
+            phase="finished",
+            extra_run={"tab_title": "  fallback-title  "},
+            extra_status={"tab_title": "   \t "},
+        )
+        out_json = io.StringIO()
+        with redirect_stdout(out_json):
+            self.assertEqual(main(["status", "--run", str(ws_with_run), "--json"]), 0)
+        self.assertEqual(json.loads(out_json.getvalue())["tab_title"], "fallback-title")
+
+        # 3) Whitespace-only status.json tab_title WITHOUT run.json tab_title normalizes to None in --json
+        ws_no_run = self._make_run(
+            slug,
+            "20261216-100003-hr0003",
+            run_kind="review",
+            repo=repo,
+            phase="finished",
+            extra_status={"tab_title": "   \t "},
+        )
+        out_json = io.StringIO()
+        out_txt = io.StringIO()
+        with redirect_stdout(out_json):
+            self.assertEqual(main(["status", "--run", str(ws_no_run), "--json"]), 0)
+        with redirect_stdout(out_txt):
+            self.assertEqual(main(["status", "--run", str(ws_no_run)]), 0)
+        payload = json.loads(out_json.getvalue())
+        self.assertIn("tab_title", payload)
+        self.assertIsNone(payload["tab_title"])
+        self.assertNotIn("title:", out_txt.getvalue())
+
+        # 4) Legacy run with no tab_title in either file keeps tab_title absent
+        legacy = self._make_run(
+            slug,
+            "20261216-100004-hr0004",
+            run_kind="review",
+            repo=repo,
+            phase="finished",
+        )
+        out_json = io.StringIO()
+        with redirect_stdout(out_json):
+            self.assertEqual(main(["status", "--run", str(legacy), "--json"]), 0)
+        self.assertNotIn("tab_title", json.loads(out_json.getvalue()))
+
 
 class ReportCliTest(unittest.TestCase):
     def setUp(self):
@@ -1696,6 +1766,26 @@ class ReportCliTest(unittest.TestCase):
         (proj_dir / "latest").unlink()
         (proj_dir / "latest").symlink_to(bad_rv.name)
         self.assertEqual(resolve_any_report_run(None, self.config_env, repo), (dl_dir, []))
+
+        # Non-UTF-8 corrupted status.json on `latest` + valid `latest-delegate` -> skips non-UTF-8, selects delegate
+        non_utf8_rv = proj_dir / "20261215-160500-hrbin"
+        non_utf8_rv.mkdir()
+        (non_utf8_rv / "status.json").write_bytes(b"\xff\xfe")
+        (proj_dir / "latest").unlink()
+        (proj_dir / "latest").symlink_to(non_utf8_rv.name)
+        self.assertEqual(resolve_any_report_run(None, self.config_env, repo), (dl_dir, []))
+        out_bin = io.StringIO()
+        with mock.patch.dict(os.environ, self.config_env, clear=True), \
+                mock.patch("herdr_review.cli.Path.cwd", return_value=repo), \
+                redirect_stdout(out_bin):
+            self.assertEqual(main(["report", "--kind", "any", "--json"]), 0)
+        self.assertEqual(json.loads(out_bin.getvalue())["run_dir"], str(dl_dir))
+
+        # Explicit report against non-UTF-8 status.json exits 1 cleanly (no uncaught UnicodeDecodeError)
+        err_bin = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), redirect_stderr(err_bin):
+            self.assertEqual(main(["report", str(non_utf8_rv)]), 1)
+        self.assertIn("status.json", err_bin.getvalue())
 
         # Stray `latest` symlink pointing at the delegate run must not cause duplicate/ambiguous result
         (proj_dir / "latest").unlink()

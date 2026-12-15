@@ -351,7 +351,7 @@ def _probe_latest_candidate(
             continue
         try:
             st = RunStatus.load(run_dir)
-        except StatusError:
+        except (StatusError, OSError, ValueError):
             continue
         raw_repo = st.data.get("repo")
         recorded = raw_repo if isinstance(raw_repo, str) and raw_repo else None
@@ -635,8 +635,10 @@ def cmd_status(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
         out = copy.deepcopy(data)
         out["run_dir"] = str(run_dir)
         out["run_kind"] = run_kind
-        if tab_title and not out.get("tab_title"):
+        if tab_title:
             out["tab_title"] = tab_title
+        elif isinstance(out.get("tab_title"), str) and not out["tab_title"].strip():
+            out["tab_title"] = None
         out["exclusive"] = queue
         for n in data.get("agents", {}):
             out["agents"][n]["since_sec"] = None if n in live_changed else st.since_sec(n)

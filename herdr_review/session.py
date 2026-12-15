@@ -370,17 +370,21 @@ def _planned_labels_from_run(run_data: Mapping) -> list[str]:
 
 
 def collect_active_tab_labels(herdr: Herdr, runs_dir: Path, environ: Mapping[str, str]) -> set[str]:
-    """Collect normalized base tab labels from live herdr tabs and unclosed runs in the same herdr session."""
+    """Collect normalized base tab labels from live herdr tabs and active runs that may still open tabs."""
     labels: set[str] = set()
+    live_tab_ids: set[str] = set()
     r = herdr.tab_list()
-    if r.ok and isinstance(r.result, Mapping):
-        tabs = r.result.get("tabs")
-        if isinstance(tabs, list):
-            for tab in tabs:
-                if isinstance(tab, Mapping):
-                    lbl = tab.get("label")
-                    if isinstance(lbl, str) and lbl:
-                        labels.add(strip_tab_suffix(lbl))
+    tabs = r.result.get("tabs") if (r.ok and isinstance(r.result, Mapping)) else None
+    tab_list_ok = isinstance(tabs, list)
+    if tab_list_ok:
+        for tab in tabs:
+            if isinstance(tab, Mapping):
+                tid = tab.get("tab_id")
+                if isinstance(tid, str) and tid:
+                    live_tab_ids.add(tid)
+                lbl = tab.get("label")
+                if isinstance(lbl, str) and lbl:
+                    labels.add(strip_tab_suffix(lbl))
 
     root = Path(runs_dir)
     if not root.is_dir():
@@ -404,12 +408,35 @@ def collect_active_tab_labels(herdr: Herdr, runs_dir: Path, environ: Mapping[str
                 continue
             try:
                 status_data = json.loads(status_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+            except (OSError, ValueError):
                 continue
             if not isinstance(status_data, dict) or status_data.get("closed_at") is not None:
                 continue
             run_data = _read_run_json(run_dir)
             if not matches_herdr_session(run_data, environ):
+                continue
+            if tab_list_ok:
+                try:
+                    spec = spec_for(run_data)
+                except SessionError:
+                    continue
+                phase = status_data.get("phase")
+                if phase in spec.closable_phases:
+                    continue
+                if spec.kind == "delegate":
+                    if phase == "delegated":
+                        continue
+                elif spec.kind == "design-review":
+                    if phase != "starting":
+                        continue
+                elif spec.kind == "review":
+                    if phase != "starting":
+                        orch = status_data.get("orchestrator")
+                        orch_tab = orch.get("tab") if isinstance(orch, Mapping) else None
+                        if isinstance(orch_tab, str) and orch_tab and orch_tab not in live_tab_ids:
+                            continue
+                for lbl in _planned_labels_from_run(run_data):
+                    labels.add(strip_tab_suffix(lbl))
                 continue
             orch = status_data.get("orchestrator")
             if isinstance(orch, Mapping):
@@ -689,7 +716,7 @@ def stage_text(text: str, run_dir: Path, rel_path: str) -> Path:
 def _read_run_json(run_dir: Path) -> dict:
     try:
         data = json.loads((Path(run_dir) / "run.json").read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -710,7 +737,7 @@ def unfinished_run_entries(project_dir: Path) -> list[tuple[str, str, str]]:
             continue
         try:
             data = json.loads(st.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             continue
         if not isinstance(data, dict):
             continue

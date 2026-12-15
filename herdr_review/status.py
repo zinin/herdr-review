@@ -86,7 +86,7 @@ class RunStatus:
             raise StatusError(f"status.json not found in {s.run_dir}")
         try:
             s.data = json.loads(s.path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError) as e:
+        except (ValueError, OSError) as e:
             raise StatusError(f"cannot read {s.path}: {e}") from e
         if not isinstance(s.data, dict) or "agents" not in s.data:
             raise StatusError(f"{s.path} is not a run status file")

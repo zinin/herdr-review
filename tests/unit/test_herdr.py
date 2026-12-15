@@ -214,6 +214,7 @@ class FakeHerdrScriptTest(unittest.TestCase):
             env = {
                 "FAKE_HERDR_STATE": str(state_path),
                 "FAKE_HERDR_SCENARIO": str(scenario_path),
+                "FAKE_HERDR_LOG": "",
             }
             with mock.patch.dict(os.environ, env):
                 client = Herdr(binary=self.FAKE_BIN)
@@ -226,7 +227,12 @@ class FakeHerdrScriptTest(unittest.TestCase):
                 self.assertNotEqual(tid1, tid2)
 
                 split = client.pane_split(p1, "right", 0.5, "/repo", {})
+                self.assertTrue(split.ok)
                 p1_split = split.result["pane"]["pane_id"]
+                tid1_split = split.result["pane"]["terminal_id"]
+                pg_split = client.pane_get(p1_split)
+                self.assertTrue(pg_split.ok)
+                self.assertEqual(pg_split.result["pane"], {"pane_id": p1_split, "tab_id": t1, "terminal_id": tid1_split})
 
                 listed = client.tab_list()
                 self.assertTrue(listed.ok)
@@ -267,6 +273,10 @@ class FakeHerdrScriptTest(unittest.TestCase):
                 self.assertEqual((client.pane_get(p1_split).ok, client.pane_get(p1_split).error_code), (False, "pane_not_found"))
                 self.assertEqual([t["tab_id"] for t in client.tab_list().result["tabs"]], [t2])
                 self.assertEqual(client.pane_get(p2).result["pane"]["terminal_id"], tid2)
+
+                # Closing a pane individually removes it from pane_get
+                self.assertTrue(client.pane_close(p2).ok)
+                self.assertEqual((client.pane_get(p2).ok, client.pane_get(p2).error_code), (False, "pane_not_found"))
 
 
 if __name__ == "__main__":

@@ -51,14 +51,14 @@ Read all run artifacts strictly through `<runner> report --run "<run_dir>"` — 
   If `artifacts.report` is absent, explicitly note in the audit that `report.md` is missing (legacy run, manual `run finish`, or write blocked by harness permissions) and audit from git/workspace state plus the plan.
 
 - **Plan, design, context, and instructions:** read the plan (and design/context/instructions as needed) to verify every task was covered:
-  - **In-repo documents** (`docs.plan.canonical` with `docs.plan.staged` equal to `false`, or `docs.design.original` inside `<repo>` with `staged: false`):
+  - **In-repo documents** (`docs.plan.canonical` with `docs.plan.staged` equal to `false`, or any optional role — `design`, `context`, `instructions` — with `staged: false` and `original` inside `<repo>`):
     - For an in-repo plan when `is_git` is `true` and `head` is non-null (and `HEAD` exists), **first** check whether the delegate modified the plan file itself (such as deleting or rewriting tasks):
 
 ```bash
 git -C "<repo>" diff <head>..HEAD -- <plan>
 ```
 
-      Surface any edits to the plan explicitly in the audit; then read the plan (and any in-repo design file) from `<repo>`.
+      Surface any edits to the plan explicitly in the audit; then read the plan and any in-repo `design` / `context` / `instructions` files from `<repo>`.
   - **External or staged documents** (`artifacts.plan`, `artifacts.design`, `artifacts.context`, `artifacts.instructions` present in `artifacts`): read strictly via `<runner> report` — never read `<run_dir>/docs/...` directly (fetch only the roles present):
 
 ```bash
@@ -154,7 +154,7 @@ The reply has three parts, in Russian:
 1. **Итог и вкладка:** `run_id`, `tab_title` (если есть), режим (`subagent` / `native`), ветка (или «не git», либо пометка об unborn `HEAD`), число коммитов делегирования (с оговоркой об авторстве без `report.md`; отдельно — «другие коммиты за время делегирования (не указаны в report.md)» и «после делегирования», если есть), статус закрытия вкладки (`closed`, `already_closed`, `left_open`, `closed_at`, оставлена открытой по просьбе `keep-open`, оставлена открытой из-за вызова из вкладки самого делегата (`caller_is_run_tab`), оставлена открытой из-за активного агента `<state>`, или ошибка `close` дословно).
 2. **Оценка выполнения плана** — only what asks nothing of the user:
    - Коротко: что выполнено по плану и итоги проверок/тестов.
-   - **Предупреждения:** отсутствующий `report.md`, незакоммиченные остатки / файлы из живого `git status` (включая незакоммиченные удаления `docs/superpowers/`), пересечения коммитов делегата с `uncommitted_paths`, смена или перезапись ветки, правки самого плана в репозитории, нарушенные границы завершения (удалённые `docs/superpowers/`).
+   - **Предупреждения** (только пункты, не требующие решения пользователя): отсутствующий `report.md`, незакоммиченные остатки / файлы из живого `git status` (включая незакоммиченные удаления `docs/superpowers/`), пересечения коммитов делегата с `uncommitted_paths`, смена или перезапись ветки, правки плана в репозитории, не меняющие объём задач (например, отметки выполнения), и невосстановимые нарушения границ завершения (признаки merge/push или удаления ветки). Правки плана, меняющие/удаляющие задачи, и закоммиченные удаления `docs/superpowers/`, которые можно безопасно восстановить в шаге 6, выносятся только в вопросы шага 5.
    - **Без вопросов:** обоснованно отложенные мелочи (если не требуют действий).
 3. **Первый вопрос:** «Вопросов: <N>» and, in the same message, question 1 in the format of `SKILL.md` step 5 (omitting `(замечание #<n>)`). If `N == 0`, state plainly that the implementation matches the plan and session context (when it does) and there is nothing to decide, and stop.
 
