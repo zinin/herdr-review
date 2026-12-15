@@ -237,6 +237,15 @@ class QueueStateTest(ExclusiveBase):
         self.assertEqual(holder["tab_title"], "auth-retry")
         self.assertEqual(holder_state(holder)["tab_title"], "auth-retry")
 
+        # Whitespace-only tab_title is normalized to None; surrounding whitespace is stripped.
+        blank_dir = make_run_dir(self.runs, run_id="hrblank")
+        blank_data = json.loads((blank_dir / "run.json").read_text(encoding="utf-8"))
+        blank_data["tab_title"] = "   \t "
+        (blank_dir / "run.json").write_text(json.dumps(blank_data), encoding="utf-8")
+        self.assertIsNone(locate({"HERDR_REVIEW_RUN": str(blank_dir)}, self.root).tab_title)
+        self.assertIsNone(holder_state({"pid": 42, "tab_title": "   \t "})["tab_title"])
+        self.assertEqual(holder_state({"pid": 42, "tab_title": "  auth-retry  "})["tab_title"], "auth-retry")
+
     @unittest.skipIf(os.geteuid() == 0, "root reads a file whatever its mode")
     def test_an_unreadable_queue_file_cannot_be_probed(self):
         self.hold().release()

@@ -757,7 +757,21 @@ class SessionTest(unittest.TestCase):
             "dl0001",
         )
 
-        # design-review: skips herdr-review-draft-* and uses 24 vs 18 length cap.
+        # design-review: design -> plan -> draft (skipping herdr-review-draft-*) -> branch -> workdir -> run_id,
+        # and uses 24 vs 18 length cap.
+        self.assertEqual(
+            derive_tab_title("design-review", design_path="design.md",
+                             plan_path="2026-12-15-billing-api-plan.md",
+                             draft_path="2026-12-15-cache-invalidation-draft.md",
+                             branch="feat/ignored", workdir=Path("/opt/my-service"), run_id="dr0001", multi_model=False),
+            "billing-api",
+        )
+        self.assertEqual(
+            derive_tab_title("design-review", design_path="design.md", plan_path="plan.md",
+                             draft_path="2026-12-15-cache-invalidation-draft.md",
+                             branch="feat/ignored", workdir=Path("/opt/my-service"), run_id="dr0001", multi_model=False),
+            "cache-invalidation",
+        )
         self.assertEqual(
             derive_tab_title("design-review", draft_path="/tmp/herdr-review-draft-1234.md",
                              branch="master", workdir=Path("/opt/my-service"), run_id="dr0001", multi_model=False),
@@ -855,6 +869,17 @@ class SessionTest(unittest.TestCase):
                              profile="codex", multi_model=False),
             "dr-dr0001: codex",
         )
+        # Whitespace-only tab_title falls back to legacy format; surrounding spaces are stripped.
+        self.assertEqual(
+            format_tab_label("delegate", "   \t ", run_id="dl0001", tab_prefix="dl", role="delegate",
+                             profile="codex", multi_model=False),
+            "dl-dl0001: codex",
+        )
+        self.assertEqual(
+            format_tab_label("delegate", "  tab-names  ", run_id="dl0001", tab_prefix="dl", role="delegate",
+                             profile="codex", multi_model=False),
+            "dl: tab-names",
+        )
 
     def test_collision_disambiguation_with_suffixed_tabs_and_unclosed_runs(self):
         # strip_tab_suffix strips all known suffixes and preserves plain labels.
@@ -936,6 +961,25 @@ class SessionTest(unittest.TestCase):
         self.assertTrue(long_num_title.endswith(" #2"), long_num_title)
         self.assertLessEqual(len(long_num_title), MULTI_TAB_TITLE_MAX)
 
+        # Second colliding run whose tab_title fell back to a workdir name longer than max_len // 2
+        # must skip "<repo-prefix>/<repo-prefix>" duplication and go straight to "#2".
+        self.assertEqual(
+            disambiguate_tab_title(
+                "review", "herdr-review", active_labels={"rv herdr-review: orch"},
+                workdir=Path("/opt/herdr-review"), run_id="hr0004", tab_prefix="rv",
+                roles_profiles=[("orchestrator", None), ("reviewer", "codex"), ("fixer", None)], multi_model=True,
+            ),
+            "herdr-review #2",
+        )
+        self.assertEqual(
+            disambiguate_tab_title(
+                "delegate", "payment-service-api", active_labels={"dl: payment-service-api"},
+                workdir=Path("/opt/payment-service-api"), run_id="dl0005", tab_prefix="dl",
+                roles_profiles=[("delegate", "codex")], multi_model=False,
+            ),
+            "payment-service-api #2",
+        )
+
         # Unclosed run on disk in same session contributes tab_label even when tab_list fails;
         # closed runs and different-session runs are ignored.
         def write_run(proj: str, name: str, run_json: dict, status_json: dict) -> None:
@@ -970,6 +1014,11 @@ class SessionTest(unittest.TestCase):
             {"run_kind": "delegate", "run_id": "dl0003", "herdr_session": "other-session"},
             {"closed_at": None, "agents": {"dl0003-codex": {"tab_label": "dl: foreign-session"}}},
         )
+        write_run(
+            "repo-a-111111", "20261216-000006-dl0004",
+            {"run_kind": "delegate", "run_id": "dl0004", "tab_title": "   ", "herdr_session": "sess-1"},
+            {"closed_at": None, "agents": {}},
+        )
 
         failing_herdr = FakeHerdr()
         failing_herdr.tab_list_error = ("herdr_failed", "connection refused")
@@ -979,6 +1028,7 @@ class SessionTest(unittest.TestCase):
         self.assertIn("dr: prep-dr", disk_labels)
         self.assertNotIn("dl: already-closed", disk_labels)
         self.assertNotIn("dl: foreign-session", disk_labels)
+        self.assertFalse(any(lbl.startswith("dl:  ") or lbl == "dl: " for lbl in disk_labels), disk_labels)
 
     def test_unfinished_runs_includes_tab_title_when_present(self):
         project_dir = self.root / "runs" / "proj-titles"

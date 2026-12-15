@@ -316,18 +316,20 @@ def format_tab_label(
         who = "fixer"
     else:
         who = profile or role
-    if not isinstance(tab_title, str) or not tab_title:
+    clean_title = tab_title.strip() if isinstance(tab_title, str) else ""
+    if not clean_title:
         return f"{tab_prefix}-{run_id}: {who}"
     if run_kind == "delegate":
-        return f"{tab_prefix}: {tab_title}"
+        return f"{tab_prefix}: {clean_title}"
     if run_kind == "design-review" and not multi_model:
-        return f"{tab_prefix}: {tab_title}"
-    return f"{tab_prefix} {tab_title}: {who}"
+        return f"{tab_prefix}: {clean_title}"
+    return f"{tab_prefix} {clean_title}: {who}"
 
 
 def _planned_labels_from_run(run_data: Mapping) -> list[str]:
-    tab_title = run_data.get("tab_title")
-    if not isinstance(tab_title, str) or not tab_title:
+    raw_title = run_data.get("tab_title")
+    tab_title = raw_title.strip() if isinstance(raw_title, str) else ""
+    if not tab_title:
         return []
     try:
         spec = spec_for(run_data)
@@ -458,16 +460,18 @@ def disambiguate_tab_title(
         return tab_title
 
     max_len = title_max_len(run_kind, multi_model)
-    repo_max = max(1, max_len - 2)
-    repo_budget = min(repo_max, max(max_len // 2, max_len - 1 - len(tab_title)))
-    repo_short = sanitize_tab_title(Path(workdir).name, max_len=repo_budget)
-    if repo_short and repo_short.lower() != tab_title.lower():
-        title_budget = max_len - 1 - len(repo_short)
-        title_part = tab_title if len(tab_title) <= title_budget else sanitize_tab_title(tab_title, max_len=title_budget)
-        if title_part and title_part.lower() != repo_short.lower():
-            candidate = f"{title_part}/{repo_short}"
-            if not collides(candidate):
-                return candidate
+    repo_full = sanitize_tab_title(Path(workdir).name, max_len=max_len)
+    if repo_full and repo_full.lower() != tab_title.strip().lower():
+        repo_max = max(1, max_len - 2)
+        repo_budget = min(repo_max, max(max_len // 2, max_len - 1 - len(tab_title)))
+        repo_short = repo_full if len(repo_full) <= repo_budget else sanitize_tab_title(Path(workdir).name, max_len=repo_budget)
+        if repo_short and repo_short.lower() != tab_title.strip().lower():
+            title_budget = max_len - 1 - len(repo_short)
+            title_part = tab_title if len(tab_title) <= title_budget else sanitize_tab_title(tab_title, max_len=title_budget)
+            if title_part and title_part.lower() != repo_short.lower():
+                candidate = f"{title_part}/{repo_short}"
+                if not collides(candidate):
+                    return candidate
 
     n = 2
     while True:

@@ -89,12 +89,13 @@ def locate(environ: Mapping[str, str], cwd: Path) -> Where:
             raise ExclusiveError(f"{RUN_ENV}={run} names no run directory: it has no run.json")
         data = _run_json(run_dir)
         run_id = data.get("run_id")
-        tab_title = data.get("tab_title")
+        raw_title = data.get("tab_title")
+        tab_title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else None
         return Where(
             runs_dir_of(run_dir),
             run_dir,
             run_id if isinstance(run_id, str) and run_id else None,
-            tab_title if isinstance(tab_title, str) and tab_title else None,
+            tab_title,
         )
     try:
         cfg = load_config(environ=environ)
@@ -223,10 +224,10 @@ def live_wrappers(run_dir: Path) -> list[dict]:
 def holder_state(holder: dict | None) -> dict:
     """The queue as held by <holder>, the holder file's content; None: there is no readable holder file."""
     h = holder or {}
-    tab_title = h.get("tab_title")
+    raw_title = h.get("tab_title")
     return {
         "held": True, "agent": h.get("agent"), "run_id": h.get("run_id"),
-        "tab_title": tab_title if isinstance(tab_title, str) and tab_title else None,
+        "tab_title": raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else None,
         "pid": h.get("pid"),
         "command": h.get("command"), "since_sec": since_sec(h.get("started_at")),
     }
