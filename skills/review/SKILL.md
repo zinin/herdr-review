@@ -29,7 +29,7 @@ Exit 1 → print its stderr to the user verbatim and stop. Never edit the config
 
 ## 3. Arguments
 
-Recognise, in any order: `default` or another preset name from `presets`; `BASE_BRANCH=<ref>`; `autodecide`; `layout=tabs|grid`; `scope=auto|commits|worktree`; `reviewers=a,b,c`; `orchestrator=<profile>`; `fixer=<profile>`. Anything else is free text: use it as the description.
+Recognise, in any order: `default` or another preset name from `presets`; `BASE_BRANCH=<ref>`; `autodecide`; `layout=tabs|grid`; `scope=auto|commits|worktree`; `reviewers=a,b,c`; `orchestrator=<profile>`; `fixer=<profile>`; `title=<text>`. Anything else is free text: use it as the description.
 
 With a preset or an explicit `reviewers=` there are no questions.
 
@@ -53,10 +53,10 @@ Never ask the user about untracked or uncommitted files, and never hide them (no
 ## 6. Launch
 
 ```bash
-<runner> launch --preset default --description "…"
+<runner> launch --preset default --title "<title>" --description "…"
 ```
 
-Compose the flags from the answers: `--preset <name>`, or `--reviewers a,b,c --orchestrator x --fixer y`; `--base` only when `BASE_BRANCH=` was given; `--scope` only when `scope=` was given or the user asked to review uncommitted work; `--autodecide` only when chosen, `--no-autodecide` when the user said no; `--layout` when given; `--plan` when a plan is known.
+Compose the flags from the answers: `--preset <name>`, or `--reviewers a,b,c --orchestrator x --fixer y`; `--base` only when `BASE_BRANCH=` was given; `--scope` only when `scope=` was given or the user asked to review uncommitted work; `--autodecide` only when chosen, `--no-autodecide` when the user said no; `--layout` when given; `--plan` when a plan is known; `--title "<title>"` using `title=<text>` if given or otherwise a concise 1–3 word plain semantic title derived from the plan, description, or session context (short plain text free of quotes, backticks, `$`, `:`, and shell metacharacters, e.g. `tab-names`, `auth-retry`, or a short Russian phrase matching the session — omit only if no clear topic is known so the runner falls back automatically).
 
 `launch` typically takes 15–60 s: if the shell tool moves it to the background (e.g., after 10 s in Antigravity), wait for its completion notification without polling, timers, or reporting early, then handle the exit code below.
 
@@ -69,7 +69,7 @@ Exit 1 → show stderr verbatim. Two cases you can help with:
 
 ## 7. Later
 
-«Как там ревью?» → `<runner> status --run latest`, relay the output. `latest` is resolved per repository: run it from the repository under review, or pass that run's directory as `--run`. The orchestrator's tab is `rv-<run_id>: orch`; disputed issues are answered there.
+«Как там ревью?» → `<runner> status --run latest`, relay the output. `latest` is resolved per repository: run it from the repository under review, or pass that run's directory as `--run`. The orchestrator's tab is `rv <тема>: orch` (reviewer and fixer tabs use `rv <тема>: <профиль>` and `rv <тема>: fixer`); disputed issues are answered in the orchestrator's tab.
 
 «Ревью закончилось» / «проверь итоги ревью и закрой вкладки» → use `/herdr-review:done` to audit what the orchestrator and fixer did against this session's context and git diff and close the finished run's tabs.
 

@@ -164,12 +164,17 @@ class SkillAgyContractTest(unittest.TestCase):
         self.assertRegex(text, r"(?i)caps?\s+options|limits?\s+options|4-option limit")
         # A single profile leaves nothing to choose; question tools need at least two options.
         self.assertRegex(text, r"(?i)single profile")
+        # Semantic tab title support.
+        self.assertIn("title=", self._section(text, "## 3. Arguments"))
+        self.assertIn("--title", self._section(text, "## 6. Launch"))
+        self.assertNotIn("rv-<run_id>: orch", text)
 
     def test_review_skill_cross_links_done_and_preserves_close(self):
         text = self._read("review")
         m = re.search(r"(?ms)^## 7\. Later\n(.*?)(?=^## |\Z)", text)
         self.assertIsNotNone(m, "review skill must have a '## 7. Later' section")
         later = m.group(1)
+        self.assertIn("rv <тема>: orch", later)
         self.assertIn("/herdr-review:done", later)
         self.assertIn("<runner> close --run latest", later)
 
@@ -216,6 +221,12 @@ class SkillAgyContractTest(unittest.TestCase):
         self.assertIn("/herdr-review:auto-decide", text)
         self.assertRegex(text, r"(?i)single profile")
         self.assertRegex(text, r"(?i)background.*wait|wait.*background|completion notification")
+        # Semantic tab naming (single- vs multi-reviewer) and --title support.
+        self.assertIn("dr: <тема>", text)
+        self.assertIn("dr <тема>: <профиль>", text)
+        self.assertNotIn("dr-<run_id>: <profile>", text)
+        self.assertIn("title=", self._section(text, "## 3. Arguments"))
+        self.assertIn("--title", self._section(text, "## 6. Two-step launch and supervision"))
         for block in self._bash_blocks(text):
             self.assertNotIn("$(", block)
             self.assertNotIn("`", block)
@@ -248,6 +259,16 @@ class SkillAgyContractTest(unittest.TestCase):
         self.assertRegex(text, r"(?i)never.*herdr agent prompt.*agy|agy.*never.*herdr agent prompt")
         self.assertRegex(text, r"(?i)single profile")
         self.assertRegex(text, r"(?i)background.*wait|wait.*background|completion notification")
+        # Semantic tab naming, --title support, and /done cross-link while preserving close --kind delegate.
+        self.assertIn("dl: <тема>", text)
+        self.assertNotIn("dl-<run_id>: <profile>", text)
+        self.assertIn("title=", self._section(text, "## 3. Arguments"))
+        launch_sec = self._section(text, "## 6. Launch (fire-and-forget)")
+        self.assertIn("--title", launch_sec)
+        self.assertIn("/herdr-review:done", launch_sec)
+        later = self._section(text, "## 7. Later")
+        self.assertIn("/herdr-review:done", later)
+        self.assertIn("<runner> close --kind delegate", later)
         for block in self._bash_blocks(text):
             self.assertNotIn("$(", block)
             self.assertNotIn("`", block)
@@ -636,15 +657,45 @@ class DocsAgyContractTest(unittest.TestCase):
         self.assertRegex(item20, r"(?i)aborted.*(?:refus|not close|leaves? tabs? open)")
         m = re.search(r"(?ms)^### `done` — .*?\n(.*?)(?=^### |\Z)", readme)
         self.assertIsNotNone(m, "README must have a '### `done`' section")
-        self.assertIn("one at a time", m.group(1))
-        self.assertIn("Read-only until you confirm", m.group(1))
-        self.assertNotIn("Strictly read-only", m.group(1))
-        self.assertIn("«да»", m.group(1))
-        self.assertIn("checks pass", m.group(1))
-        self.assertIn("uncommitted as a whole", m.group(1))
-        self.assertIn("build queue", m.group(1))
+        done_sec = m.group(1)
+        self.assertIn("one at a time", done_sec)
+        self.assertIn("Read-only until you confirm", done_sec)
+        self.assertNotIn("Strictly read-only", done_sec)
+        self.assertIn("«да»", done_sec)
+        self.assertIn("checks pass", done_sec)
+        self.assertIn("uncommitted as a whole", done_sec)
+        self.assertIn("build queue", done_sec)
+        self.assertRegex(done_sec, r"(?is)code\s+review.*delegat|review.*and.*delegat")
+        self.assertIn("report --kind any", done_sec)
         self.assertRegex(item20, r"(?i)one question per message")
         self.assertRegex(item20, r"(?i)until you confirm")
+
+        # Semantic tab naming, single-vs-multi model rule, collision disambiguation, terminal_id,
+        # delegate report.md, report --kind any, and multi-host upgrade warning in README.md.
+        self.assertIn("--title", readme)
+        self.assertIn("dl: <title>", readme)
+        self.assertIn("rv <title>: orch", readme)
+        self.assertIn("dr: <title>", readme)
+        self.assertIn("dr <title>: <profile>", readme)
+        self.assertRegex(readme, r"(?is)more\s+than\s+one\s+model|single(?:-model|\s+reviewer).*dr:\s*<title>")
+        self.assertRegex(readme, r"(?is)collision.*<title>/<repo>|<title>/<repo>.*#2")
+        self.assertIn("terminal_id", readme)
+        self.assertIn("report --kind any", readme)
+        self.assertRegex(readme, r"(?is)delegate.*report\.md|report\.md.*run finish")
+        self.assertRegex(readme, r"(?is)multiple\s+hosts.*Claude Code.*agy.*Grok.*Codex.*OpenCode")
+        self.assertRegex(readme, r"(?is)older\s+`?close`?.*foreign.*closed_at")
+
+        # Smoke checklist coverage for semantic tab naming and universal /herdr-review:done on delegation.
+        self.assertIn("--title", smoke)
+        self.assertIn("dr: <title>", smoke)
+        self.assertIn("dr <title>: <profile>", smoke)
+        self.assertRegex(smoke, r"(?is)(?:collision|disambiguat).*#2")
+        self.assertIn("terminal_id", smoke)
+        self.assertIn("report --kind any", smoke)
+        self.assertRegex(smoke, r"(?is)/herdr-review:done.*delegat|delegat.*/herdr-review:done")
+        self.assertRegex(smoke, r"(?is)report\.md.*run finish|delegate.*report\.md")
+        self.assertRegex(smoke, r"(?is)(?:resumed|live\s+`?state`?).*working.*(?:not\s+close|leaves?\s+(?:the\s+)?tab\s+open)")
+        self.assertRegex(smoke, r"(?is)delegated.*idle.*run finish|idle.*confirm.*run finish")
 
 
 if __name__ == "__main__":

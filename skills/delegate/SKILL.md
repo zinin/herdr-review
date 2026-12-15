@@ -5,7 +5,7 @@ description: Delegate implementation plan execution to another agent/model in a 
 
 # herdr-review: delegate plan execution
 
-You are the launcher. You collect the target profile, explicit `superpowers` execution mode (`subagent` or `native`), plan path, optional design path, session context summary, and optional extra instructions, check the default-branch guard, call `<runner> delegate`, show its summary, and end your turn immediately (fire-and-forget). You never wait for plan execution to finish — the delegated agent runs in its own interactive herdr tab (`dl-<run_id>: <profile>`), verifies `superpowers` availability before editing any file (stopping with an error if unavailable), executes the plan, stops before branch finishing, and leaves the tab open so the user can continue there or return here.
+You are the launcher. You collect the target profile, explicit `superpowers` execution mode (`subagent` or `native`), plan path, optional design path, session context summary, and optional extra instructions, check the default-branch guard, call `<runner> delegate`, show its summary, and end your turn immediately (fire-and-forget). You never wait for plan execution to finish — the delegated agent runs in its own interactive herdr tab (`dl: <тема>`), verifies `superpowers` availability before editing any file (stopping with an error if unavailable), executes the plan, stops before branch finishing, writes `report.md` before `run finish`, and leaves the tab open so the user can continue there or return here.
 
 ## 1. Preconditions
 
@@ -36,6 +36,7 @@ Recognise, in any order:
 - A profile name matching `profiles` (or `profile=<name>`).
 - Execution mode: `subagent` / `subagent-driven` / `sdd` → `subagent`; `native` / `inline` / `executing-plans` → `native` (or `mode=subagent|native`).
 - `focus` → pass `--focus` to switch to the new tab after launch.
+- `title=<text>` (or an explicit user-requested tab name) → pass as `--title "<title>"`.
 - Explicit file paths for the implementation plan and/or design document.
 - Anything else is free text → additional instructions for the delegated agent.
 
@@ -66,14 +67,14 @@ Use the host's question tool: `AskUserQuestion` (Claude Code), `ask_user_questio
 ## 6. Launch (fire-and-forget)
 
 ```bash
-<runner> delegate --profile "<profile>" --mode "<mode>" --plan "<plan_path>" --design "<design_path>" --context-file "<context_file>"
+<runner> delegate --profile "<profile>" --mode "<mode>" --plan "<plan_path>" --design "<design_path>" --context-file "<context_file>" --title "<title>"
 ```
 
-Include only the optional flags that apply (`--design`, `--context-file`, `--instructions` / `--instructions-file`, `--focus`).
+Include only the optional flags that apply (`--design`, `--context-file`, `--instructions` / `--instructions-file`, `--title`, `--focus`). For `--title "<title>"`, use `title=<text>` if given; otherwise derive a concise 1–3 word semantic title from the plan, design, or session context — short plain text free of quotes, backticks, `$`, `:`, and shell metacharacters (e.g. `tab-names`, `auth-retry`, or a short Russian phrase matching the session). If no clear topic is known, omit `--title` and let the runner derive one automatically.
 
 `delegate` typically takes 15–60 s while opening the tab and verifying the agent started working: if the shell tool moves it to the background (e.g. after 10 s in Antigravity), wait for its completion notification without polling, timers, or reporting early, then handle the exit code below.
 
-**Exit 0 →** Show the summary as printed (run dir, agent name, tab, profile, mode, skill, `herdr agent focus <name>`, `<runner> status --kind delegate`, `<runner> close --kind delegate`). If the output carries `warning:` lines (for example «a delegation is still running: …» for an earlier delegation in this workspace), show them to the user. Note that if the user finishes manually without the agent running `run finish` they can record completion with `<runner> run finish --run "<run_dir>"`, remind the user in Russian that they can continue directly in the delegated tab or stay here and return once the completion notification arrives, and end your turn immediately.
+**Exit 0 →** Show the summary as printed (run dir, agent name, tab and label `dl: <тема>`, profile, mode, skill, `herdr agent focus <name>`, `<runner> status --kind delegate`, `<runner> close --kind delegate`). If the output carries `warning:` lines (for example «a delegation is still running: …» for an earlier delegation in this workspace), show them to the user. Note that if the user finishes manually without the agent running `run finish` they can record completion with `<runner> run finish --run "<run_dir>"`, remind the user in Russian that they can continue directly in the delegated tab or stay here and run `/herdr-review:done` once the completion notification arrives to audit the result and close the tab safely, and end your turn immediately.
 
 **Exit 1 →** Show stderr verbatim. Two cases you can help with:
 
@@ -88,7 +89,9 @@ Include only the optional flags that apply (`--design`, `--context-file`, `--ins
 <runner> status --kind delegate
 ```
 
-«Закрой вкладку делегирования» → relay the output of:
+«Делегирование закончилось» / «проверь итоги делегирования и закрой вкладку» / «посмотри что сделал делегат» → use `/herdr-review:done` to audit what the delegated agent did against this session's context, the plan, and actual git/workspace changes and close its tab safely.
+
+«Закрой вкладку делегирования» (plain tab closing without auditing) → relay the output of:
 
 ```bash
 <runner> close --kind delegate
