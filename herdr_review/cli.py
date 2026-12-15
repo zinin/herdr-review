@@ -20,11 +20,13 @@ from .pool import AgentPool
 from .render import RenderError
 from .report import (
     build_report_index,
+    format_ambiguous_error,
     format_artifact_text,
     format_default_text,
     format_reviews_text,
     read_artifact,
     read_reviews,
+    select_any_candidate,
 )
 from .runner import Runner, RunnerError
 from .scope import uncommitted_counts
@@ -40,6 +42,7 @@ from .session import (
 from .status import RunStatus, StatusError
 
 EXCLUSIVE_USAGE = "herdr-review exclusive [--wait SEC] [--timeout SEC] -- COMMAND [ARG...]"
+_ANY_REPORT_KINDS: tuple[str, ...] = ("review", "delegate")
 
 
 def seconds(zero_ok: bool) -> Callable[[str], float]:
@@ -133,7 +136,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("report", help="show a run's report, metadata index, or individual artifacts")
     p.add_argument("run_pos", nargs="?", metavar="DIR", help="run directory or 'latest'")
     p.add_argument("--run", help="run directory or 'latest' (default: $HERDR_REVIEW_RUN, else latest)")
-    p.add_argument("--kind", choices=tuple(RUN_KINDS), help="run kind when resolving latest")
+    p.add_argument(
+        "--kind",
+        choices=(*RUN_KINDS, "any"),
+        help="run kind when resolving latest ('any' searches review and delegate)",
+    )
     rg = p.add_mutually_exclusive_group()
     rg.add_argument(
         "--artifact",
@@ -320,6 +327,82 @@ def resolve_status_run_dir(
     if kind is not None:
         raise RunnerError(f"no runs of kind {spec.kind} for this workspace under {latest.parent}")
     raise RunnerError(f"no runs for this repository under {latest.parent}")
+
+
+def _probe_latest_candidate(
+    runs_dir: Path,
+    workdir: Path,
+    kind: str,
+) -> tuple[Path, RunStatus, dict | None] | None:
+    spec = spec_for(kind)
+    links: list[tuple[Path, bool]] = [(runs_dir / project_slug(workdir) / spec.latest_name, False)]
+    if kind == "review":
+        legacy = runs_dir / basename_slug(workdir) / spec.latest_name
+        if legacy != links[0][0]:
+            links.append((legacy, True))
+    for link, is_legacy in links:
+        try:
+            if not link.exists():
+                continue
+            run_dir = link.resolve()
+            if not run_dir.is_dir():
+                continue
+        except (OSError, RuntimeError):
+            continue
+        try:
+            st = RunStatus.load(run_dir)
+        except StatusError:
+            continue
+        raw_repo = st.data.get("repo")
+        recorded = raw_repo if isinstance(raw_repo, str) and raw_repo else None
+        if is_legacy:
+            if recorded is None or Path(recorded) != Path(workdir):
+                continue
+        elif recorded is not None and Path(recorded) != Path(workdir):
+            continue
+        run_json = _read_run_json(run_dir)
+        try:
+            actual_kind = _run_kind_from_data(run_json if run_json is not None else st.data)
+        except RunnerError:
+            continue
+        if actual_kind != kind:
+            continue
+        return run_dir, st, run_json
+    return None
+
+
+def resolve_any_report_run(
+    arg: str | None,
+    environ: Mapping[str, str],
+    cwd: Path,
+) -> tuple[Path | None, list[dict]]:
+    if arg and arg != "latest":
+        path = Path(arg).expanduser()
+        actual = _run_kind_of(path)
+        if actual not in _ANY_REPORT_KINDS:
+            raise RunnerError(f"{path} is a {actual} run, not review or delegate")
+        return path, []
+    if not arg and environ.get("HERDR_REVIEW_RUN"):
+        env_dir = Path(environ["HERDR_REVIEW_RUN"]).expanduser()
+        if _env_run_kind(env_dir) in _ANY_REPORT_KINDS:
+            return env_dir, []
+    try:
+        cfg = load_config(environ=environ)
+        workdir, _ = resolve_workspace(cwd, require_git=False, allow_unsafe_root=True, environ=environ)
+    except (ConfigError, SessionError) as e:
+        raise RunnerError(str(e)) from e
+    runs_dir = (Path(cwd) / cfg.settings.runs_dir).resolve()
+    project_dir = runs_dir / project_slug(workdir)
+    candidates: list[tuple[Path, RunStatus, dict | None]] = []
+    for kind in _ANY_REPORT_KINDS:
+        found = _probe_latest_candidate(runs_dir, workdir, kind)
+        if found is not None:
+            candidates.append(found)
+    if not candidates:
+        raise RunnerError(f"no review or delegate runs for this workspace under {project_dir}")
+    if len(candidates) == 1:
+        return candidates[0][0], []
+    return select_any_candidate(candidates)
 
 
 def _run_dir_arg(args: argparse.Namespace, environ: Mapping[str, str]) -> Path:
@@ -587,7 +670,15 @@ def cmd_status(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
 
 
 def cmd_report(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
-    run_dir = resolve_status_run_dir(status_run_spec(args), environ, Path.cwd(), kind=args.kind)
+    if args.kind == "any":
+        run_dir, candidates = resolve_any_report_run(status_run_spec(args), environ, Path.cwd())
+        if run_dir is None:
+            if args.json and args.artifact is None and args.review is None:
+                print(json.dumps({"ambiguous": True, "candidates": candidates}, ensure_ascii=False, indent=2))
+                return 0
+            raise RunnerError(format_ambiguous_error(candidates))
+    else:
+        run_dir = resolve_status_run_dir(status_run_spec(args), environ, Path.cwd(), kind=args.kind)
     try:
         st = RunStatus.load(run_dir)
     except StatusError as e:

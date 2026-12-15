@@ -14,16 +14,20 @@ from herdr_review.report import (
     MAX_ARTIFACT_BYTES,
     TRUNCATION_MARKER,
     _DECISIONS_LOG_MARKER,
+    _activity_sort_key,
     _decode_bounded,
     _list_regular_files,
     _open_safe_dir,
     _read_run_file,
     build_report_index,
+    candidate_summary,
+    format_ambiguous_error,
     format_artifact_text,
     format_default_text,
     format_reviews_text,
     read_artifact,
     read_reviews,
+    select_any_candidate,
 )
 from herdr_review.status import RunStatus
 
@@ -1254,6 +1258,157 @@ class ReportEngineTest(unittest.TestCase):
             self.assertIs(build_report_index(rv_dir, st_rv, rj_rv, caller_tab="w1:t1", same_session=True)["caller_is_run_tab"], False)
             self.assertIs(build_report_index(rv_dir, st_rv, rj_rv, caller_tab="w1:t2", same_session=False)["caller_is_run_tab"], False)
             self.assertIs(build_report_index(rv_dir, st_rv, rj_rv, caller_tab="w1:t3", same_session=False)["caller_is_run_tab"], False)
+
+    def test_candidate_summary_fields_normalization_and_commits_count(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            rv_dir = base / "rv"
+            rv_dir.mkdir()
+            st_rv = _make_status(
+                rv_dir,
+                run_id="hr4a1b",
+                run_kind="review",
+                phase="finished",
+                started_at="2026-12-15T11:00:00+00:00",
+                finished_at="2026-12-15T12:30:00+00:00",
+                closed_at=None,
+                branch="feat/tab-names",
+                commits=["aaa111", "bbb222"],
+                tab_title="  status-title  ",
+            )
+            rj_rv = {"run_kind": "review", "tab_title": "  tab-names  "}
+
+            summary = candidate_summary(rv_dir, st_rv, rj_rv)
+            self.assertEqual(
+                summary,
+                {
+                    "run_kind": "review",
+                    "run_id": "hr4a1b",
+                    "run_dir": str(rv_dir.resolve()),
+                    "tab_title": "tab-names",
+                    "phase": "finished",
+                    "started_at": "2026-12-15T11:00:00+00:00",
+                    "finished_at": "2026-12-15T12:30:00+00:00",
+                    "closed_at": None,
+                    "branch": "feat/tab-names",
+                    "commits_count": 2,
+                },
+            )
+
+            # Fallback tab_title from status when run_json tab_title is blank; non-list commits -> 0; run_json=None uses status run_kind
+            dl_dir = base / "dl"
+            dl_dir.mkdir()
+            st_dl = _make_status(
+                dl_dir,
+                run_id="dlg4td",
+                run_kind="delegate",
+                phase="delegated",
+                started_at="2026-12-15T10:00:00+00:00",
+                finished_at=None,
+                closed_at=None,
+                branch=None,
+                commits="not-a-list",
+                tab_title="  from-status  ",
+            )
+            dl_summary = candidate_summary(dl_dir, st_dl, {"run_kind": "delegate", "tab_title": "   "})
+            self.assertEqual(dl_summary["tab_title"], "from-status")
+            self.assertEqual(dl_summary["commits_count"], 0)
+            self.assertIsNone(dl_summary["branch"])
+
+            st_dl.set("tab_title", "   \t  ")
+            st_dl.set("commits", None)
+            st_dl.save()
+            dl_summary_none = candidate_summary(dl_dir, st_dl, None)
+            self.assertEqual(dl_summary_none["run_kind"], "delegate")
+            self.assertIsNone(dl_summary_none["tab_title"])
+            self.assertEqual(dl_summary_none["commits_count"], 0)
+
+    def test_select_any_candidate_rules_and_naive_malformed_timestamps(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            self.assertEqual(select_any_candidate([]), (None, []))
+
+            rv_dir = base / "rv"
+            dl_dir = base / "dl"
+            rv_dir.mkdir()
+            dl_dir.mkdir()
+
+            st_rv = _make_status(
+                rv_dir,
+                run_id="hr0001",
+                run_kind="review",
+                phase="finished",
+                started_at="2026-12-15T12:00:00+00:00",
+                finished_at="2026-12-15T13:00:00+00:00",
+                closed_at="2026-12-15T13:05:00+00:00",
+                tab_title="rev-topic",
+                commits=["c1", "c2"],
+            )
+            st_dl = _make_status(
+                dl_dir,
+                run_id="dl0001",
+                run_kind="delegate",
+                phase="delegated",
+                started_at="2026-12-15T10:00:00+00:00",
+                finished_at=None,
+                closed_at=None,
+                tab_title="del-topic",
+                commits=[],
+            )
+            rj_rv = {"run_kind": "review", "tab_title": "rev-topic"}
+            rj_dl = {"run_kind": "delegate", "tab_title": "del-topic"}
+
+            # Single candidate (closed or unclosed) returns it unambiguously
+            self.assertEqual(select_any_candidate([(rv_dir, st_rv, rj_rv)]), (rv_dir.resolve(), []))
+            self.assertEqual(select_any_candidate([(dl_dir, st_dl, rj_dl)]), (dl_dir.resolve(), []))
+
+            # 1 unclosed (older delegate) beats 1 newer closed (review)
+            selected, cands = select_any_candidate([(rv_dir, st_rv, rj_rv), (dl_dir, st_dl, rj_dl)])
+            self.assertEqual(selected, dl_dir.resolve())
+            self.assertEqual(cands, [])
+
+            # 2 unclosed -> ambiguous, sorted newest-first
+            st_rv.set("closed_at", None)
+            st_rv.save()
+            selected, cands = select_any_candidate([(dl_dir, st_dl, rj_dl), (rv_dir, st_rv, rj_rv)])
+            self.assertIsNone(selected)
+            self.assertEqual([c["run_kind"] for c in cands], ["review", "delegate"])
+            self.assertEqual(cands[0]["commits_count"], 2)
+            self.assertEqual(cands[1]["commits_count"], 0)
+
+            err_text = format_ambiguous_error(cands)
+            for needle in (
+                "review", "hr0001", "rev-topic", "finished", str(rv_dir.resolve()),
+                "delegate", "dl0001", "del-topic", "delegated", str(dl_dir.resolve()),
+                "--kind review", "--kind delegate", "--run <dir>",
+            ):
+                self.assertIn(needle, err_text)
+
+            # Both closed: naive and malformed timestamps fall back to status.json mtime without crashing
+            st_rv.set("started_at", "2026-12-15T10:00:00")       # offset-naive
+            st_rv.set("finished_at", "not-a-timestamp")          # malformed
+            st_rv.set("closed_at", "2026-12-15T13:05:00+00:00")
+            st_rv.save()
+            st_dl.set("started_at", "2026-12-15T10:00:00")       # offset-naive
+            st_dl.set("finished_at", "2026-12-15T11:00:00")      # offset-naive
+            st_dl.set("closed_at", "2026-12-15T13:05:00+00:00")
+            st_dl.save()
+            os.utime(rv_dir / "status.json", (1_700_000_100, 1_700_000_100))
+            os.utime(dl_dir / "status.json", (1_700_000_500, 1_700_000_500))
+
+            self.assertEqual(_activity_sort_key(rv_dir, st_rv), (1_700_000_100.0, 1_700_000_100.0, 1_700_000_100.0))
+            self.assertEqual(_activity_sort_key(dl_dir, st_dl), (1_700_000_500.0, 1_700_000_500.0, 1_700_000_500.0))
+            selected, cands = select_any_candidate([(rv_dir, st_rv, rj_rv), (dl_dir, st_dl, rj_dl)])
+            self.assertEqual(selected, dl_dir.resolve())
+            self.assertEqual(cands, [])
+
+            # Mixing naive (falls back to mtime) and aware timestamps never raises TypeError
+            st_rv.set("started_at", "2026-12-15T10:00:00+00:00")
+            st_rv.set("finished_at", "2026-12-15T11:00:00+00:00")
+            st_rv.save()
+            os.utime(dl_dir / "status.json", (1_700_000_500, 1_700_000_500))  # 2023 < 2026
+            selected, _ = select_any_candidate([(rv_dir, st_rv, rj_rv), (dl_dir, st_dl, rj_dl)])
+            self.assertEqual(selected, rv_dir.resolve())
 
 
 if __name__ == "__main__":

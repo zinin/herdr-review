@@ -13,7 +13,7 @@ from typing import Iterator, Mapping, Sequence
 from .gitutil import status_paths
 from .pool import RunnerError
 from .session import SessionError, spec_for
-from .status import RunStatus
+from .status import RunStatus, _parse_iso
 
 MAX_ARTIFACT_BYTES: int = 1_048_576
 TRUNCATION_MARKER: str = f"[truncated at {MAX_ARTIFACT_BYTES} bytes]"
@@ -343,6 +343,108 @@ def _run_kind_of(run_json: Mapping | None) -> str:
         raise RunnerError(str(e)) from e
 
 
+def _normalized_tab_title(run_json: Mapping | None, status_data: Mapping | None) -> str | None:
+    rj = run_json if isinstance(run_json, Mapping) else {}
+    sd = status_data if isinstance(status_data, Mapping) else {}
+    for candidate in (rj.get("tab_title"), sd.get("tab_title")):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    return None
+
+
+def _parse_iso_timestamp(value: object) -> float | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        dt = _parse_iso(text)
+        if dt.tzinfo is None or dt.utcoffset() is None:
+            return None
+        return dt.timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _status_mtime(run_dir: Path) -> float:
+    try:
+        return (Path(run_dir) / "status.json").stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _activity_sort_key(run_dir: Path, status: RunStatus) -> tuple[float, float, float]:
+    """Sort key for candidate activity: (finished_at or started_at, started_at, status.json mtime)."""
+    mtime = _status_mtime(run_dir)
+    data = status.data if isinstance(status.data, Mapping) else {}
+    raw_finished = data.get("finished_at")
+    raw_started = data.get("started_at")
+    has_finished = raw_finished is not None and not (isinstance(raw_finished, str) and not raw_finished.strip())
+    raw_activity = raw_finished if has_finished else raw_started
+    activity_ts = _parse_iso_timestamp(raw_activity)
+    started_ts = _parse_iso_timestamp(raw_started)
+    return (
+        activity_ts if activity_ts is not None else mtime,
+        started_ts if started_ts is not None else mtime,
+        mtime,
+    )
+
+
+def candidate_summary(run_dir: Path, status: RunStatus, run_json: Mapping | None) -> dict:
+    """Build a compact candidate descriptor for ambiguous `report --kind any` output."""
+    run_root = Path(run_dir).resolve()
+    sd = status.data if isinstance(status.data, Mapping) else {}
+    rj = run_json if isinstance(run_json, Mapping) else {}
+    run_kind = _run_kind_of(run_json if run_json is not None else sd)
+    commits = sd.get("commits")
+    run_id = sd.get("run_id") if sd.get("run_id") is not None else rj.get("run_id")
+    branch = sd.get("branch") if sd.get("branch") is not None else rj.get("branch")
+    return {
+        "run_kind": run_kind,
+        "run_id": run_id,
+        "run_dir": str(run_root),
+        "tab_title": _normalized_tab_title(run_json, sd),
+        "phase": sd.get("phase"),
+        "started_at": sd.get("started_at"),
+        "finished_at": sd.get("finished_at"),
+        "closed_at": sd.get("closed_at"),
+        "branch": branch,
+        "commits_count": len(commits) if isinstance(commits, list) else 0,
+    }
+
+
+def select_any_candidate(
+    candidates: Sequence[tuple[Path, RunStatus, Mapping | None]],
+) -> tuple[Path | None, list[dict]]:
+    """Select an unambiguous review/delegate candidate or return newest-first summaries when ambiguous."""
+    if not candidates:
+        return None, []
+    unclosed = [c for c in candidates if c[1].data.get("closed_at") is None]
+    if len(unclosed) == 1:
+        return Path(unclosed[0][0]).resolve(), []
+    if len(unclosed) > 1:
+        ranked = sorted(unclosed, key=lambda c: _activity_sort_key(c[0], c[1]), reverse=True)
+        return None, [candidate_summary(run_dir, st, rj) for run_dir, st, rj in ranked]
+    best = max(candidates, key=lambda c: _activity_sort_key(c[0], c[1]))
+    return Path(best[0]).resolve(), []
+
+
+def format_ambiguous_error(candidates: Sequence[Mapping]) -> str:
+    """Format a human-readable stderr message listing ambiguous unclosed candidates."""
+    lines = ["ambiguous runs: multiple unclosed runs exist for this workspace:"]
+    for c in candidates:
+        run_kind = c.get("run_kind") or "?"
+        run_id = c.get("run_id") or "?"
+        tab_title = c.get("tab_title")
+        phase = c.get("phase") or "?"
+        run_dir = c.get("run_dir") or "?"
+        title_part = f" [{tab_title}]" if isinstance(tab_title, str) and tab_title else ""
+        lines.append(f"  - {run_kind} {run_id}{title_part} (phase: {phase}) — {run_dir}")
+    lines.append("pass --kind review, --kind delegate, or --run <dir> to select one")
+    return "\n".join(lines)
+
+
 def _index_entry(name: str, text: str) -> dict:
     size, lines = _text_stats(text)
     return {"name": name, "bytes": size, "lines": lines}
@@ -371,11 +473,7 @@ def build_report_index(
     merge_base = out.get("merge_base")
     if not merge_base:
         merge_base = rj.get("merge_base")
-    tab_title = None
-    for candidate in (rj.get("tab_title"), out.get("tab_title")):
-        if isinstance(candidate, str) and candidate.strip():
-            tab_title = candidate.strip()
-            break
+    tab_title = _normalized_tab_title(run_json, out)
 
     out["run_dir"] = str(run_root)
     out["run_kind"] = run_kind
