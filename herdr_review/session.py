@@ -834,7 +834,8 @@ def start_single_tab_agent(
     prompt_text: str,
     role_label: str,
     log: Callable[[str], None],
-    status_record_cb: Callable[[str, str], None],
+    status_record_cb: Callable[[str, str], None] | None = None,
+    on_tab_created: Callable[[str, str, str | None], None] | None = None,
     timeout_ms: int = 60000,
 ) -> tuple[str, str]:
     """Create one tab, start its agent with startup-dialog/Codex-update/agy guards, and send the initial prompt.
@@ -852,7 +853,12 @@ def start_single_tab_agent(
             pane_id = r.result["root_pane"]["pane_id"]
         except (KeyError, TypeError) as e:
             raise SessionError(f"unexpected `tab create` response: {r.text[:300]}\nRun directory: {run_dir}") from e
-        status_record_cb(tab_id, pane_id)
+        raw_tid = r.result["root_pane"].get("terminal_id") if isinstance(r.result["root_pane"], Mapping) else None
+        terminal_id = raw_tid if isinstance(raw_tid, str) and raw_tid else None
+        if on_tab_created is not None:
+            on_tab_created(tab_id, pane_id, terminal_id)
+        elif status_record_cb is not None:
+            status_record_cb(tab_id, pane_id)
 
         r = herdr.agent_start(spec["name"], spec["kind"], pane_id, spec["args"])
         refusal = None

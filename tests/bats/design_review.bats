@@ -38,7 +38,7 @@ good_design_review() {
   [ "$status" -eq 0 ]
   json_has "$output" 'all(a["state"]=="working" for a in d["agents"].values()) and len(d["agents"])==2'
   [ "$(grep -c '^tab create ' "$FAKE_HERDR_LOG")" -eq 2 ]
-  grep -q 'tab rename w1:t3 dr-.*: codex ⏳' "$FAKE_HERDR_LOG"
+  grep -q 'tab rename w1:t3 dr external: codex ⏳' "$FAKE_HERDR_LOG"
 
   run "$HR" run wait --checkin 1 --run "$RUN"
   [ "$status" -eq 0 ]
@@ -52,7 +52,7 @@ good_design_review() {
     [[ "$output" == *'"pending": []'* ]] && break
   done
   json_has "$output" 'len(d["collected"])==2 and d["pending"]==[] and d["failed"]=={} and d["drift"] is False'
-  grep -q 'tab rename w1:t3 dr-.*: codex ✓' "$FAKE_HERDR_LOG"
+  grep -q 'tab rename w1:t3 dr external: codex ✓' "$FAKE_HERDR_LOG"
 
   run "$HR" run phase aggregating --run "$RUN"
   [ "$status" -eq 0 ]
@@ -84,7 +84,7 @@ good_design_review() {
   json_has "$output" 'd["phase"]=="finished" and d["reviews"]==2 and d["report"].endswith("/report.md")'
   [ -f "$RUN/report.md" ]
   grep -q 'All resolved.' "$RUN/report.md"
-  grep -q 'notification show herdr-review: дизайн-ревью готово --body dr.*: отзывов 2 --sound done' "$FAKE_HERDR_LOG"
+  grep -q 'notification show herdr-review: дизайн-ревью готово --body external: отзывов 2 --sound done' "$FAKE_HERDR_LOG"
 
   run "$HR" status --kind design-review --json
   [ "$status" -eq 0 ]

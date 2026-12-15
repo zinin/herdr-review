@@ -28,7 +28,14 @@ from .herdr import Herdr, HerdrResult
 from .kinds import startup_env
 from .layout import plan_grid
 from .render import render_file
-from .session import RunKindSpec, SessionError, spec_for
+from .session import (
+    KNOWN_TAB_SUFFIXES,
+    RunKindSpec,
+    SessionError,
+    format_tab_label,
+    matches_herdr_session,
+    spec_for,
+)
 from .status import TERMINAL_STATES, RunStatus, StatusError, now_iso, valid_codex_update_deadline
 
 REQUIRED_HEADINGS = ("### Critical Issues", "### Important Issues", "### Minor Issues", "### Assessment")
@@ -340,17 +347,35 @@ class AgentPool:
         return render_file(PROMPTS_DIR / "terminal.md", {"FILE": str(file)}).strip()
 
     # ----- labels
+    def _notification_tag(self) -> str:
+        raw = self.run.get("tab_title")
+        return raw.strip() if isinstance(raw, str) and raw.strip() else self.run_id
+
+    def _base_label(self, name: str) -> str:
+        a = self.status.agent(name)
+        stored = a.get("tab_label")
+        if isinstance(stored, str) and stored:
+            return stored
+        return format_tab_label(
+            self.run_kind,
+            self.run.get("tab_title"),
+            run_id=self.run_id,
+            tab_prefix=self.spec.tab_prefix,
+            role=a.get("role") or "reviewer",
+            profile=a.get("profile"),
+            multi_model=len(self.run.get("reviewers") or []) > 1,
+        )
+
     def _label(self, name: str, state: str) -> str:
         a = self.status.agent(name)
         fixer = a.get("role") == "fixer"
-        who = "fixer" if fixer else a["profile"]
         suffix = LABEL_SUFFIX.get(state, "")
         # A reviewer in idle/done is waiting for `collect` to judge it, so it stays unmarked.
         # The fixer has no such step: once it has been given a task, idle/done means that task
         # is finished. Before its first prompt it is idle too, and that is not a finished batch.
         if not suffix and fixer and state in FIXER_DONE_STATES and a.get("prompted"):
             suffix = " ✓"
-        return f"{self.spec.tab_prefix}-{self.run_id}: {who}" + suffix
+        return self._base_label(name) + suffix
 
     def _relabel(self, name: str, state: str) -> None:
         a = self.status.agent(name)
@@ -363,7 +388,16 @@ class AgentPool:
     def _relabel_orch(self, suffix: str) -> None:
         o = self.status.data.get("orchestrator") or {}
         if o.get("tab"):
-            self.herdr.tab_rename(o["tab"], f"{self.spec.tab_prefix}-{self.run_id}: orch{suffix}")
+            stored = o.get("tab_label")
+            base = stored if isinstance(stored, str) and stored else format_tab_label(
+                self.run_kind,
+                self.run.get("tab_title"),
+                run_id=self.run_id,
+                tab_prefix=self.spec.tab_prefix,
+                role="orchestrator",
+                multi_model=True,
+            )
+            self.herdr.tab_rename(o["tab"], f"{base}{suffix}")
 
     def _set_state(self, name: str, state: str, reason: str | None = None, last_screen: str | None = None, *, generation: int | None = None) -> bool:
         a = self.status.agent(name)
@@ -412,20 +446,33 @@ class AgentPool:
     def _place_tabs(self, specs: list[dict], label_of: Callable[[dict], str]) -> dict[str, tuple[str, str]]:
         out: dict[str, tuple[str, str]] = {}
         created: list[tuple[str, str, str]] = []
+        multi_model = len(specs) > 1
         try:
             for s in specs:
                 env = self._agent_env(s["name"], s["profile"], s["kind"])
-                r = self.herdr.tab_create(self.run["workspace_id"], self.repo, f"{self.spec.tab_prefix}-{self.run_id}: {label_of(s)}", env)
+                base_label = format_tab_label(
+                    self.run_kind,
+                    self.run.get("tab_title"),
+                    run_id=self.run_id,
+                    tab_prefix=self.spec.tab_prefix,
+                    role="reviewer",
+                    profile=label_of(s),
+                    multi_model=multi_model,
+                )
+                r = self.herdr.tab_create(self.run["workspace_id"], self.repo, base_label, env)
                 if not r.ok or not r.result:
                     raise RunnerError(f"herdr tab create failed: {r.error_code}: {r.message}")
                 try:
                     tab, pane = r.result["tab"]["tab_id"], r.result["root_pane"]["pane_id"]
                 except (KeyError, TypeError) as e:
                     raise RunnerError(f"unexpected `tab create` response: {(r.text or '')[:300]}") from e
+                raw_tid = r.result["root_pane"].get("terminal_id") if isinstance(r.result["root_pane"], Mapping) else None
+                terminal_id = raw_tid if isinstance(raw_tid, str) and raw_tid else None
                 out[s["name"]] = (tab, pane)
                 self.status.add_agent(
                     s["name"], role="reviewer", profile=s["profile"], kind=s["kind"], state="starting",
-                    tab=tab, pane=pane, result_file=str(self.run_dir / "reviews" / f"{s['profile']}.md"),
+                    tab=tab, pane=pane, tab_label=base_label, terminal_id=terminal_id,
+                    result_file=str(self.run_dir / "reviews" / f"{s['profile']}.md"),
                 )
                 self._relabel(s["name"], "starting")
                 created.append((s["name"], tab, pane))
@@ -434,10 +481,11 @@ class AgentPool:
             raise
         return out
 
-    def _place_grid(self, specs: list[dict]) -> dict[str, tuple[str | None, str]]:
+    def _place_grid(self, specs: list[dict]) -> dict[str, tuple[str | None, str, str | None]]:
         tab, orch_pane = self._orch_pane()
         steps, assign = plan_grid(len(specs))
         ids = {"orch": orch_pane}
+        tids: dict[str, str | None] = {}
         owner = {sym: specs[i] for i, sym in enumerate(assign)}
         created_panes: list[str] = []
         try:
@@ -451,13 +499,15 @@ class AgentPool:
                     pane_id = r.result["pane"]["pane_id"]
                 except (KeyError, TypeError) as e:
                     raise RunnerError(f"unexpected `pane split` response: {(r.text or '')[:300]}") from e
+                raw_tid = r.result["pane"].get("terminal_id") if isinstance(r.result["pane"], Mapping) else None
+                tids[step.result] = raw_tid if isinstance(raw_tid, str) and raw_tid else None
                 ids[step.result] = pane_id
                 created_panes.append(pane_id)
         except RunnerError:
             for pane in reversed(created_panes):
                 self.herdr.pane_close(pane)
             raise
-        return {s["name"]: (tab, ids[assign[i]]) for i, s in enumerate(specs)}
+        return {s["name"]: (tab, ids[assign[i]], tids.get(assign[i])) for i, s in enumerate(specs)}
 
     def _rollback_reviewers(self, created: list[tuple[str, str | None, str]]) -> None:
         for name, tab, pane in reversed(created):
@@ -795,11 +845,22 @@ class AgentPool:
                 placement = self._place_tabs(specs, lambda s: s["profile"])
             else:
                 placement = self._place_grid(specs)
+                multi_model = len(specs) > 1
                 for s in specs:
-                    tab, pane = placement[s["name"]]
+                    tab, pane, terminal_id = placement[s["name"]]
+                    base_label = format_tab_label(
+                        self.run_kind,
+                        self.run.get("tab_title"),
+                        run_id=self.run_id,
+                        tab_prefix=self.spec.tab_prefix,
+                        role="reviewer",
+                        profile=s["profile"],
+                        multi_model=multi_model,
+                    )
                     self.status.add_agent(
                         s["name"], role="reviewer", profile=s["profile"], kind=s["kind"], state="starting",
-                        tab=tab, pane=pane, result_file=str(self.run_dir / "reviews" / f"{s['profile']}.md"),
+                        tab=tab, pane=pane, tab_label=base_label, terminal_id=terminal_id,
+                        result_file=str(self.run_dir / "reviews" / f"{s['profile']}.md"),
                     )
                     self._relabel(s["name"], "starting")
         except RunnerError as e:
@@ -988,16 +1049,7 @@ class AgentPool:
         """Whether <environ> proves the caller is in the exact herdr session recorded in run.json.
         Unlike _check_session (which allows legacy runs without a recorded session for close),
         read-only live status overlays require an explicit matching herdr_socket_path or herdr_session."""
-        socket, session = self.run.get("herdr_socket_path"), self.run.get("herdr_session")
-        if not socket and not session:
-            return False
-        if socket:
-            if environ.get("HERDR_SOCKET_PATH") != socket:
-                return False
-            if session and environ.get("HERDR_SESSION") and environ.get("HERDR_SESSION") != session:
-                return False
-            return True
-        return environ.get("HERDR_SESSION") == session
+        return matches_herdr_session(self.run, environ)
 
     def live_agent_view(self, name: str, environ: Mapping[str, str]) -> dict | None:
         """Strictly read-only live state overlay for <name> in the same herdr session.
@@ -1462,10 +1514,29 @@ class AgentPool:
                 targets.append((a["pane"], False))
         return targets
 
+    def _tab_entry(self, tab: str) -> dict | None:
+        orch = self.status.data.get("orchestrator")
+        if isinstance(orch, dict) and orch.get("tab") == tab:
+            return orch
+        agents = self.status.data.get("agents")
+        if isinstance(agents, dict):
+            for a in agents.values():
+                if isinstance(a, dict) and a.get("tab") == tab:
+                    return a
+        return None
+
     def _check_tab(self, tab: str, who: str, *, what: str = "left open") -> str:
-        """What herdr says of <tab>: "ours" while it still shows the tab under this run's label; "gone" when it
-        no longer has it; "foreign" when the ID now names someone else's tab (a restarted server reissues IDs),
-        which stays open; otherwise why herdr could not tell."""
+        """What herdr says of <tab>: "ours" while it still shows this run's label (and recorded terminal_id);
+        "gone" when it no longer has it; "foreign" when the ID was renamed or now names someone else's tab
+        (e.g. a restarted server reissued IDs), which stays open; otherwise why herdr could not tell."""
+        entry = self._tab_entry(tab) or {}
+        raw_base = entry.get("tab_label")
+        expected_base = raw_base if isinstance(raw_base, str) and raw_base else None
+        raw_pane = entry.get("pane")
+        expected_pane = raw_pane if isinstance(raw_pane, str) and raw_pane else None
+        raw_tid = entry.get("terminal_id")
+        expected_tid = raw_tid if isinstance(raw_tid, str) and raw_tid else None
+
         r = self.herdr.tab_get(tab)
         if not r.ok:
             return "gone" if not_found(r) else f"{r.error_code}: {r.message}"
@@ -1473,10 +1544,29 @@ class AgentPool:
         if not isinstance(info, dict):
             return f"unexpected `tab get` response: {(r.text or '')[:300]}"
         label = info.get("label")
-        if isinstance(label, str) and label.startswith(f"{self.spec.tab_prefix}-{self.run_id}:"):
-            return "ours"
-        self.log(f"{who}: {tab} is now labelled {label!r}, not a tab of this run; {what}")
-        return "foreign"
+        if expected_base:
+            label_ok = isinstance(label, str) and label in {expected_base + s for s in KNOWN_TAB_SUFFIXES}
+        else:
+            label_ok = isinstance(label, str) and label.startswith(f"{self.spec.tab_prefix}-{self.run_id}:")
+        if not label_ok:
+            self.log(f"{who}: {tab} is now labelled {label!r}, not a tab of this run; {what}")
+            return "foreign"
+
+        if expected_tid and expected_pane:
+            pr = self.herdr.pane_get(expected_pane)
+            if not pr.ok:
+                return "gone" if not_found(pr) else f"{pr.error_code}: {pr.message}"
+            pane_info = (pr.result or {}).get("pane")
+            if not isinstance(pane_info, dict):
+                return f"unexpected `pane get` response: {(pr.text or '')[:300]}"
+            live_tid = pane_info.get("terminal_id")
+            if live_tid != expected_tid:
+                self.log(
+                    f"{who}: {tab} ({expected_pane}) now has terminal_id {live_tid!r} "
+                    f"(expected {expected_tid!r}), not a tab of this run; {what}"
+                )
+                return "foreign"
+        return "ours"
 
     def _close_all(self, targets: list[tuple[str, bool]], who: str) -> tuple[list[str], list[str], list[str], dict[str, str]]:
         """Close each target: (closed, already closed, left open, failed with the reason). A tab is closed only

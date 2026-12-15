@@ -1,5 +1,6 @@
 import json
 import unittest
+from pathlib import Path
 
 from herdr_review.herdr import HerdrResult
 from herdr_review.runner import RunnerError
@@ -265,6 +266,100 @@ class CloseTest(RunnerBase):
         self.assertEqual(out["failed"]["w1:t2"], "timeout: herdr call timed out")
         self.assertEqual(self.herdr.calls_named("tab_close"), [])
         self.assertIn("close: cannot check w1:t2: timeout: herdr call timed out", (run_dir / "runner.log").read_text())
+
+    def _make_delegate_run(self, dirname: str, *, tab_label: str | None, terminal_id: str | None) -> Path:
+        run_dir = self.root / "runs" / "repo" / dirname
+        run_dir.mkdir(parents=True)
+        run = {
+            "run_kind": "delegate",
+            "run_id": "dlauth",
+            "run_dir": str(run_dir),
+            "repo": str(self.repo),
+            "layout": "tabs",
+            "tab_title": "auth-retry" if tab_label else None,
+            "workspace_id": "w1",
+            "worker": {"name": "dlauth-codex", "profile": "codex", "kind": "codex"},
+        }
+        (run_dir / "run.json").write_text(json.dumps(run), encoding="utf-8")
+        st = RunStatus.create(run_dir, run_id="dlauth", run_kind="delegate", repo=str(self.repo), layout="tabs")
+        agent_fields = {"role": "delegate", "profile": "codex", "kind": "codex", "state": "done", "tab": "w1:t2", "pane": "w1:p2"}
+        if tab_label is not None:
+            agent_fields["tab_label"] = tab_label
+        if terminal_id is not None:
+            agent_fields["terminal_id"] = terminal_id
+        st.add_agent("dlauth-codex", **agent_fields)
+        st.set_phase("finished")
+        return run_dir
+
+    def test_close_refuses_reused_tab_with_same_label_when_terminal_id_differs(self):
+        from herdr_review.delegate import DelegateWorkflow
+        run_dir = self._make_delegate_run("dl-reused", tab_label="dl: auth-retry", terminal_id="term_old")
+        self.herdr.tab_labels["w1:t2"] = "dl: auth-retry ✓"
+        self.herdr.pane_terminals["w1:p2"] = "term_new"
+        self.herdr.pane_tabs["w1:p2"] = "w1:t2"
+
+        wf = DelegateWorkflow(run_dir, herdr=self.herdr, poll_sec=0, sleep=lambda s: None)
+        out = wf.close()
+        self.assertEqual(out["left_open"], ["w1:t2"])
+        self.assertEqual(out["closed"], [])
+        self.assertEqual(out["failed"], {})
+        self.assertEqual(self.herdr.calls_named("tab_close"), [])
+        self.assertEqual(self.herdr.calls_named("pane_get"), [("pane_get", "w1:p2")])
+        self.assertIn("terminal_id", (run_dir / "runner.log").read_text(encoding="utf-8"))
+
+        # With matching label AND matching terminal_id, close succeeds.
+        self.herdr.calls.clear()
+        self.herdr.pane_terminals["w1:p2"] = "term_old"
+        out_ok = wf.close()
+        self.assertEqual(out_ok["closed"], ["w1:t2"])
+        self.assertEqual(out_ok["left_open"], [])
+        self.assertEqual(self.herdr.calls_named("pane_get"), [("pane_get", "w1:p2")])
+
+    def test_close_refuses_user_renamed_tab_even_when_terminal_id_matches(self):
+        from herdr_review.delegate import DelegateWorkflow
+        run_dir = self._make_delegate_run("dl-renamed", tab_label="dl: auth-retry", terminal_id="term_same")
+        self.herdr.tab_labels["w1:t2"] = "my-shell"
+        self.herdr.pane_terminals["w1:p2"] = "term_same"
+        self.herdr.pane_tabs["w1:p2"] = "w1:t2"
+
+        wf = DelegateWorkflow(run_dir, herdr=self.herdr, poll_sec=0, sleep=lambda s: None)
+        out = wf.close()
+        self.assertEqual(out["left_open"], ["w1:t2"])
+        self.assertEqual(out["closed"], [])
+        self.assertEqual(out["failed"], {})
+        self.assertEqual(self.herdr.calls_named("tab_close"), [])
+
+    def test_close_handles_legacy_run_without_tab_label_or_terminal_id(self):
+        run_dir = make_run(self.root / "legacy", self.repo, reviewers=("codex",))
+        st = RunStatus.load(run_dir)
+        st.set_phase("finished")
+        self.herdr.tab_labels["w1:t1"] = "rv-hrtest: orch ✓"
+        out = self.runner(run_dir).close()
+        self.assertEqual(out["closed"], ["w1:t1"])
+        self.assertEqual(out["left_open"], [])
+        self.assertEqual(out["failed"], {})
+        self.assertEqual(self.herdr.calls_named("pane_get"), [])
+
+    def test_close_treats_missing_pane_as_gone_and_pane_get_error_as_failed(self):
+        from herdr_review.delegate import DelegateWorkflow
+        run_dir = self._make_delegate_run("dl-gone-pane", tab_label="dl: auth-retry", terminal_id="term_old")
+        self.herdr.tab_labels["w1:t2"] = "dl: auth-retry ✓"
+        # w1:p2 not in pane_terminals -> pane_not_found -> gone
+        wf = DelegateWorkflow(run_dir, herdr=self.herdr, poll_sec=0, sleep=lambda s: None)
+        out_gone = wf.close()
+        self.assertEqual(out_gone["already_closed"], ["w1:t2"])
+        self.assertEqual(out_gone["closed"], [])
+        self.assertEqual(self.herdr.calls_named("tab_close"), [])
+
+        # pane_get returns server error -> fail-safe, reported in failed, tab not closed
+        run_dir2 = self._make_delegate_run("dl-err-pane", tab_label="dl: auth-retry", terminal_id="term_old")
+        self.herdr.tab_labels["w1:t2"] = "dl: auth-retry ✓"
+        self.herdr.pane_get_errors["w1:p2"] = ("timeout", "pane get timed out")
+        wf2 = DelegateWorkflow(run_dir2, herdr=self.herdr, poll_sec=0, sleep=lambda s: None)
+        out_err = wf2.close()
+        self.assertEqual(out_err["failed"]["w1:t2"], "timeout: pane get timed out")
+        self.assertEqual(out_err["closed"], [])
+        self.assertEqual(self.herdr.calls_named("tab_close"), [])
 
 
 if __name__ == "__main__":

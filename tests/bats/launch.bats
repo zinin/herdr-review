@@ -12,7 +12,7 @@ teardown() { teardown_env; }
   [ -f "$RUN/run.json" ]; [ -f "$RUN/orchestrator.md" ]; [ -f "$RUN/prompts/codex.md" ]; [ -f "$RUN/status.json" ]
   grep -q 'added the thing' "$RUN/prompts/codex.md"
   grep -q '"phase": "reviewing"' "$RUN/status.json"
-  grep -q "tab create --workspace w1 --cwd $REPO --label rv-.*: orch --env HERDR_REVIEW_RUN=$RUN --env GIT_OPTIONAL_LOCKS=0 --env XDG_CONFIG_HOME=$XDG_CONFIG_HOME --env SECRET_TOKEN=s3cret-value --env HERDR_REVIEW_AGENT=hr.*-orch --no-focus" "$FAKE_HERDR_LOG"
+  grep -q "tab create --workspace w1 --cwd $REPO --label rv feat: orch --env HERDR_REVIEW_RUN=$RUN --env GIT_OPTIONAL_LOCKS=0 --env XDG_CONFIG_HOME=$XDG_CONFIG_HOME --env SECRET_TOKEN=s3cret-value --env HERDR_REVIEW_AGENT=hr.*-orch --no-focus" "$FAKE_HERDR_LOG"
   grep -q 'agent start hr.*-orch --kind claude --pane w1:p2' "$FAKE_HERDR_LOG"
   RUNS="$(cd "$TMP/runs" && pwd -P)"
   grep -qF -- "--timeout 300000 -- --settings {\"enableAllProjectMcpServers\": true, \"attribution\": {\"commit\": \"\"}, \"permissions\": {\"additionalDirectories\": [\"$RUNS\"]}} --model opus" "$FAKE_HERDR_LOG"

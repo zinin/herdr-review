@@ -83,6 +83,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--plan", help="the plan / requirements: a file path or free text (goes into the review prompt)")
     p.add_argument("--scope", choices=SCOPES,
                    help="the change under review: auto (the branch's commits, else the working tree), commits, worktree")
+    p.add_argument("--title", help="short semantic tab title (optional)")
     p.add_argument("--focus", action="store_true", help="switch to the orchestrator tab")
     p.add_argument("--json", action="store_true")
 
@@ -99,6 +100,7 @@ def build_parser() -> argparse.ArgumentParser:
     ag = p.add_mutually_exclusive_group()
     ag.add_argument("--autodecide", dest="autodecide", action="store_true", default=None)
     ag.add_argument("--no-autodecide", dest="autodecide", action="store_false")
+    p.add_argument("--title", help="short semantic tab title (optional)")
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("delegate", help="delegate plan execution to an interactive herdr tab")
@@ -110,6 +112,7 @@ def build_parser() -> argparse.ArgumentParser:
     ig = p.add_mutually_exclusive_group()
     ig.add_argument("--instructions", help="additional instructions text")
     ig.add_argument("--instructions-file", help="path to additional instructions file")
+    p.add_argument("--title", help="short semantic tab title (optional)")
     p.add_argument("--focus", action="store_true", help="switch to the delegate tab")
     p.add_argument("--json", action="store_true")
 
@@ -358,7 +361,7 @@ def cmd_launch(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
     opts = LaunchOptions(
         preset=args.preset, reviewers=reviewers, orchestrator=args.orchestrator, fixer=args.fixer, base=args.base,
         autodecide=args.autodecide, layout=args.layout, description=args.description, plan=args.plan, focus=args.focus,
-        scope=args.scope,
+        scope=args.scope, title=args.title,
     )
     result = launch(opts, cfg, Herdr(), environ, Path.cwd(), RUNNER_PATH)
     if args.json:
@@ -366,7 +369,8 @@ def cmd_launch(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
         return 0
     print(f"Запущен прогон {result['run_id']}")
     print(f"  run dir:      {result['run_dir']}")
-    print(f"  оркестратор:  {result['orchestrator']} (вкладка {result['tab']})")
+    tab_desc = f"вкладка {result['tab']} «{result['tab_label']}»" if result.get("tab_label") else f"вкладка {result['tab']}"
+    print(f"  оркестратор:  {result['orchestrator']} ({tab_desc})")
     print(f"  ревьюеры:     {', '.join(result['reviewers'])}")
     if result["skipped"]:
         print(f"  пропущены:    {', '.join(result['skipped'])}")
@@ -394,6 +398,7 @@ def cmd_design_review(args: argparse.Namespace, environ: Mapping[str, str]) -> i
         notes=args.notes,
         notes_file=args.notes_file,
         autodecide=args.autodecide,
+        title=args.title,
     )
     result = prepare_design_review(opts, cfg, Herdr(), environ, Path.cwd(), RUNNER_PATH)
     if args.json:
@@ -425,6 +430,7 @@ def cmd_delegate(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
         context_file=args.context_file,
         instructions=args.instructions,
         instructions_file=args.instructions_file,
+        title=args.title,
         focus=args.focus,
     )
     result = launch_delegate(opts, cfg, Herdr(), environ, Path.cwd(), RUNNER_PATH)
@@ -433,7 +439,8 @@ def cmd_delegate(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
         return 0
     print(f"Запущено делегирование {result['run_id']}")
     print(f"  run dir:      {result['run_dir']}")
-    print(f"  агент:        {result['profile']} ({result['agent']}, вкладка {result['tab']})")
+    tab_desc = f"вкладка {result['tab']} «{result['tab_label']}»" if result.get("tab_label") else f"вкладка {result['tab']}"
+    print(f"  агент:        {result['profile']} ({result['agent']}, {tab_desc})")
     print(f"  режим:        {result['mode']} ({result['skill']})")
     phase = result.get("phase")
     if phase and phase != "delegated":
@@ -460,7 +467,9 @@ def queue_line(state: Mapping) -> str:
         return "очередь сборок: занята — процессом, который себя не назвал"
     if state.get("run_id"):
         name = state.get("agent") or f"pid {pid}"
-        who = f"{name} (прогон {state['run_id']})"
+        raw_title = state.get("tab_title")
+        title_part = f" · {raw_title.strip()}" if isinstance(raw_title, str) and raw_title.strip() else ""
+        who = f"{name} (прогон {state['run_id']}{title_part})"
     else:
         who = f"pid {pid} вне ревью"
     line = f"очередь сборок: занята — {who}: {state.get('command')}"
@@ -511,7 +520,7 @@ def cmd_status(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
     run_kind = _run_kind_from_data(run_json)
     data = copy.deepcopy(st.data)
     live_changed: set[str] = set()
-    if run_kind == "delegate" and data.get("phase") == "delegated":
+    if run_kind == "delegate" and data.get("closed_at") is None and data.get("phase") in ("delegated", "finished"):
         wf = DelegateWorkflow(run_dir, read_only=True, environ=environ)
         for name, agent in data.get("agents", {}).items():
             if agent.get("role") == "delegate":
@@ -523,16 +532,25 @@ def cmd_status(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
                     agent["reason"] = view.get("reason")
                     agent["background"] = view.get("background")
     queue = exclusive.queue_state(exclusive.runs_dir_of(run_dir))
+    tab_title = None
+    for candidate in (data.get("tab_title"), run_json.get("tab_title") if run_json else None):
+        if isinstance(candidate, str) and candidate.strip():
+            tab_title = candidate.strip()
+            break
     if args.json:
         out = copy.deepcopy(data)
         out["run_dir"] = str(run_dir)
         out["run_kind"] = run_kind
+        if tab_title and not out.get("tab_title"):
+            out["tab_title"] = tab_title
         out["exclusive"] = queue
         for n in data.get("agents", {}):
             out["agents"][n]["since_sec"] = None if n in live_changed else st.since_sec(n)
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
     print(_status_header(run_kind, data, run_json))
+    if tab_title:
+        print(f"title: {tab_title}")
     print(f"dir: {run_dir}")
     if run_kind != "delegate":
         if data.get("autodecide"):

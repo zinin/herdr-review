@@ -205,9 +205,9 @@ class DelegateTest(unittest.TestCase):
         self.assertEqual(res_claude["skill"], SKILL_FOR_MODE["subagent"])
         self.assertEqual(res_claude["agent"], "dl0001-claude-opus")
 
-        # Tab label dl-<id>: <profile>, focus=False by default, zero tab_focus calls
+        # Semantic tab label dl: <title>, focus=False by default, zero tab_focus calls
         tc = self.herdr.calls_named("tab_create")[-1]
-        self.assertEqual(tc[3], "dl-dl0001: claude-opus")
+        self.assertEqual(tc[3], "dl: demo")
         self.assertFalse(tc[5])
         self.assertEqual(self.herdr.calls_named("tab_focus"), [])
 
@@ -276,7 +276,7 @@ class DelegateTest(unittest.TestCase):
         self.assertEqual(oc_json["permission"]["external_directory"], {f"{oc_dir}/*": "allow"})
 
         oc_tc = herdr_oc.calls_named("tab_create")[-1]
-        self.assertEqual(oc_tc[3], "dl-dl0002: mimo")
+        self.assertEqual(oc_tc[3], "dl: demo/My Project")
         oc_env = oc_tc[4]
         self.assertEqual(oc_env["OPENCODE_CONFIG"], str(oc_dir / OPENCODE_CONFIG_NAME))
         self.assertNotIn("OPENCODE_DISABLE_PROJECT_CONFIG", oc_env)
@@ -494,17 +494,17 @@ class DelegateTest(unittest.TestCase):
 
         wf = self.make_workflow(run_dir)
         wf.notify("herdr-review: нужен ответ", body="Уточните формат", sound="request")
-        self.assertEqual(self.herdr.tab_labels[res["tab"]], "dl-dlfn01: codex ❓")
+        self.assertEqual(self.herdr.tab_labels[res["tab"]], "dl: demo ❓")
 
         fin = wf.finish()
         self.assertEqual(fin, {"phase": "finished", "commits": [h2, h1], "closed": []})
         self.assertEqual(self.herdr.calls_named("tab_close"), [])
-        self.assertEqual(self.herdr.tab_labels[res["tab"]], "dl-dlfn01: codex ✓")
+        self.assertEqual(self.herdr.tab_labels[res["tab"]], "dl: demo ✓")
 
         notifs = self.herdr.calls_named("notification_show")
         self.assertEqual(
             notifs[-1],
-            ("notification_show", "herdr-review: план выполнен", "dlfn01 (codex): готово, коммитов 2", "done"),
+            ("notification_show", "herdr-review: план выполнен", "demo (codex): готово, коммитов 2", "done"),
         )
         st = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
         self.assertEqual(st["phase"], "finished")
@@ -549,7 +549,7 @@ class DelegateTest(unittest.TestCase):
         fin2 = wf2.finish()
         self.assertEqual(fin2, {"phase": "finished", "commits": [h3], "closed": []})
         self.assertEqual(herdr2.calls_named("tab_close"), [])
-        self.assertEqual(herdr2.tab_labels["w1:t2"], "dl-dlfn02: codex ✓")
+        self.assertEqual(herdr2.tab_labels["w1:t2"], "dl: demo/My Project ✓")
         aborted_st_after = json.loads((aborted_dir / "status.json").read_text(encoding="utf-8"))
         self.assertEqual(aborted_st_after["phase"], "finished")
         self.assertIsNone(aborted_st_after["abort_reason"])
@@ -581,7 +581,7 @@ class DelegateTest(unittest.TestCase):
         # First set waiting_for_user + ❓ to confirm fail() clears it and replaces with ✗
         wf.notify("herdr-review: нужен ответ", body="question", sound="request")
         self.assertTrue(json.loads((run_dir / "status.json").read_text(encoding="utf-8"))["waiting_for_user"])
-        self.assertEqual(self.herdr.tab_labels[res["tab"]], "dl-dlfl01: codex ❓")
+        self.assertEqual(self.herdr.tab_labels[res["tab"]], "dl: demo ❓")
 
         # Unknown agent name must raise RunnerError without changing phase
         with self.assertRaises(RunnerError):
@@ -602,10 +602,10 @@ class DelegateTest(unittest.TestCase):
         self.assertIsNotNone(st["finished_at"])
 
         # Tab label stays ✗ (never overwritten with ❓) and notification sent with sound="done"
-        self.assertEqual(self.herdr.tab_labels[res["tab"]], "dl-dlfl01: codex ✗")
+        self.assertEqual(self.herdr.tab_labels[res["tab"]], "dl: demo ✗")
         self.assertEqual(
             self.herdr.calls_named("notification_show")[-1],
-            ("notification_show", "herdr-review: ошибка делегирования", f"dlfl01 (codex): {reason}", "done"),
+            ("notification_show", "herdr-review: ошибка делегирования", f"demo (codex): {reason}", "done"),
         )
 
         # Calling fail() again or finish() after failed must raise RunnerError
@@ -625,13 +625,13 @@ class DelegateTest(unittest.TestCase):
         # notify with sound="done" does not set waiting_for_user or ❓
         wf2.notify("herdr-review: info", body="working", sound="done")
         self.assertFalse(json.loads((run_dir2 / "status.json").read_text(encoding="utf-8"))["waiting_for_user"])
-        self.assertEqual(herdr2.tab_labels[res2["tab"]], "dl-dlfl02: codex")
+        self.assertEqual(herdr2.tab_labels[res2["tab"]], "dl: demo/My Project")
 
         wf2.status.set("abort_reason", "manual stall")
         wf2.status.set_phase("aborted", allowed_phases=wf2.spec.phases)
         out2 = wf2.fail("dlfl02-codex", "superpowers unavailable: superpowers:executing-plans")
         self.assertEqual(out2["phase"], "failed")
-        self.assertEqual(herdr2.tab_labels[res2["tab"]], "dl-dlfl02: codex ✗")
+        self.assertEqual(herdr2.tab_labels[res2["tab"]], "dl: demo/My Project ✗")
         st2 = json.loads((run_dir2 / "status.json").read_text(encoding="utf-8"))
         self.assertEqual(st2["phase"], "failed")
         self.assertIsNone(st2["abort_reason"])
@@ -654,7 +654,7 @@ class DelegateTest(unittest.TestCase):
         self.assertEqual(view, {"state": "blocked", "reason": None, "background": None})
         self.assertEqual(status_path.read_text(encoding="utf-8"), before_status)
         self.assertEqual(log_path.read_text(encoding="utf-8"), before_log)
-        self.assertEqual(self.herdr.tab_labels[res["tab"]], "dl-dlst01: codex")
+        self.assertEqual(self.herdr.tab_labels[res["tab"]], "dl: demo")
 
         # 2) Concurrent finish() lands while wf_reader holds old snapshot; live_agent_view does NOT overwrite finish
         wf_finisher = self.make_workflow(run_dir)
@@ -786,12 +786,12 @@ class DelegateTest(unittest.TestCase):
         run_dir = Path(res["run_dir"])
         wf = self.make_workflow(run_dir)
         wf.notify("herdr-review: нужен ответ", body="Уточните", sound="request")
-        self.assertEqual(self.herdr.tab_labels[res["tab"]], "dl-dlph01: codex ❓")
+        self.assertEqual(self.herdr.tab_labels[res["tab"]], "dl: demo ❓")
         self.assertTrue(json.loads((run_dir / "status.json").read_text(encoding="utf-8"))["waiting_for_user"])
 
         out = wf.phase("delegated")
         self.assertEqual(out, {"phase": "delegated"})
-        self.assertEqual(self.herdr.tab_labels[res["tab"]], "dl-dlph01: codex")
+        self.assertEqual(self.herdr.tab_labels[res["tab"]], "dl: demo")
         self.assertFalse(json.loads((run_dir / "status.json").read_text(encoding="utf-8"))["waiting_for_user"])
 
     def test_unborn_head_git_repo_launch_and_finish_with_and_without_commits(self):
@@ -940,7 +940,7 @@ class DelegateTest(unittest.TestCase):
         self.assertEqual(st["phase"], "failed")
         self.assertEqual(st["agents"]["dlrc01-codex"]["state"], "failed")
         self.assertEqual(st["commits"], [])
-        self.assertEqual(self.herdr.tab_labels[res["tab"]], "dl-dlrc01: codex ✗")
+        self.assertEqual(self.herdr.tab_labels[res["tab"]], "dl: demo ✗")
 
     def test_close_on_gone_tab_preserves_concurrent_finish(self):
         res = launch_delegate(
@@ -1089,11 +1089,11 @@ class DelegateTest(unittest.TestCase):
         tab_own = res_own["tab"]
         wf_own = self.make_workflow(Path(res_own["run_dir"]), herdr=herdr_own)
         wf_own.notify("herdr-review: нужен ответ", body="Уточните", sound="request")
-        self.assertEqual(herdr_own.tab_labels[tab_own], "dl-dlow03: codex ❓")
+        self.assertEqual(herdr_own.tab_labels[tab_own], "dl: demo/My Project ❓")
         wf_own.phase("delegated")
-        self.assertEqual(herdr_own.tab_labels[tab_own], "dl-dlow03: codex")
+        self.assertEqual(herdr_own.tab_labels[tab_own], "dl: demo/My Project")
         wf_own.finish()
-        self.assertEqual(herdr_own.tab_labels[tab_own], "dl-dlow03: codex ✓")
+        self.assertEqual(herdr_own.tab_labels[tab_own], "dl: demo/My Project ✓")
 
     def test_hints_quote_runner_path_only_when_needed(self):
         safe = launch_delegate(
@@ -1114,6 +1114,103 @@ class DelegateTest(unittest.TestCase):
         self.assertEqual(res["hints"]["status"], f"'{spaced}' status --kind delegate")
         self.assertEqual(res["hints"]["close"], f"'{spaced}' close --kind delegate")
         self.assertEqual(res["hints"]["finish"], f"'{spaced}' run finish --run {res['run_dir']}")
+
+    def test_delegate_semantic_tab_label_finish_and_close_roundtrip(self):
+        plan = self.repo / "docs" / "superpowers" / "plans" / "2026-12-15-tab-names-plan.md"
+        plan.write_text("# Tab names plan\n", encoding="utf-8")
+        (self.repo / "dirty.txt").write_text("untracked\n", encoding="utf-8")
+
+        res = launch_delegate(
+            DelegateOptions(profile="codex", mode="subagent", plan=str(plan)),
+            self.cfg, self.herdr, self.env, self.repo, self.runner, which=which_ok, run_id="dltb01",
+        )
+        run_dir = Path(res["run_dir"])
+        self.assertEqual(res["tab_title"], "tab-names")
+        self.assertEqual(res["tab_label"], "dl: tab-names")
+        self.assertEqual(self.herdr.calls_named("tab_create")[-1][3], "dl: tab-names")
+        self.assertEqual(self.herdr.tab_labels[res["tab"]], "dl: tab-names")
+
+        run_json = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+        status_json = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(run_json["tab_title"], "tab-names")
+        self.assertEqual(status_json["tab_title"], "tab-names")
+        self.assertIn("?? dirty.txt", run_json["uncommitted"])
+        agent_entry = status_json["agents"]["dltb01-codex"]
+        self.assertEqual(agent_entry["tab_label"], "dl: tab-names")
+        self.assertEqual(agent_entry["terminal_id"], "term_fake_2")
+
+        wf = self.make_workflow(run_dir)
+        wf.notify("herdr-review: нужен ответ", body="Уточните", sound="request")
+        self.assertEqual(self.herdr.tab_labels[res["tab"]], "dl: tab-names ❓")
+        wf.phase("delegated")
+        self.assertEqual(self.herdr.tab_labels[res["tab"]], "dl: tab-names")
+
+        (self.repo / "work.txt").write_text("done\n", encoding="utf-8")
+        git(self.repo, "add", "work.txt")
+        git(self.repo, "commit", "-q", "-m", "feat: tab names")
+        wf.finish()
+        self.assertEqual(self.herdr.tab_labels[res["tab"]], "dl: tab-names ✓")
+        self.assertEqual(
+            self.herdr.calls_named("notification_show")[-1],
+            ("notification_show", "herdr-review: план выполнен", "tab-names (codex): готово, коммитов 1", "done"),
+        )
+
+        closed = wf.close(force=False, environ=self.env)
+        self.assertEqual(closed["closed"], ["w1:t2"])
+        self.assertEqual(closed["left_open"], [])
+        self.assertEqual(closed["failed"], {})
+
+        # Non-git workspace records uncommitted: None and accepts explicit --title
+        plain_dir = self.root / "plain-work"
+        plain_dir.mkdir()
+        plain_plan = plain_dir / "plan.md"
+        plain_plan.write_text("# Plain\n", encoding="utf-8")
+        herdr_ng = FakeHerdr()
+        res_ng = launch_delegate(
+            DelegateOptions(profile="codex", mode="native", plan=str(plain_plan), title="auth retry"),
+            self.cfg, herdr_ng, self.env, plain_dir, self.runner, which=which_ok, run_id="dltb02",
+        )
+        self.assertEqual(res_ng["tab_title"], "auth retry")
+        self.assertEqual(res_ng["tab_label"], "dl: auth retry")
+        ng_meta = json.loads((Path(res_ng["run_dir"]) / "run.json").read_text(encoding="utf-8"))
+        self.assertIsNone(ng_meta["uncommitted"])
+
+    def test_delegate_collision_disambiguates_and_notifies_with_disambiguated_title(self):
+        plan1 = self.repo / "docs" / "superpowers" / "plans" / "2026-12-15-tab-names-plan.md"
+        plan1.write_text("# Plan 1\n", encoding="utf-8")
+        res1 = launch_delegate(
+            DelegateOptions(profile="codex", mode="subagent", plan=str(plan1)),
+            self.cfg, self.herdr, self.env, self.repo, self.runner, which=which_ok, run_id="dlco01",
+        )
+        self.assertEqual(res1["tab_title"], "tab-names")
+        self.assertEqual(res1["tab_label"], "dl: tab-names")
+
+        repo2 = self.root / "repo2"
+        repo2.mkdir()
+        git(repo2, "init", "-q", "-b", "master")
+        git(repo2, "config", "user.email", "t@example.com")
+        git(repo2, "config", "user.name", "T")
+        (repo2 / "a.txt").write_text("one\n", encoding="utf-8")
+        git(repo2, "add", "a.txt")
+        git(repo2, "commit", "-q", "-m", "init")
+        plan2 = repo2 / "2026-12-15-tab-names-plan.md"
+        plan2.write_text("# Plan 2\n", encoding="utf-8")
+
+        res2 = launch_delegate(
+            DelegateOptions(profile="codex", mode="subagent", plan=str(plan2)),
+            self.cfg, self.herdr, self.env, repo2, self.runner, which=which_ok, run_id="dlco02",
+        )
+        self.assertEqual(res2["tab_title"], "tab-names/repo2")
+        self.assertEqual(res2["tab_label"], "dl: tab-names/repo2")
+        self.assertEqual(self.herdr.tab_labels[res2["tab"]], "dl: tab-names/repo2")
+
+        wf2 = self.make_workflow(Path(res2["run_dir"]))
+        wf2.finish()
+        self.assertEqual(self.herdr.tab_labels[res2["tab"]], "dl: tab-names/repo2 ✓")
+        self.assertEqual(
+            self.herdr.calls_named("notification_show")[-1],
+            ("notification_show", "herdr-review: план выполнен", "tab-names/repo2 (codex): готово, коммитов 0", "done"),
+        )
 
 
 if __name__ == "__main__":

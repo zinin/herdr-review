@@ -301,7 +301,7 @@ class DesignReviewTest(unittest.TestCase):
         run_dir = Path(res["run_dir"])
         wf = self.make_workflow(run_dir)
 
-        # Step 2: start_reviewers records tree_hash_before and creates dr-<id> tabs with role="reviewer"
+        # Step 2: start_reviewers records tree_hash_before and creates semantic dr tabs with role="reviewer"
         started = wf.start_reviewers()
         self.assertIn("dr0001-claude-opus", started["agents"])
         self.assertIn("dr0001-codex", started["agents"])
@@ -312,7 +312,7 @@ class DesignReviewTest(unittest.TestCase):
             self.assertEqual(st["agents"][name]["role"], "reviewer")
             self.assertEqual(st["agents"][name]["state"], "working")
         labels = [c[3] for c in self.herdr.calls_named("tab_create")]
-        self.assertEqual(labels, ["dr-dr0001: claude-opus", "dr-dr0001: codex"])
+        self.assertEqual(labels, ["dr x: claude-opus", "dr x: codex"])
 
         # Wait until settled
         self.herdr.agent_status["dr0001-claude-opus"] = ["done"]
@@ -372,7 +372,7 @@ class DesignReviewTest(unittest.TestCase):
         self.assertEqual(len(self.herdr.calls_named("tab_close")), 2)
         self.assertFalse((run_dir / "scratch").exists())
         notifs = self.herdr.calls_named("notification_show")
-        self.assertEqual(notifs[-1], ("notification_show", "herdr-review: дизайн-ревью готово", "dr0001: отзывов 2", "done"))
+        self.assertEqual(notifs[-1], ("notification_show", "herdr-review: дизайн-ревью готово", "x: отзывов 2", "done"))
         final_st = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
         self.assertEqual(final_st["phase"], "finished")
         self.assertFalse(final_st["waiting_for_user"])
@@ -695,6 +695,61 @@ class DesignReviewTest(unittest.TestCase):
         self.assertEqual(res["hints"]["caller"], f"'{spaced}' run caller --run {res['run_dir']}")
         self.assertEqual(res["hints"]["status"], f"'{spaced}' status --kind design-review")
         self.assertEqual(res["hints"]["close"], f"'{spaced}' close --kind design-review")
+
+    def test_design_review_single_vs_multi_reviewer_tab_labels(self):
+        design = self.repo / "2026-12-15-tab-names-design.md"
+        design.write_text("# Tab Names Design\n", encoding="utf-8")
+
+        # 1 usable reviewer (second skipped as ghost) -> single-model label "dr: tab-names"
+        herdr1 = FakeHerdr()
+        res1 = prepare_design_review(
+            DesignReviewOptions(design=str(design), reviewers=["codex", "ghost"]),
+            self.cfg, herdr1, ENV, self.repo, self.runner, which=which_ok, run_id="drsm01",
+        )
+        run_dir1 = Path(res1["run_dir"])
+        self.assertEqual(res1["tab_title"], "tab-names")
+        self.assertEqual(json.loads((run_dir1 / "run.json").read_text(encoding="utf-8"))["tab_title"], "tab-names")
+        self.assertEqual(json.loads((run_dir1 / "status.json").read_text(encoding="utf-8"))["tab_title"], "tab-names")
+
+        wf1 = self.make_workflow(run_dir1, herdr=herdr1)
+        wf1.start_reviewers()
+        self.assertEqual([c[3] for c in herdr1.calls_named("tab_create")], ["dr: tab-names"])
+        self.assertEqual(herdr1.tab_labels["w1:t2"], "dr: tab-names ⏳")
+        st1 = json.loads((run_dir1 / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(st1["agents"]["drsm01-codex"]["tab_label"], "dr: tab-names")
+        self.assertEqual(st1["agents"]["drsm01-codex"]["terminal_id"], "term_fake_2")
+        wf1.finish()
+        self.assertEqual(
+            herdr1.calls_named("notification_show")[-1],
+            ("notification_show", "herdr-review: дизайн-ревью готово", "tab-names: отзывов 0", "done"),
+        )
+
+        # 2 usable reviewers with explicit title -> multi-model labels "dr auth-retry: claude-opus", "dr auth-retry: codex"
+        herdr2 = FakeHerdr()
+        res2 = prepare_design_review(
+            DesignReviewOptions(design=str(design), reviewers=["claude-opus", "codex"], title="auth-retry"),
+            self.cfg, herdr2, ENV, self.repo, self.runner, which=which_ok, run_id="drsm02",
+        )
+        run_dir2 = Path(res2["run_dir"])
+        self.assertEqual(res2["tab_title"], "auth-retry")
+        wf2 = self.make_workflow(run_dir2, herdr=herdr2)
+        wf2.start_reviewers()
+        self.assertEqual(
+            [c[3] for c in herdr2.calls_named("tab_create")],
+            ["dr auth-retry: claude-opus", "dr auth-retry: codex"],
+        )
+        self.assertEqual(herdr2.tab_labels["w1:t2"], "dr auth-retry: claude-opus ⏳")
+        self.assertEqual(herdr2.tab_labels["w1:t3"], "dr auth-retry: codex ⏳")
+        st2 = json.loads((run_dir2 / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(st2["agents"]["drsm02-claude-opus"]["tab_label"], "dr auth-retry: claude-opus")
+        self.assertEqual(st2["agents"]["drsm02-claude-opus"]["terminal_id"], "term_fake_2")
+        self.assertEqual(st2["agents"]["drsm02-codex"]["tab_label"], "dr auth-retry: codex")
+        self.assertEqual(st2["agents"]["drsm02-codex"]["terminal_id"], "term_fake_3")
+        wf2.finish()
+        self.assertEqual(
+            herdr2.calls_named("notification_show")[-1],
+            ("notification_show", "herdr-review: дизайн-ревью готово", "auth-retry: отзывов 0", "done"),
+        )
 
 
 if __name__ == "__main__":

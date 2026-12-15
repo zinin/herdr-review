@@ -31,7 +31,11 @@ from .session import (
     SessionError,
     basename_slug,
     check_herdr_env,
+    collect_active_tab_labels,
     collect_secrets,
+    derive_tab_title,
+    disambiguate_tab_title,
+    format_tab_label,
     make_logger,
     new_run_id,
     profile_spec,
@@ -68,6 +72,7 @@ class LaunchOptions:
     description: str | None = None
     plan: str | None = None
     scope: str | None = None
+    title: str | None = None
     focus: bool = False
 
 
@@ -162,6 +167,7 @@ def launch(
         base = opts.base or gitutil.detect_base(repo)
         mb = gitutil.merge_base(repo, base)
         head = gitutil.head_commit(repo)
+        branch = gitutil.current_branch(repo)
         uncommitted = gitutil.status_lines(repo)
         scope = resolve_scope(opts.scope or cfg.settings.scope, gitutil.committed_changes(repo, mb), bool(uncommitted), base, mb)
         untracked = gitutil.untracked_files(repo) if scope == "worktree" else []
@@ -177,6 +183,46 @@ def launch(
 
     # ----- run directory
     run_id = run_id or new_run_id(kind_spec.id_prefix)
+    description = (opts.description or "").strip() or "(not provided)"
+    plan_for_title: str | Path | None = opts.plan
+    if isinstance(opts.plan, str) and opts.plan.strip() and "\n" not in opts.plan and "\r" not in opts.plan:
+        try:
+            cand = Path(opts.plan.strip()).expanduser()
+            if not cand.is_absolute():
+                cand = Path(cwd) / cand
+            if cand.is_file():
+                plan_for_title = cand
+        except (OSError, RuntimeError, ValueError):
+            pass
+    raw_tab_title = derive_tab_title(
+        "review",
+        explicit_title=opts.title,
+        plan_path=plan_for_title,
+        branch=branch,
+        description=description,
+        workdir=repo,
+        run_id=run_id,
+        multi_model=True,
+    )
+    active_labels = collect_active_tab_labels(herdr, runs_dir, environ)
+    tab_title = disambiguate_tab_title(
+        "review",
+        raw_tab_title,
+        active_labels=active_labels,
+        workdir=repo,
+        run_id=run_id,
+        tab_prefix=kind_spec.tab_prefix,
+        roles_profiles=[("orchestrator", None), ("fixer", None), *(("reviewer", p) for p in usable)],
+        multi_model=True,
+    )
+    orch_tab_label = format_tab_label(
+        "review",
+        tab_title,
+        run_id=run_id,
+        tab_prefix=kind_spec.tab_prefix,
+        role="orchestrator",
+        multi_model=True,
+    )
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now()))
     run_dir = project_dir / f"{stamp}-{run_id}"
     listing = run_dir / "uncommitted.txt"
@@ -199,14 +245,13 @@ def launch(
                 # The fixer too: the runner starts it later with the args of run.json.
                 spec["args"] = agy.prepare(run_dir, repo, runner_path, spec["name"], cfg.profiles[spec["profile"]].args, home,
                                            orchestrator=spec is orch)
-        description = (opts.description or "").strip() or "(not provided)"
         plan_ref = plan_reference(opts.plan, repo, cwd, run_dir)
-        branch = gitutil.current_branch(repo)
         run_json = {
             "version": __version__,
             "run_kind": "review",
             "is_git": True,
             "run_id": run_id,
+            "tab_title": tab_title,
             "run_dir": str(run_dir),
             "runs_dir": str(runs_dir),
             "repo": str(repo),
@@ -285,7 +330,10 @@ def launch(
             ),
         })
         (run_dir / "orchestrator.md").write_text(orch_text, encoding="utf-8")
-        status = RunStatus.create(run_dir, run_id=run_id, repo=str(repo), branch=branch, base=base, merge_base=mb, autodecide=autodecide, layout=layout)
+        status = RunStatus.create(
+            run_dir, run_id=run_id, tab_title=tab_title, repo=str(repo), branch=branch, base=base, merge_base=mb,
+            autodecide=autodecide, layout=layout,
+        )
     except OSError as e:
         raise LaunchError(f"cannot write the run directory {run_dir}: {e}") from e
     except agy.AgyError as e:       # the profile's --settings file changed since the preflight
@@ -320,8 +368,16 @@ def launch(
 
     prompt_text = render_file(PROMPTS_DIR / "terminal.md", {"FILE": str(run_dir / "orchestrator.md")}).strip() + TERMINAL_EXTRA_ORCH
 
-    def record_orchestrator(tab_id: str, pane_id: str) -> None:
-        status.set("orchestrator", {"name": orch["name"], "profile": orch_profile, "kind": orch["kind"], "tab": tab_id, "pane": pane_id})
+    def record_orchestrator(tab_id: str, pane_id: str, terminal_id: str | None) -> None:
+        status.set("orchestrator", {
+            "name": orch["name"],
+            "profile": orch_profile,
+            "kind": orch["kind"],
+            "tab": tab_id,
+            "pane": pane_id,
+            "tab_label": orch_tab_label,
+            "terminal_id": terminal_id,
+        })
         status.save()
 
     try:
@@ -332,12 +388,12 @@ def launch(
             workspace_id=workspace_id,
             workdir=repo,
             spec=orch,
-            tab_label=f"{kind_spec.tab_prefix}-{run_id}: orch",
+            tab_label=orch_tab_label,
             env=env_all,
             prompt_text=prompt_text,
             role_label="orchestrator",
             log=log,
-            status_record_cb=record_orchestrator,
+            on_tab_created=record_orchestrator,
             timeout_ms=ORCH_PROMPT_TIMEOUT_MS,
         )
     except SessionError as e:
@@ -353,6 +409,8 @@ def launch(
     return {
         "run_id": run_id,
         "run_dir": str(run_dir),
+        "tab_title": tab_title,
+        "tab_label": orch_tab_label,
         "orchestrator": orch["name"],
         "tab": tab_id,
         "pane": pane_id,

@@ -1057,6 +1057,22 @@ class SessionTest(unittest.TestCase):
             ],
         )
 
+    def test_start_single_tab_agent_on_tab_created_receives_terminal_id(self):
+        run_dir = self.root / "on-tab-created"
+        run_dir.mkdir(mode=0o700)
+        status = RunStatus.create(run_dir, run_id="dl0099", repo=str(self.root))
+        herdr = FakeHerdr()
+        spec = {"name": "dl0099-codex", "profile": "codex", "kind": "codex", "args": [], "env_keys": []}
+        created: list[tuple[str, str, str | None]] = []
+        tab_id, pane_id = start_single_tab_agent(
+            herdr=herdr, status=status, run_dir=run_dir, workspace_id="w1", workdir=self.root,
+            spec=spec, tab_label="dl: demo", env={}, prompt_text="Read handoff.md",
+            role_label="delegate", log=lambda _: None,
+            on_tab_created=lambda t, p, tid: created.append((t, p, tid)),
+        )
+        self.assertEqual((tab_id, pane_id), ("w1:t2", "w1:p2"))
+        self.assertEqual(created, [("w1:t2", "w1:p2", "term_fake_2")])
+
 
 if __name__ == "__main__":
     unittest.main()

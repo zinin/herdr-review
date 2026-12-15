@@ -15,7 +15,7 @@ teardown() { teardown_env; }
   json_has "$output" 'all(a["state"]=="working" for a in d["agents"].values())'
   [ "$(grep -c 'tab create' "$FAKE_HERDR_LOG")" -eq 3 ]
   grep -q "agent prompt hr.*-codex Read $RUN/prompts/codex.md and follow it exactly. --wait --until working --timeout 30000" "$FAKE_HERDR_LOG"
-  grep -q 'tab rename w1:t4 rv-.*: codex ⏳' "$FAKE_HERDR_LOG"
+  grep -q 'tab rename w1:t4 rv feat: codex ⏳' "$FAKE_HERDR_LOG"
   grep -q '"tree_hash_before": "' "$RUN/status.json"
 
   run "$HR" run wait
@@ -29,14 +29,14 @@ teardown() { teardown_env; }
     [[ "$output" == *'"pending": []'* ]] && break
   done
   json_has "$output" 'len(d["collected"])==2 and d["pending"]==[] and d["failed"]=={} and d["drift"] is False'
-  grep -q 'tab rename w1:t4 rv-.*: codex ✓' "$FAKE_HERDR_LOG"
+  grep -q 'tab rename w1:t4 rv feat: codex ✓' "$FAKE_HERDR_LOG"
 
   run "$HR" run phase aggregating
   [ "$status" -eq 0 ]
   run "$HR" run start-fixer
   [ "$status" -eq 0 ]
   json_has "$output" 'd["name"].endswith("-fixer") and d["state"]=="idle" and d["tab"]=="w1:t5"'
-  grep -q "tab create --workspace w1 --cwd $REPO --label rv-.*: fixer --env HERDR_REVIEW_RUN=$RUN --env GIT_OPTIONAL_LOCKS=0 --env SECRET_TOKEN=s3cret-value --env HERDR_REVIEW_AGENT=hr.*-fixer --no-focus" "$FAKE_HERDR_LOG"
+  grep -q "tab create --workspace w1 --cwd $REPO --label rv feat: fixer --env HERDR_REVIEW_RUN=$RUN --env GIT_OPTIONAL_LOCKS=0 --env SECRET_TOKEN=s3cret-value --env HERDR_REVIEW_AGENT=hr.*-fixer --no-focus" "$FAKE_HERDR_LOG"
   FIXER="$(agent_name "$RUN" fixer)"
   echo "task" > "$RUN/fix-auto.md"
   run "$HR" run prompt "$FIXER" --file "$RUN/fix-auto.md"
@@ -49,20 +49,20 @@ teardown() { teardown_env; }
   run "$HR" run notify --title "herdr-review: нужен ответ" --body "1/1: x" --sound request
   [ "$status" -eq 0 ]
   json_has "$output" 'd["shown"] is True'
-  grep -q 'tab rename w1:t2 rv-.*: orch ❓' "$FAKE_HERDR_LOG"
+  grep -q 'tab rename w1:t2 rv feat: orch ❓' "$FAKE_HERDR_LOG"
   run "$HR" status
   [[ "$output" == *"ожидает ответа"* ]]
   run "$HR" run phase disputed
   [ "$status" -eq 0 ]
-  grep -q 'tab rename w1:t2 rv-.*: orch$' "$FAKE_HERDR_LOG"
+  grep -q 'tab rename w1:t2 rv feat: orch$' "$FAKE_HERDR_LOG"
 
   echo fixed > "$REPO/a.txt"; git -C "$REPO" commit -q -am "fix during the run"
   HEAD_FULL="$(git -C "$REPO" rev-parse HEAD)"
   run "$HR" run finish --commits abc123,def456
   [ "$status" -eq 0 ]
   json_has "$output" "d['phase']=='finished' and len(d['commits'])==1 and '$HEAD_FULL'.startswith(d['commits'][0]) and d['closed']==[]"
-  grep -q 'notification show herdr-review: готово --body hr.*: отзывов 2, коммитов 1 --sound done' "$FAKE_HERDR_LOG"
-  grep -q 'tab rename w1:t2 rv-.*: orch ✓' "$FAKE_HERDR_LOG"
+  grep -q 'notification show herdr-review: готово --body feat: отзывов 2, коммитов 1 --sound done' "$FAKE_HERDR_LOG"
+  grep -q 'tab rename w1:t2 rv feat: orch ✓' "$FAKE_HERDR_LOG"
 
   run "$HR" status --json
   [ "$status" -eq 0 ]
@@ -199,7 +199,7 @@ EOF
   [ "$status" -eq 0 ]
   grep -q "pane split --pane w1:p2 --direction right --ratio 0.35 --cwd $REPO --env HERDR_REVIEW_RUN=$HERDR_REVIEW_RUN --env GIT_OPTIONAL_LOCKS=0 --env SECRET_TOKEN=s3cret-value --env HERDR_REVIEW_AGENT=hr.*-claude-opus --no-focus" "$FAKE_HERDR_LOG"
   grep -q 'pane split --pane w1:p3 --direction right --ratio 0.5' "$FAKE_HERDR_LOG"
-  grep -q 'pane rename w1:p4 rv-.*: codex ⏳' "$FAKE_HERDR_LOG"
+  grep -q 'pane rename w1:p4 rv feat: codex ⏳' "$FAKE_HERDR_LOG"
   [ "$(grep -c 'tab create' "$FAKE_HERDR_LOG")" -eq 1 ]
   run "$HR" run start-fixer
   [ "$status" -eq 0 ]
@@ -262,7 +262,7 @@ EOF
   run "$HR" run fail "$CODEX" --reason "quota"
   json_has "$output" 'd["state"]=="failed"'
   grep -q 'quota exceeded' "$HERDR_REVIEW_RUN/status.json"
-  grep -q 'tab rename w1:t3 rv-.*: codex ✗' "$FAKE_HERDR_LOG"
+  grep -q 'tab rename w1:t3 rv feat: codex ✗' "$FAKE_HERDR_LOG"
 }
 
 @test "run: missing run directory is an error" {
@@ -287,7 +287,7 @@ EOF
   json_has "$output" 'd["autodecide"] is True and d["was"] is False and d["switched_at"]'
   grep -q '"waiting_for_user": false' "$RUN/status.json"
   grep -q '"autodecide": true' "$RUN/status.json"
-  grep -q 'tab rename w1:t2 rv-.*: orch$' "$FAKE_HERDR_LOG"
+  grep -q 'tab rename w1:t2 rv feat: orch$' "$FAKE_HERDR_LOG"
 
   run "$HR" status --run "$RUN"
   [ "$status" -eq 0 ]
@@ -369,11 +369,11 @@ EOF
   RUN="$(run_dir_of)"; export HERDR_REVIEW_RUN="$RUN"
   [ -f "$RUN/opencode.json" ]
   json_has "$(cat "$RUN/opencode.json")" "d['permission']=={'external_directory': {'$RUN/*': 'allow'}, 'read': {'*.env': 'deny', '*.env.*': 'deny', '*.env.example': 'allow'}, 'question': 'deny'}"
-  [ "$(grep -c 'label rv-.*: orch .*OPENCODE_CONFIG' "$FAKE_HERDR_LOG")" -eq 0 ]   # a claude orchestrator gets nothing of OpenCode's
+  [ "$(grep -c 'label rv feat: orch .*OPENCODE_CONFIG' "$FAKE_HERDR_LOG")" -eq 0 ]   # a claude orchestrator gets nothing of OpenCode's
 
   run "$HR" run start-reviewers
   [ "$status" -eq 0 ]
-  grep -q "tab create --workspace w1 --cwd $REPO --label rv-.*: mimo --env HERDR_REVIEW_RUN=$RUN --env GIT_OPTIONAL_LOCKS=0 --env OPENCODE_CONFIG=$RUN/opencode.json --env OPENCODE_DISABLE_PROJECT_CONFIG=1 --env OPENCODE_CONFIG_CONTENT=.* --env HERDR_REVIEW_AGENT=hr.*-mimo --no-focus" "$FAKE_HERDR_LOG"
+  grep -q "tab create --workspace w1 --cwd $REPO --label rv feat: mimo --env HERDR_REVIEW_RUN=$RUN --env GIT_OPTIONAL_LOCKS=0 --env OPENCODE_CONFIG=$RUN/opencode.json --env OPENCODE_DISABLE_PROJECT_CONFIG=1 --env OPENCODE_CONFIG_CONTENT=.* --env HERDR_REVIEW_AGENT=hr.*-mimo --no-focus" "$FAKE_HERDR_LOG"
   grep -q 'agent start hr.*-mimo --kind opencode --pane w1:p3 --timeout 300000 -- --standalone$' "$FAKE_HERDR_LOG"
 }
 

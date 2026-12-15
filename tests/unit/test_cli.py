@@ -983,6 +983,139 @@ class MultiKindCliTest(unittest.TestCase):
         self.assertEqual(log_path.read_bytes(), log_before)
         self.assertEqual((dl_dir / "status.json").read_bytes(), status_before)
 
+    def test_title_flag_parsed_on_launch_delegate_and_design_review(self):
+        p = build_parser()
+        self.assertEqual(p.parse_args(["launch", "--title", "auth retry"]).title, "auth retry")
+        self.assertIsNone(p.parse_args(["launch"]).title)
+        self.assertEqual(p.parse_args(["design-review", "--design", "d.md", "--title", "spec v2"]).title, "spec v2")
+        self.assertIsNone(p.parse_args(["design-review", "--design", "d.md"]).title)
+        self.assertEqual(
+            p.parse_args(["delegate", "--profile", "codex", "--mode", "subagent", "--plan", "p.md", "--title", "tab-names"]).title,
+            "tab-names",
+        )
+        self.assertIsNone(p.parse_args(["delegate", "--profile", "codex", "--mode", "subagent", "--plan", "p.md"]).title)
+
+        # Verify cmd_launch, cmd_delegate, cmd_design_review forward title and print tab_label / title
+        out = io.StringIO()
+        launch_res = {
+            "run_id": "hr1234", "run_dir": "/r/hr1234", "orchestrator": "hr1234-orch",
+            "tab": "w1:t2", "pane": "w1:p2", "tab_title": "auth retry", "tab_label": "rv auth retry: orch",
+            "reviewers": ["codex"], "skipped": [], "base": "master", "merge_base": "0" * 40,
+            "scope": "commits", "uncommitted": [], "untracked": None, "autodecide": False, "layout": "tabs",
+            "warnings": [], "hints": {"focus": "f", "status": "s"},
+        }
+        with mock.patch.dict(os.environ, self.base_env, clear=False), \
+                mock.patch("herdr_review.cli.launch", return_value=launch_res) as mock_launch, \
+                redirect_stdout(out):
+            self.assertEqual(main(["launch", "--title", "auth retry"]), 0)
+        self.assertEqual(mock_launch.call_args.args[0].title, "auth retry")
+        self.assertIn("вкладка w1:t2 «rv auth retry: orch»", out.getvalue())
+
+        out = io.StringIO()
+        dl_res = {
+            "run_id": "dl1234", "run_dir": "/r/dl1234", "handoff_prompt": "/r/dl1234/handoff.md",
+            "workdir": "/w", "is_git": True, "branch": "feat", "head": "abc", "agent": "dl1234-codex",
+            "profile": "codex", "kind": "codex", "mode": "subagent", "skill": "superpowers:subagent-driven-development",
+            "phase": "delegated", "tab": "w1:t2", "pane": "w1:p2", "tab_title": "tab-names", "tab_label": "dl: tab-names",
+            "docs": {}, "warnings": [], "hints": {"focus": "f", "status": "s", "close": "c"},
+        }
+        with mock.patch.dict(os.environ, self.base_env, clear=False), \
+                mock.patch("herdr_review.cli.launch_delegate", return_value=dl_res) as mock_dl, \
+                redirect_stdout(out):
+            self.assertEqual(main(["delegate", "--profile", "codex", "--mode", "subagent", "--plan", "p.md", "--title", "tab-names"]), 0)
+        self.assertEqual(mock_dl.call_args.args[0].title, "tab-names")
+        self.assertIn("вкладка w1:t2 «dl: tab-names»", out.getvalue())
+
+        out = io.StringIO()
+        dr_res = {
+            "run_id": "dr1234", "run_dir": "/r/dr1234", "caller_prompt": "/r/dr1234/caller.md",
+            "workdir": "/w", "is_git": True, "branch": "feat", "reviewers": ["codex"], "skipped": [],
+            "docs": {}, "autodecide": False, "layout": "tabs", "tab_title": "spec v2", "warnings": [],
+            "hints": {"start": "st", "status": "s"},
+        }
+        with mock.patch.dict(os.environ, self.base_env, clear=False), \
+                mock.patch("herdr_review.cli.prepare_design_review", return_value=dr_res) as mock_dr, \
+                redirect_stdout(out):
+            self.assertEqual(main(["design-review", "--design", "d.md", "--title", "spec v2"]), 0)
+        self.assertEqual(mock_dr.call_args.args[0].title, "spec v2")
+
+    def test_status_overlays_live_state_on_finished_unclosed_delegate(self):
+        repo = self._make_git_repo("fin-live")
+        slug = project_slug(repo)
+        dl_dir = self._make_run(
+            slug,
+            "20261215-100001-dl0001",
+            run_kind="delegate",
+            repo=repo,
+            phase="finished",
+            symlink_name="latest-delegate",
+            extra_run={
+                "is_git": True, "branch": "feat", "mode": "subagent", "tab_title": "tab-names",
+                "worker": {"name": "dl0001-codex", "profile": "codex", "kind": "codex"},
+            },
+            extra_status={"is_git": True, "branch": "feat", "mode": "subagent", "tab_title": "tab-names"},
+        )
+        st = RunStatus.load(dl_dir)
+        st.add_agent("dl0001-codex", role="delegate", profile="codex", kind="codex", state="done", tab="w1:t2", pane="w1:p2")
+
+        # phase == "finished", closed_at is None -> live overlay runs and reports live "working"
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.base_env, clear=False), \
+                mock.patch("herdr_review.cli.Path.cwd", return_value=repo), \
+                mock.patch("herdr_review.cli.DelegateWorkflow") as mock_wf, \
+                redirect_stdout(out):
+            mock_wf.return_value.live_agent_view.return_value = {"state": "working", "reason": None, "background": None}
+            self.assertEqual(main(["status", "--kind", "delegate", "--json"]), 0)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["agents"]["dl0001-codex"]["state"], "working")
+        self.assertIsNone(payload["agents"]["dl0001-codex"]["since_sec"])
+        mock_wf.assert_called_once()
+
+        # Also check text output shows `title: tab-names`
+        out_txt = io.StringIO()
+        with mock.patch.dict(os.environ, self.base_env, clear=False), \
+                mock.patch("herdr_review.cli.Path.cwd", return_value=repo), \
+                mock.patch("herdr_review.cli.DelegateWorkflow") as mock_wf, \
+                redirect_stdout(out_txt):
+            mock_wf.return_value.live_agent_view.return_value = {"state": "working", "reason": None, "background": None}
+            self.assertEqual(main(["status", "--kind", "delegate"]), 0)
+        self.assertIn("title: tab-names", out_txt.getvalue())
+
+        # Once closed_at is set -> no live overlay is performed
+        st = RunStatus.load(dl_dir)
+        st.set("closed_at", "2026-12-15T10:15:00+00:00")
+        st.save()
+        out2 = io.StringIO()
+        with mock.patch.dict(os.environ, self.base_env, clear=False), \
+                mock.patch("herdr_review.cli.Path.cwd", return_value=repo), \
+                mock.patch("herdr_review.cli.DelegateWorkflow") as mock_wf2, \
+                redirect_stdout(out2):
+            self.assertEqual(main(["status", "--kind", "delegate", "--json"]), 0)
+        mock_wf2.assert_not_called()
+        payload2 = json.loads(out2.getvalue())
+        self.assertEqual(payload2["agents"]["dl0001-codex"]["state"], "done")
+        self.assertIsInstance(payload2["agents"]["dl0001-codex"]["since_sec"], int)
+
+    def test_queue_line_shows_tab_title_when_present(self):
+        from herdr_review.cli import queue_line
+        base = {"held": True, "pid": 42, "agent": "hr1234-codex", "run_id": "hr1234", "command": "pytest", "since_sec": 12}
+        self.assertEqual(
+            queue_line({**base, "tab_title": "tab-names"}),
+            "очередь сборок: занята — hr1234-codex (прогон hr1234 · tab-names): pytest, 12 с",
+        )
+        self.assertEqual(
+            queue_line(base),
+            "очередь сборок: занята — hr1234-codex (прогон hr1234): pytest, 12 с",
+        )
+        self.assertEqual(
+            queue_line({**base, "tab_title": None}),
+            "очередь сборок: занята — hr1234-codex (прогон hr1234): pytest, 12 с",
+        )
+        self.assertEqual(
+            queue_line({**base, "tab_title": "   "}),
+            "очередь сборок: занята — hr1234-codex (прогон hr1234): pytest, 12 с",
+        )
+
 
 class ReportCliTest(unittest.TestCase):
     def setUp(self):
