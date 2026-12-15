@@ -13,22 +13,34 @@ from herdr_review.gitutil import GitError
 from herdr_review.kinds import OPENCODE_CONFIG_NAME, opencode_config
 from herdr_review.launch import LaunchOptions, launch
 from herdr_review.session import (
+    KNOWN_TAB_SUFFIXES,
+    MULTI_TAB_TITLE_MAX,
     RUN_KINDS,
+    SINGLE_TAB_TITLE_MAX,
     RunKindSpec,
     SessionError,
     atomic_symlink,
     basename_slug,
     check_herdr_env,
+    collect_active_tab_labels,
     collect_secrets,
+    derive_tab_title,
+    disambiguate_tab_title,
+    format_tab_label,
     make_logger,
+    matches_herdr_session,
     new_run_id,
     profile_spec,
     project_slug,
     resolve_workspace,
+    sanitize_tab_title,
     spec_for,
     stage_doc,
     stage_text,
     start_single_tab_agent,
+    strip_tab_suffix,
+    title_max_len,
+    unfinished_run_entries,
     unfinished_runs,
     update_latest_link,
     validate_agy_profiles,
@@ -663,6 +675,337 @@ class SessionTest(unittest.TestCase):
         run_json = json.loads((Path(res["run_dir"]) / "run.json").read_text(encoding="utf-8"))
         self.assertEqual(run_json["run_kind"], "review")
         self.assertIs(run_json["is_git"], True)
+
+    def test_sanitize_tab_title_rules(self):
+        self.assertEqual(SINGLE_TAB_TITLE_MAX, 24)
+        self.assertEqual(MULTI_TAB_TITLE_MAX, 18)
+        self.assertEqual(KNOWN_TAB_SUFFIXES, ("", " ⏳", " ✓", " ✗", " ❓"))
+
+        for bad in (None, "", "   ", "------", ":::...", "⏳✓✗❓\ufe0f", "\x00\x07\n\r\t\x7f"):
+            with self.subTest(bad=bad):
+                self.assertIsNone(sanitize_tab_title(bad, max_len=24))
+        self.assertIsNone(sanitize_tab_title("valid", max_len=0))
+
+        self.assertEqual(sanitize_tab_title("feat: auth\tretry\nnow\x1b", max_len=24), "feat auth retry now")
+        self.assertEqual(sanitize_tab_title("tab-names ⏳ ✓\ufe0f ✗ ❓", max_len=24), "tab-names")
+        self.assertEqual(sanitize_tab_title("  a:b   c  ", max_len=24), "a b c")
+        self.assertEqual(sanitize_tab_title("имена вкладок", max_len=24), "имена вкладок")
+
+        # Word/hyphen boundary trim when >= 60% of max_len is preserved.
+        self.assertEqual(sanitize_tab_title("tab-names-and-universal-done", max_len=18), "tab-names-and")
+        self.assertEqual(sanitize_tab_title("one-two-three-four-five", max_len=18), "one-two-three-four")
+        self.assertEqual(sanitize_tab_title("hello world, something extra", max_len=18), "hello world")
+        self.assertEqual(sanitize_tab_title("имена вкладок для делегирования", max_len=18), "имена вкладок для")
+
+        # Boundary < 60% falls back to hard-cut without trailing punctuation/hyphens.
+        self.assertEqual(sanitize_tab_title("x-superlongunbrokenidentifier", max_len=18), "x-superlongunbroke")
+        self.assertEqual(sanitize_tab_title("a-bcdefghijklmnop,rest", max_len=18), "a-bcdefghijklmnop")
+        self.assertIsNone(sanitize_tab_title("------------------extra", max_len=18))
+
+    def test_derive_tab_title_fallback_orders_and_filters(self):
+        self.assertEqual(title_max_len("delegate"), 24)
+        self.assertEqual(title_max_len("delegate", multi_model=False), 24)
+        self.assertEqual(title_max_len("design-review", multi_model=False), 24)
+        self.assertEqual(title_max_len("design-review", multi_model=True), 18)
+        self.assertEqual(title_max_len("review", multi_model=True), 18)
+        self.assertEqual(title_max_len("review", multi_model=False), 18)
+
+        # delegate: explicit -> plan stem -> design stem -> branch -> workdir name -> run_id
+        self.assertEqual(
+            derive_tab_title("delegate", explicit_title="auth: retry", plan_path="2026-12-15-tab-names-plan.md",
+                             workdir=Path("/opt/app"), run_id="dl0001", multi_model=False),
+            "auth retry",
+        )
+        self.assertEqual(
+            derive_tab_title("delegate", plan_path="docs/2026-12-15-tab-names-plan.md",
+                             workdir=Path("/opt/app"), run_id="dl0001", multi_model=False),
+            "tab-names",
+        )
+        self.assertEqual(
+            derive_tab_title("delegate", plan_path="2026-12-15-auth-retry-implementation-plan.md",
+                             workdir=Path("/opt/app"), run_id="dl0001", multi_model=False),
+            "auth-retry",
+        )
+        # Skips generic plan.md and herdr-review-draft-*, falls back to design stem.
+        self.assertEqual(
+            derive_tab_title("delegate", plan_path="plan.md", design_path="20261215-oauth-flow-design.md",
+                             workdir=Path("/opt/app"), run_id="dl0001", multi_model=False),
+            "oauth-flow",
+        )
+        self.assertEqual(
+            derive_tab_title("delegate", plan_path="herdr-review-draft-abc123.md",
+                             design_path="design.md", branch="feat/login-retry",
+                             workdir=Path("/opt/app"), run_id="dl0001", multi_model=False),
+            "login-retry",
+        )
+        self.assertEqual(
+            derive_tab_title("delegate", branch="fix/api/timeout",
+                             workdir=Path("/opt/app"), run_id="dl0001", multi_model=False),
+            "api-timeout",
+        )
+        # Skips generic branches and preserves Cyrillic workdir name instead of "------".
+        for generic_branch in ("master", "main", "develop", "dev", "HEAD"):
+            with self.subTest(branch=generic_branch):
+                self.assertEqual(
+                    derive_tab_title("delegate", branch=generic_branch,
+                                     workdir=Path("/opt/проект-ебп"), run_id="dl0001", multi_model=False),
+                    "проект-ебп",
+                )
+        # Falls back to run_id when workdir name has no alphanumeric chars.
+        self.assertEqual(
+            derive_tab_title("delegate", branch="main", workdir=Path("/opt/---"), run_id="dl0001", multi_model=False),
+            "dl0001",
+        )
+
+        # design-review: skips herdr-review-draft-* and uses 24 vs 18 length cap.
+        self.assertEqual(
+            derive_tab_title("design-review", draft_path="/tmp/herdr-review-draft-1234.md",
+                             branch="master", workdir=Path("/opt/my-service"), run_id="dr0001", multi_model=False),
+            "my-service",
+        )
+        self.assertEqual(
+            derive_tab_title("design-review", design_path="2026-12-15-semantic-tab-names-check-design.md",
+                             workdir=Path("/opt/app"), run_id="dr0001", multi_model=False),
+            "semantic-tab-names-check",
+        )
+        self.assertEqual(
+            derive_tab_title("design-review", design_path="2026-12-15-semantic-tab-names-check-design.md",
+                             workdir=Path("/opt/app"), run_id="dr0001", multi_model=True),
+            "semantic-tab-names",
+        )
+
+        # review: branch -> file-backed plan stem (ignores free text) -> description -> workdir -> run_id
+        plan_file = self.root / "2026-12-15-queue-titles-plan.md"
+        plan_file.write_text("# Plan\n", encoding="utf-8")
+        self.assertEqual(
+            derive_tab_title("review", branch="feat/x", plan_path=plan_file,
+                             description="Add queue titles", workdir=self.root, run_id="hr0001"),
+            "x",
+        )
+        self.assertEqual(
+            derive_tab_title("review", branch="master", plan_path=plan_file,
+                             description="Add queue titles", workdir=self.root, run_id="hr0001"),
+            "queue-titles",
+        )
+        # Free-text --plan is ignored, falling through to description.
+        self.assertEqual(
+            derive_tab_title("review", branch="master", plan_path="refactor auth and retry logic",
+                             description="Fix OAuth token refresh on 401", workdir=self.root, run_id="hr0001"),
+            "Fix OAuth token",
+        )
+        # "(not provided)" description is ignored, falling through to workdir name.
+        app_dir = self.root / "herdr-review"
+        app_dir.mkdir()
+        self.assertEqual(
+            derive_tab_title("review", branch="main", plan_path="not a file path",
+                             description="(not provided)", workdir=app_dir, run_id="hr0001"),
+            "herdr-review",
+        )
+        dashes_dir = self.root / "------"
+        dashes_dir.mkdir()
+        self.assertEqual(
+            derive_tab_title("review", branch="HEAD", description="(not provided)", workdir=dashes_dir, run_id="hr0001"),
+            "hr0001",
+        )
+
+    def test_format_tab_label_all_kinds_and_legacy(self):
+        self.assertEqual(
+            format_tab_label("delegate", "tab-names", run_id="dl0001", tab_prefix="dl", role="delegate",
+                             profile="codex", multi_model=False),
+            "dl: tab-names",
+        )
+        self.assertEqual(
+            format_tab_label("design-review", "tab-names", run_id="dr0001", tab_prefix="dr", role="reviewer",
+                             profile="codex", multi_model=False),
+            "dr: tab-names",
+        )
+        self.assertEqual(
+            format_tab_label("design-review", "tab-names", run_id="dr0001", tab_prefix="dr", role="reviewer",
+                             profile="codex", multi_model=True),
+            "dr tab-names: codex",
+        )
+        self.assertEqual(
+            format_tab_label("review", "tab-names", run_id="hr0001", tab_prefix="rv", role="orchestrator"),
+            "rv tab-names: orch",
+        )
+        self.assertEqual(
+            format_tab_label("review", "tab-names", run_id="hr0001", tab_prefix="rv", role="reviewer", profile="codex"),
+            "rv tab-names: codex",
+        )
+        self.assertEqual(
+            format_tab_label("review", "tab-names", run_id="hr0001", tab_prefix="rv", role="fixer"),
+            "rv tab-names: fixer",
+        )
+        # Legacy runs (tab_title=None)
+        self.assertEqual(
+            format_tab_label("delegate", None, run_id="dl0001", tab_prefix="dl", role="delegate",
+                             profile="codex", multi_model=False),
+            "dl-dl0001: codex",
+        )
+        self.assertEqual(
+            format_tab_label("review", None, run_id="hr0001", tab_prefix="rv", role="orchestrator"),
+            "rv-hr0001: orch",
+        )
+        self.assertEqual(
+            format_tab_label("review", None, run_id="hr0001", tab_prefix="rv", role="fixer"),
+            "rv-hr0001: fixer",
+        )
+        self.assertEqual(
+            format_tab_label("design-review", None, run_id="dr0001", tab_prefix="dr", role="reviewer",
+                             profile="codex", multi_model=False),
+            "dr-dr0001: codex",
+        )
+
+    def test_collision_disambiguation_with_suffixed_tabs_and_unclosed_runs(self):
+        # strip_tab_suffix strips all known suffixes and preserves plain labels.
+        for suffix in KNOWN_TAB_SUFFIXES:
+            self.assertEqual(strip_tab_suffix(f"dl: msk1-backup{suffix}"), "dl: msk1-backup")
+
+        # matches_herdr_session semantics.
+        self.assertFalse(matches_herdr_session(None, {"HERDR_SESSION": "s1"}))
+        self.assertFalse(matches_herdr_session({}, {"HERDR_SESSION": "s1"}))
+        self.assertTrue(matches_herdr_session({"herdr_session": "s1"}, {"HERDR_SESSION": "s1"}))
+        self.assertFalse(matches_herdr_session({"herdr_session": "s1"}, {"HERDR_SESSION": "s2"}))
+        self.assertTrue(matches_herdr_session(
+            {"herdr_socket_path": "/tmp/a.sock", "herdr_session": "s1"},
+            {"HERDR_SOCKET_PATH": "/tmp/a.sock", "HERDR_SESSION": "s1"},
+        ))
+        self.assertFalse(matches_herdr_session(
+            {"herdr_socket_path": "/tmp/a.sock", "herdr_session": "s1"},
+            {"HERDR_SOCKET_PATH": "/tmp/a.sock", "HERDR_SESSION": "s2"},
+        ))
+
+        runs_dir = self.root / "runs"
+        herdr = FakeHerdr()
+        herdr.tab_labels["w1:t2"] = "dl: msk1-backup ❓"
+        environ = {"HERDR_SESSION": "sess-1"}
+
+        active = collect_active_tab_labels(herdr, runs_dir, environ)
+        self.assertIn("dl: msk1-backup", active)
+
+        # No collision -> unchanged.
+        self.assertEqual(
+            disambiguate_tab_title(
+                "delegate", "other-task", active_labels=active, workdir=Path("/opt/repo-b"),
+                run_id="dl0002", tab_prefix="dl", roles_profiles=[("delegate", "codex")], multi_model=False,
+            ),
+            "other-task",
+        )
+
+        # First collision in another repo -> "<title>/<repo>".
+        first = disambiguate_tab_title(
+            "delegate", "msk1-backup", active_labels=active, workdir=Path("/opt/repo-b"),
+            run_id="dl0002", tab_prefix="dl", roles_profiles=[("delegate", "codex")], multi_model=False,
+        )
+        self.assertEqual(first, "msk1-backup/repo-b")
+        self.assertLessEqual(len(first), SINGLE_TAB_TITLE_MAX)
+
+        # When "<title>/<repo>" is also active (same repo second run) -> "#2", then "#3", each <= max_len.
+        active.add("dl: msk1-backup/repo-b")
+        second = disambiguate_tab_title(
+            "delegate", "msk1-backup", active_labels=active, workdir=Path("/opt/repo-b"),
+            run_id="dl0003", tab_prefix="dl", roles_profiles=[("delegate", "codex")], multi_model=False,
+        )
+        self.assertEqual(second, "msk1-backup #2")
+        self.assertLessEqual(len(second), SINGLE_TAB_TITLE_MAX)
+
+        active.add("dl: msk1-backup #2")
+        third = disambiguate_tab_title(
+            "delegate", "msk1-backup", active_labels=active, workdir=Path("/opt/repo-b"),
+            run_id="dl0004", tab_prefix="dl", roles_profiles=[("delegate", "codex")], multi_model=False,
+        )
+        self.assertEqual(third, "msk1-backup #3")
+        self.assertLessEqual(len(third), SINGLE_TAB_TITLE_MAX)
+
+        # Long title + long repo stays strictly <= MULTI_TAB_TITLE_MAX (18) for both /<repo> and #N.
+        long_active = {"rv very-long-title-18: codex"}
+        long_repo_title = disambiguate_tab_title(
+            "review", "very-long-title-18", active_labels=long_active,
+            workdir=Path("/opt/extremely-long-repository-name"), run_id="hr0002", tab_prefix="rv",
+            roles_profiles=[("orchestrator", None), ("reviewer", "codex"), ("fixer", None)], multi_model=True,
+        )
+        self.assertIn("/", long_repo_title)
+        self.assertLessEqual(len(long_repo_title), MULTI_TAB_TITLE_MAX)
+
+        long_active.add(f"rv {long_repo_title}: codex")
+        long_num_title = disambiguate_tab_title(
+            "review", "very-long-title-18", active_labels=long_active,
+            workdir=Path("/opt/extremely-long-repository-name"), run_id="hr0003", tab_prefix="rv",
+            roles_profiles=[("orchestrator", None), ("reviewer", "codex"), ("fixer", None)], multi_model=True,
+        )
+        self.assertTrue(long_num_title.endswith(" #2"), long_num_title)
+        self.assertLessEqual(len(long_num_title), MULTI_TAB_TITLE_MAX)
+
+        # Unclosed run on disk in same session contributes tab_label even when tab_list fails;
+        # closed runs and different-session runs are ignored.
+        def write_run(proj: str, name: str, run_json: dict, status_json: dict) -> None:
+            d = runs_dir / proj / name
+            d.mkdir(parents=True)
+            (d / "run.json").write_text(json.dumps(run_json), encoding="utf-8")
+            (d / "status.json").write_text(json.dumps(status_json), encoding="utf-8")
+
+        write_run(
+            "repo-a-111111", "20261216-000001-dl0001",
+            {"run_kind": "delegate", "run_id": "dl0001", "herdr_session": "sess-1"},
+            {"closed_at": None, "agents": {"dl0001-codex": {"tab_label": "dl: disk-open"}}},
+        )
+        write_run(
+            "repo-a-111111", "20261216-000002-hr0001",
+            {"run_kind": "review", "run_id": "hr0001", "herdr_session": "sess-1"},
+            {"closed_at": None, "orchestrator": {"tab_label": "rv disk-rv: orch"}, "agents": {}},
+        )
+        write_run(
+            "repo-a-111111", "20261216-000003-dr0001",
+            {"run_kind": "design-review", "run_id": "dr0001", "tab_title": "prep-dr",
+             "herdr_session": "sess-1", "reviewers": [{"profile": "codex"}]},
+            {"closed_at": None, "agents": {}},
+        )
+        write_run(
+            "repo-a-111111", "20261216-000004-dl0002",
+            {"run_kind": "delegate", "run_id": "dl0002", "herdr_session": "sess-1"},
+            {"closed_at": "2026-12-16T01:00:00+00:00", "agents": {"dl0002-codex": {"tab_label": "dl: already-closed"}}},
+        )
+        write_run(
+            "repo-b-222222", "20261216-000005-dl0003",
+            {"run_kind": "delegate", "run_id": "dl0003", "herdr_session": "other-session"},
+            {"closed_at": None, "agents": {"dl0003-codex": {"tab_label": "dl: foreign-session"}}},
+        )
+
+        failing_herdr = FakeHerdr()
+        failing_herdr.tab_list_error = ("herdr_failed", "connection refused")
+        disk_labels = collect_active_tab_labels(failing_herdr, runs_dir, environ)
+        self.assertIn("dl: disk-open", disk_labels)
+        self.assertIn("rv disk-rv: orch", disk_labels)
+        self.assertIn("dr: prep-dr", disk_labels)
+        self.assertNotIn("dl: already-closed", disk_labels)
+        self.assertNotIn("dl: foreign-session", disk_labels)
+
+    def test_unfinished_runs_includes_tab_title_when_present(self):
+        project_dir = self.root / "runs" / "proj-titles"
+        dl = project_dir / "20261216-000000-dl0001"
+        dl.mkdir(parents=True)
+        (dl / "run.json").write_text(json.dumps({"run_kind": "delegate", "tab_title": "auth-retry"}), encoding="utf-8")
+        (dl / "status.json").write_text(json.dumps({"phase": "delegated", "agents": {}}), encoding="utf-8")
+
+        legacy = project_dir / "20261216-000001-hr0001"
+        legacy.mkdir(parents=True)
+        (legacy / "run.json").write_text(json.dumps({"run_kind": "review"}), encoding="utf-8")
+        (legacy / "status.json").write_text(json.dumps({"phase": "reviewing", "agents": {}}), encoding="utf-8")
+
+        self.assertEqual(
+            unfinished_run_entries(project_dir),
+            [
+                ("delegate", "20261216-000000-dl0001", "delegated"),
+                ("review", "20261216-000001-hr0001", "reviewing"),
+            ],
+        )
+        self.assertEqual(
+            unfinished_runs(project_dir),
+            [
+                "a delegation is still running: 20261216-000000-dl0001 [auth-retry] (delegated)",
+                "another code review is not finished: 20261216-000001-hr0001 (reviewing)",
+            ],
+        )
 
 
 if __name__ == "__main__":

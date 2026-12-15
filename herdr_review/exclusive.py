@@ -61,6 +61,7 @@ class Where:
     runs_dir: Path
     run_dir: Path | None = None
     run_id: str | None = None
+    tab_title: str | None = None
 
 
 def _run_json(run_dir: Path) -> dict:
@@ -86,8 +87,15 @@ def locate(environ: Mapping[str, str], cwd: Path) -> Where:
         run_dir = Path(run).expanduser()
         if not (run_dir / "run.json").is_file():
             raise ExclusiveError(f"{RUN_ENV}={run} names no run directory: it has no run.json")
-        run_id = _run_json(run_dir).get("run_id")
-        return Where(runs_dir_of(run_dir), run_dir, run_id if isinstance(run_id, str) and run_id else None)
+        data = _run_json(run_dir)
+        run_id = data.get("run_id")
+        tab_title = data.get("tab_title")
+        return Where(
+            runs_dir_of(run_dir),
+            run_dir,
+            run_id if isinstance(run_id, str) and run_id else None,
+            tab_title if isinstance(tab_title, str) and tab_title else None,
+        )
     try:
         cfg = load_config(environ=environ)
     except ConfigError as e:
@@ -215,8 +223,11 @@ def live_wrappers(run_dir: Path) -> list[dict]:
 def holder_state(holder: dict | None) -> dict:
     """The queue as held by <holder>, the holder file's content; None: there is no readable holder file."""
     h = holder or {}
+    tab_title = h.get("tab_title")
     return {
-        "held": True, "agent": h.get("agent"), "run_id": h.get("run_id"), "pid": h.get("pid"),
+        "held": True, "agent": h.get("agent"), "run_id": h.get("run_id"),
+        "tab_title": tab_title if isinstance(tab_title, str) and tab_title else None,
+        "pid": h.get("pid"),
         "command": h.get("command"), "since_sec": since_sec(h.get("started_at")),
     }
 
@@ -689,7 +700,7 @@ def run(command: list[str], *, wait_sec: float = DEFAULT_WAIT_SEC, timeout_sec: 
         pid = os.getpid()
         try:
             write_holder(where.runs_dir, {
-                "pid": pid, "agent": agent, "run_id": where.run_id,
+                "pid": pid, "agent": agent, "run_id": where.run_id, "tab_title": where.tab_title,
                 "run_dir": None if where.run_dir is None else str(where.run_dir), "command": shown,
                 "cwd": os.getcwd(), "started_at": now_iso(),
             })
