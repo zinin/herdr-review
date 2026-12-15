@@ -110,8 +110,40 @@ class SkillAgyContractTest(unittest.TestCase):
     def _read(self, skill: str) -> str:
         return (PACKAGE_ROOT / "skills" / skill / "SKILL.md").read_text(encoding="utf-8")
 
+    def _read_done_ref(self, name: str) -> str:
+        path = PACKAGE_ROOT / "skills" / "done" / "references" / name
+        self.assertTrue(path.is_file(), f"missing done reference file: {path}")
+        text = path.read_text(encoding="utf-8")
+        self.assertTrue(text.strip(), f"empty done reference file: {path}")
+        return text
+
     def _bash_blocks(self, text: str) -> list[str]:
         return re.findall(r"```bash\n(.*?)```", text, re.S)
+
+    def _assert_done_bash_hygiene(self, label: str, text: str) -> None:
+        self.assertNotIn("$HR", text, f"{label}: must not use $HR")
+        self.assertNotIn('"<runner>"', text, f"{label}: must not quote <runner>")
+        self.assertNotIn("herdr agent read", text, f"{label}: must not scrape herdr scrollback")
+        self.assertNotIn("herdr pane read", text, f"{label}: must not scrape herdr pane")
+        self.assertNotIn("--run <run_dir>", text, f"{label}: always quote <run_dir>")
+        blocks = self._bash_blocks(text)
+        self.assertTrue(blocks, f"{label}: expected fenced bash blocks")
+        for block in blocks:
+            self.assertNotIn("$(", block, f"{label}: bash block must not use command substitution")
+            self.assertNotIn("`", block, f"{label}: bash block must not use backticks")
+            self.assertNotIn("$HR", block, f"{label}: bash block must not use $HR")
+            self.assertNotIn('"<runner>"', block, f"{label}: bash block must not quote <runner>")
+            self.assertNotIn("--force", block, f"{label}: bash block must not pass --force")
+            self.assertNotRegex(block, r"(?m)^\s*herdr\b", f"{label}: must not invoke herdr directly")
+            for line in block.splitlines():
+                stripped = line.strip().removeprefix("<runner> exclusive -- ")
+                if stripped.startswith("git "):
+                    self.assertTrue(
+                        stripped.startswith('git -C "<repo>" '),
+                        f'{label}: git command must pass -C "<repo>": {stripped}',
+                    )
+            bare = re.sub(r"<[\w.]+>", "", block)
+            self.assertNotRegex(bare, r"[<>]", f"{label}: bash block must not use shell redirections")
 
     def _section(self, text: str, heading: str) -> str:
         m = re.search(rf"(?ms)^{re.escape(heading)}\n(.*?)(?=^## |\Z)", text)
@@ -225,6 +257,8 @@ class SkillAgyContractTest(unittest.TestCase):
 
     def test_done_skill_contract(self):
         text = self._read("done")
+        review_ref = self._read_done_ref("review.md")
+        delegate_ref = self._read_done_ref("delegate.md")
         m = re.match(r"^---\n(.*?)\n---\n(.*)", text, re.S)
         self.assertIsNotNone(m, "done: missing YAML frontmatter")
         meta = yaml.safe_load(m.group(1))
@@ -233,97 +267,93 @@ class SkillAgyContractTest(unittest.TestCase):
         description = meta.get("description") or ""
         self.assertTrue(isinstance(description, str) and description.strip())
         self.assertLess(len(m.group(2).encode("utf-8")), AGY_SKILL_MAX_BYTES)
-        # Frontmatter distinguishes tab-only closing (herdr-review close / review skill) from /herdr-review:done.
+        # Frontmatter covers both review and delegate and distinguishes tab-only close from /herdr-review:done.
         self.assertIn("/herdr-review:done", description)
         self.assertIn("herdr-review close", description)
+        self.assertRegex(description, r"(?i)code\s+review")
+        self.assertRegex(description, r"(?i)delegat")
+        self.assertIn("«ревью закончилось»", description)
+        self.assertIn("«делегирование закончилось»", description)
         self.assertRegex(description, r"(?i)review\s+skill")
+        self.assertRegex(description, r"(?i)delegate\s+skill")
         self.assertRegex(description, r"(?i)only\s+close|without\s+audit")
         self.assertIn("HERDR_ENV=1", description)
-        # Host & sandbox conventions.
+        # Host & sandbox conventions in SKILL.md.
         self.assertIn("BypassSandbox", text)
         self.assertIn("Available skills", text)
         self.assertIn("realpath", text)
         self.assertRegex(text, r"(?i)symlink")
-        self.assertNotIn("$HR", text)
-        self.assertNotIn('"<runner>"', text)
-        # CLI report & close calls.
-        self.assertIn("<runner> report --kind review --json", text)
-        self.assertIn('<runner> report --run "<run_dir>"', text)
-        self.assertIn("--artifact issues", text)
-        self.assertIn("--artifact decisions", text)
-        self.assertIn("--artifact fix-reports", text)
-        self.assertIn("--artifact fix-tasks", text)
-        self.assertIn("--artifact plan", text)
-        self.assertIn("--review", text)
-        self.assertIn('<runner> close --run "<run_dir>" --json', text)
-        # No direct herdr scrollback dependency.
-        self.assertNotIn("herdr agent read", text)
-        self.assertNotIn("herdr pane read", text)
-        # Phase & close safety guards.
-        self.assertIn("finished", text)
-        self.assertIn("aborted", text)
-        self.assertRegex(text, r"(?i)starting.*reviewing.*aggregating.*fixing.*disputed.*do\s+not\s+call\s+`?close`?")
-        self.assertRegex(text, r'(?i)aborted.*do\s+not\s+call\s+`?close`?.*<runner> close --run "<run_dir>"')
-        self.assertNotIn("--run <run_dir>", text)
-        self.assertRegex(text, r"(?i)closed_at.*skip\s+`?close`?")
-        self.assertRegex(text, r"(?i)no-close.*keep-open.*skip\s+`?close`?")
-        self.assertRegex(text, r"(?i)never\s+pass\s+`?--force`?|never\s+use\s+`?--force`?")
+        self.assertIn("<skill_dir>", text)
+        # Universal dispatcher, ambiguity handling, trigger & session priority, design-review rejection, reference dispatch.
+        self.assertIn("<runner> report --kind any --json", text)
+        self.assertIn('"ambiguous": true', text)
+        self.assertIn("«ревью закончилось»", text)
+        self.assertIn("«делегирование закончилось»", text)
+        self.assertRegex(text, r"(?is)session.*launched.*run_dir|launched.*run_dir.*cross-repo")
+        self.assertRegex(text, r'(?is)run_kind\s*==\s*"design-review".*<runner> close --run "<run_dir>"')
+        self.assertIn("references/review.md", text)
+        self.assertIn("references/delegate.md", text)
+        self.assertRegex(text, r"(?is)cannot\s+be\s+read.*do\s+not\s+call\s+`?close`?")
+        # Bash-block & scrollback hygiene across SKILL.md and both reference protocols.
+        self._assert_done_bash_hygiene("skills/done/SKILL.md", text)
+        self._assert_done_bash_hygiene("skills/done/references/review.md", review_ref)
+        self._assert_done_bash_hygiene("skills/done/references/delegate.md", delegate_ref)
+
+        # Code-review reference preserves every review safety & audit rule.
+        self.assertIn('<runner> report --run "<run_dir>"', review_ref)
+        self.assertIn("--artifact issues", review_ref)
+        self.assertIn("--artifact decisions", review_ref)
+        self.assertIn("--artifact fix-reports", review_ref)
+        self.assertIn("--artifact fix-tasks", review_ref)
+        self.assertIn("--artifact plan", review_ref)
+        self.assertIn("--review", review_ref)
+        self.assertIn('<runner> close --run "<run_dir>" --json', review_ref)
+        self.assertIn("finished", review_ref)
+        self.assertIn("aborted", review_ref)
+        self.assertRegex(review_ref, r"(?i)starting.*reviewing.*aggregating.*fixing.*disputed.*do\s+not\s+call\s+`?close`?")
+        self.assertRegex(review_ref, r'(?i)aborted.*do\s+not\s+call\s+`?close`?.*<runner> close --run "<run_dir>"')
+        self.assertRegex(review_ref, r"(?i)closed_at.*skip\s+`?close`?")
+        self.assertRegex(review_ref, r"(?i)no-close.*keep-open.*skip\s+`?close`?")
+        self.assertRegex(review_ref, r"(?i)caller_is_run_tab.*skip\s+`?close`?")
+        self.assertIn("orchestrator.tab_label", review_ref)
+        self.assertRegex(review_ref, r"(?i)never\s+pass\s+`?--force`?|never\s+use\s+`?--force`?")
         # Post-run-finish notification race handling.
-        self.assertIn("finished_at", text)
-        self.assertIn("artifacts.report", text)
-        self.assertRegex(text, r"(?i)re-?check.*once|once.*re-?check")
+        self.assertIn("finished_at", review_ref)
+        self.assertIn("artifacts.report", review_ref)
+        self.assertRegex(review_ref, r"(?i)re-?check.*once|once.*re-?check")
         # Git audit discipline, scope/attribution safeguards, lost-context fallback, and read-only guard.
-        self.assertIn('git -C "<repo>"', text)
-        self.assertIn('git -C "<repo>" diff HEAD --stat', text)
-        self.assertIn('git -C "<repo>" diff HEAD -- <paths>', text)
-        self.assertNotIn('git -C "<repo>" diff --stat', text)
-        self.assertNotIn('git -C "<repo>" diff -- <paths>', text)
-        self.assertRegex(text, r"(?i)untracked.*\?\?.*read.*<repo>")
-        self.assertIn("после прогона (не фиксер)", text)
-        self.assertIn("другие коммиты за время прогона (не фиксер)", text)
-        self.assertRegex(text, r"(?is)cross-check.*fix-reports.*before\s+attributing")
-        self.assertRegex(text, r"(?is)no\s+fixer(?:-attributed)?\s+commit\s+touched\s+any\s+path\s+in\s+`?uncommitted_paths`?")
-        self.assertIn("uncommitted_paths", text)
-        self.assertIn("worktree", text)
-        self.assertRegex(text, r"(?i)never\s+claim.*uncommitted|cannot\s+be\s+cleanly\s+attributed")
+        self.assertIn('git -C "<repo>"', review_ref)
+        self.assertIn('git -C "<repo>" diff HEAD --stat', review_ref)
+        self.assertIn('git -C "<repo>" diff HEAD -- <paths>', review_ref)
+        self.assertNotIn('git -C "<repo>" diff --stat', review_ref)
+        self.assertNotIn('git -C "<repo>" diff -- <paths>', review_ref)
+        self.assertRegex(review_ref, r"(?i)untracked.*\?\?.*read.*<repo>")
+        self.assertIn("после прогона (не фиксер)", review_ref)
+        self.assertIn("другие коммиты за время прогона (не фиксер)", review_ref)
+        self.assertRegex(review_ref, r"(?is)cross-check.*fix-reports.*before\s+attributing")
+        self.assertRegex(review_ref, r"(?is)no\s+fixer(?:-attributed)?\s+commit\s+touched\s+any\s+path\s+in\s+`?uncommitted_paths`?")
+        self.assertIn("uncommitted_paths", review_ref)
+        self.assertIn("worktree", review_ref)
+        self.assertRegex(review_ref, r"(?i)never\s+claim.*uncommitted|cannot\s+be\s+cleanly\s+attributed")
         # A legacy run whose `scope` is null gets both git audits; a non-empty `commits` is audited in `worktree` scope too.
         self.assertIn(
             "**In `commits` scope, for a legacy run whose `scope` is `null`, and in any scope whenever `commits` is non-empty:**",
-            text,
+            review_ref,
         )
-        self.assertIn("**In `worktree` scope, for a legacy run whose `scope` is `null`, or whenever", text)
-        self.assertRegex(text, r"(?is)`scope: null`.*plugin 0\.2\.0.*both this branch.*working-tree branch")
-        self.assertRegex(text, r"(?is)`worktree` scope with a non-empty `commits`.*cannot attribute.*scope violation")
-        self.assertIn("без `scope` — прогон старше этого поля", text)
-        self.assertIn("description", text)
-        self.assertIn("plan", text)
-        self.assertRegex(text, r"(?i)/clear|compaction")
-        self.assertRegex(text, r"(?i)never\s+edit")
-        self.assertRegex(text, r"(?i)never.*(?:revert|commit|checkout|stash|reset)")
-        # Fenced bash block hygiene + git -C + no direct herdr / --force invocations.
-        blocks = self._bash_blocks(text)
-        self.assertTrue(blocks)
-        for block in blocks:
-            self.assertNotIn("$(", block)
-            self.assertNotIn("`", block)
-            self.assertNotIn("$HR", block)
-            self.assertNotIn('"<runner>"', block)
-            self.assertNotIn("--force", block)
-            self.assertNotRegex(block, r"(?m)^\s*herdr\b", "done skill must not invoke herdr directly")
-            for line in block.splitlines():
-                stripped = line.strip().removeprefix("<runner> exclusive -- ")
-                if stripped.startswith("git "):
-                    self.assertTrue(
-                        stripped.startswith('git -C "<repo>" '),
-                        f"git command must pass -C \"<repo>\": {stripped}",
-                    )
-            bare = re.sub(r"<[\w.]+>", "", block)
-            self.assertNotRegex(bare, r"[<>]")
+        self.assertIn("**In `worktree` scope, for a legacy run whose `scope` is `null`, or whenever", review_ref)
+        self.assertRegex(review_ref, r"(?is)`scope: null`.*plugin 0\.2\.0.*both this branch.*working-tree branch")
+        self.assertRegex(review_ref, r"(?is)`worktree` scope with a non-empty `commits`.*cannot attribute.*scope violation")
+        self.assertIn("без `scope` — прогон старше этого поля", review_ref)
+        self.assertIn("description", review_ref)
+        self.assertIn("plan", review_ref)
+        self.assertRegex(review_ref, r"(?i)/clear|compaction")
+        self.assertRegex(review_ref, r"(?i)never\s+edit")
+        self.assertRegex(review_ref, r"(?i)never.*(?:revert|commit|checkout|stash|reset)")
 
         # Open questions are raised one per message; the decisions are applied after one confirmation.
-        report = self._section(text, "## 7. Deliver the critical audit in Russian")
-        walk = self._section(text, "## 8. Walk through open questions one at a time")
-        apply_ = self._section(text, "## 9. Sum up, confirm, apply")
+        report = self._section(review_ref, "## R4. Deliver the critical audit in Russian")
+        walk = self._section(text, "## 5. Walk through open questions one at a time")
+        apply_ = self._section(text, "## 6. Sum up, confirm, apply")
         self.assertRegex(text, r"(?i)stays untouched until the user confirms the summary")
 
         self.assertIn("Вопросов: <N>", report)
@@ -349,7 +379,11 @@ class SkillAgyContractTest(unittest.TestCase):
             'git -C "<repo>" rev-parse --abbrev-ref HEAD',
             'git -C "<repo>" -c core.quotePath=false status --short --untracked-files=normal',
             'git -C "<repo>" --literal-pathspecs commit -m "<message>" -- <paths>',
-            "`branch`", "uncommitted_paths",
+            'git -C "<repo>" rev-parse --verify HEAD',
+            'git -C "<repo>" symbolic-ref --short HEAD',
+            'git -C "<repo>" log -1 --diff-filter=D --format=%H <head>..HEAD -- <path>',
+            'git -C "<repo>" restore --worktree --source=<commit>^ -- <path>',
+            "`branch`", "uncommitted_paths", "is_git",
         ):
             self.assertIn(copy, apply_)
         for rule in (
@@ -360,28 +394,50 @@ class SkillAgyContractTest(unittest.TestCase):
             self.assertRegex(apply_, rf"(?i){rule}")
         self.assertRegex(apply_, r"(?s)`commits`.*`null`.*«Внести эти правки и закоммитить\?»")
         self.assertRegex(apply_, r"(?s)`worktree`.*«Внести эти правки без коммита\?»")
+        self.assertRegex(apply_, r"(?s)`is_git`.*`false`.*«Внести эти правки\?»")
         self.assertRegex(apply_, r"(?m)^\*\*Hard rule:\*\*.*before the user confirms the summary")
 
     def test_done_walkthrough_safety(self):
         text = self._read("done")
-        report = self._section(text, "## 7. Deliver the critical audit in Russian")
-        walk = self._section(text, "## 8. Walk through open questions one at a time")
-        apply_ = self._section(text, "## 9. Sum up, confirm, apply")
+        review_ref = self._read_done_ref("review.md")
+        delegate_ref = self._read_done_ref("delegate.md")
+        report = self._section(review_ref, "## R4. Deliver the critical audit in Russian")
+        walk = self._section(text, "## 5. Walk through open questions one at a time")
+        apply_ = self._section(text, "## 6. Sum up, confirm, apply")
         checks = {
             # A `worktree` run leaves every fix uncommitted, so that alone asks the user nothing.
             "uncommitted fixes are notes": (report, r"«применено, не закоммичено»"),
             "skipped fixes that ask nothing are still reported": (report, r"\*\*Пропущенные исправления:\*\*.*`skipped`"),
-            "uncommitted fix is no question": (walk, r"«применено, не закоммичено» is not a question by itself"),
-            "only variants step 9 can carry out": (walk, r"only variants step 9 can carry out"),
-            "an own variant must be one step 9 can carry out": (walk, r"variant of the user's own that step 9 cannot carry out.*say so"),
+            "uncommitted fix is no question": (report, r"«применено, не закоммичено» is not a question by itself"),
+            "only variants step 6 can carry out": (walk, r"only variants step 6 can carry out"),
+            "an own variant must be one step 6 can carry out": (walk, r"variant of the user's own that step 6 cannot carry out.*say so"),
             # Applying must neither commit before the checks nor throw away the user's work.
-            "no mutating git until the yes": (
-                text, r"until the user confirms the summary, never edit files and never run mutating git commands"
+            "no mutating git until the yes (review)": (
+                review_ref, r"until the user confirms the summary.*never edit files and never run mutating git commands"
+            ),
+            "no mutating git until the yes (delegate)": (
+                delegate_ref, r"until the user confirms the summary.*never edit files and never run mutating git commands"
             ),
             "a detached HEAD is checked by ancestry": (apply_, r"`branch` is `HEAD`.*merge-base --is-ancestor <start_ref> HEAD"),
             "an untracked directory covers its files": (apply_, r"an entry ending in `/` covers every path under it"),
             "no destructive git while applying": (
                 apply_, r"no `revert`, `checkout`, `restore`, `stash`, `reset`, `clean`, `switch` or `commit -a`"
+            ),
+            "scoped restore exception requires committed deletion and clean disk/status": (
+                apply_,
+                r"log -1 --diff-filter=D --format=%H <head>\.\.HEAD -- <path>.*does\s+\*\*?not\*\*?\s+.*exist\s+on\s+disk.*live\s+`?git status`?.*restore --worktree --source=<commit>\^ -- <path>",
+            ),
+            "git delegate scope null takes commits branch": (
+                apply_,
+                r"delegate.*scope.*null.*not.*legacy.*commits",
+            ),
+            "unborn HEAD never creates initial root commit": (
+                apply_,
+                r"unborn.*symbolic-ref --short HEAD.*initial root commit",
+            ),
+            "non-git delegate skips git steps": (
+                apply_,
+                r"`is_git`.*`false`.*skip\s+git",
             ),
             "the user's lines survive an edit": (apply_, r"keep their changes.*never delete, move, rename or rewrite the whole file"),
             "files are staged one by one": (apply_, r"never a directory or `\.`"),
@@ -409,7 +465,7 @@ class SkillAgyContractTest(unittest.TestCase):
             "checks cover the whole tree": (apply_, r"checks ran on the whole working tree, uncommitted changes included"),
             # With nothing to commit, neither the question nor the report speaks of a commit.
             "nothing to commit asks without a commit": (
-                apply_, re.escape("`worktree`, or every «Изменю:» line marked «останется незакоммиченным» → «Внести эти правки без коммита?»")
+                apply_, r"`worktree`.*unborn.*останется незакоммиченным.*«Внести эти правки без коммита\?»"
             ),
             "asked without a commit, nothing is committed": (apply_, r"you asked «без коммита»"),
             "the whole-tree note follows a commit": (apply_, r"when a commit was made and anything stayed uncommitted"),
@@ -422,7 +478,62 @@ class SkillAgyContractTest(unittest.TestCase):
         }
         for name, (section, pattern) in checks.items():
             with self.subTest(name):
-                self.assertRegex(section, rf"(?i){pattern}")
+                self.assertRegex(section, rf"(?is){pattern}")
+
+    def test_done_delegate_reference_contract(self):
+        delegate_ref = self._read_done_ref("delegate.md")
+        self._assert_done_bash_hygiene("skills/done/references/delegate.md", delegate_ref)
+        d1 = self._section(delegate_ref, "## D1. Phase gate")
+        d2 = self._section(delegate_ref, "## D2. Fetch artifacts and inspect workspace / git state (read-only)")
+        d3 = self._section(delegate_ref, "## D3. Close the delegated tab (safe guards)")
+        d4 = self._section(delegate_ref, "## D4. Deliver the critical audit in Russian")
+
+        # D1: Phase gate for starting / failed / aborted / delegated / finished.
+        self.assertRegex(d1, r"(?is)starting.*do\s+not\s+call\s+`?close`?")
+        self.assertRegex(d1, r'(?is)failed.*aborted.*do\s+not\s+call\s+`?close`?.*<runner> close --run "<run_dir>"')
+        self.assertIn('<runner> status --run "<run_dir>" --json', d1)
+        self.assertRegex(d1, r"(?is)check\s+`?gone`?\s+first.*waiting_for_user")
+        self.assertRegex(d1, r"(?is)plain\s+Russian\s+text.*end\s+your\s+turn.*run\s+finish")
+        self.assertIn('<runner> run finish --run "<run_dir>"', d1)
+        self.assertRegex(d1, r'(?is)run finish.*non-zero.*<runner> report --run "<run_dir>" --json.*finished')
+        for active_state in ("working", "starting", "prompt_stalled", "blocked", "blocked-start", "unknown"):
+            self.assertIn(active_state, d1)
+        self.assertIn("dl-<run_id>: <profile>", d1)
+
+        # D2: Artifacts, in-repo plan diff, commit attribution, unborn HEAD, non-git.
+        for artifact in ("plan", "design", "context", "instructions", "handoff"):
+            self.assertIn(f'<runner> report --run "<run_dir>" --artifact {artifact}', d2)
+        self.assertRegex(d2, r"(?is)never\s+read\s+`?<run_dir>/docs/")
+        self.assertIn('git -C "<repo>" diff <head>..HEAD -- <plan>', d2)
+        self.assertRegex(d2, r"(?is)cross-check.*«Коммиты».*report\.md")
+        self.assertIn("другие коммиты за время делегирования", d2)
+        self.assertIn("после делегирования", d2)
+        self.assertRegex(d2, r"(?is)report\.md.*absent.*cannot\s+be\s+cleanly\s+separated")
+        self.assertIn('git -C "<repo>" rev-parse --verify HEAD', d2)
+        self.assertIn('git -C "<repo>" symbolic-ref --short HEAD', d2)
+        self.assertIn('git -C "<repo>" -c core.quotePath=false status --short --untracked-files=normal', d2)
+        self.assertIn("uncommitted_paths", d2)
+        self.assertRegex(d2, r"(?is)`is_git`.*`false`.*git\s+history\s+is\s+unavailable")
+        self.assertRegex(d2, r"(?i)/clear|compaction")
+
+        # D3: Safe close guards on finished delegates.
+        self.assertRegex(d3, r"(?is)no-close.*keep-open.*skip\s+`?close`?")
+        self.assertRegex(d3, r"(?is)closed_at.*skip\s+`?close`?")
+        self.assertRegex(d3, r"(?is)caller_is_run_tab.*skip\s+`?close`?")
+        self.assertIn('<runner> status --run "<run_dir>" --json', d3)
+        for active_state in ("working", "starting", "prompt_stalled", "blocked", "blocked-start", "unknown"):
+            self.assertIn(active_state, d3)
+        self.assertRegex(d3, r"(?is)do\s+not\s+call\s+`?close`?")
+        self.assertIn('<runner> close --run "<run_dir>" --json', d3)
+        self.assertRegex(d3, r"(?i)never\s+pass\s+`?--force`?|never\s+use\s+`?--force`?")
+
+        # D4: 3-part Russian audit and open-question boundaries.
+        self.assertIn("Вопросов: <N>", d4)
+        self.assertRegex(d4, r"(?i)needs the user's decision")
+        self.assertRegex(d4, r"(?i)never list the questions")
+        self.assertIn("docs/superpowers/", d4)
+        self.assertIn('git -C "<repo>" restore --worktree --source=<commit>^ -- <path>', d4)
+        self.assertRegex(d4, r"(?is)not\s+open\s+questions\s+by\s+themselves.*warnings\s+in\s+Part\s+2")
 
     def test_runner_discovery_preserves_symlink_resolution_and_sandbox_coverage(self):
         for skill in EXPECTED_SKILLS:
