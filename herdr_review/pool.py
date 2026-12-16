@@ -82,6 +82,8 @@ BUSY_GRACE_SEC = 30
 SCREEN_BUSY_LIMIT_SEC = 1800
 # The reason of an agy agent whose sensor says it waits for a confirmation: blocked, whatever herdr reports.
 AGY_CONFIRM_REASON = "agy waits for a confirmation"
+# The reason returned by live_agent_view when the recorded agent exited and another agent runs in its pane.
+ANOTHER_AGENT_REASON = "another agent runs in its pane"
 # herdr's statuses that do not show an agent at work: under them the runner looks for its background work.
 QUIET_STATUSES = ("idle", "done", "unknown")
 BUSY_FIELDS = ("background", "busy_seen_at", "screen_busy_since", "screen_busy_logged")
@@ -1064,7 +1066,9 @@ class AgentPool:
         if not isinstance(a, dict):
             return None
         prev_log = self.herdr.log
+        prev_pool_log = self.log
         self.herdr.log = lambda line: None
+        self.log = lambda line: None
         try:
             r = self.herdr.agent_get(name)
             if not r.ok:
@@ -1072,12 +1076,17 @@ class AgentPool:
                     return {"state": "unknown", "reason": f"{r.error_code}: {r.message}", "background": None}
                 pane = a.get("pane")
                 if isinstance(pane, str) and pane:
+                    owner_verdict = self._check_agent_pane(a)
+                    if owner_verdict in ("gone", "foreign"):
+                        return {"state": "gone", "reason": "agent exited", "background": None}
+                    if owner_verdict != "ours":
+                        return {"state": "unknown", "reason": owner_verdict, "background": None}
                     pr = self.herdr.agent_get(pane)
                     if pr.ok:
                         pinfo = (pr.result or {}).get("agent")
                         plive = pinfo.get("agent_status") if isinstance(pinfo, Mapping) else None
                         pstate = plive if plive in LIVE_STATUSES else "unknown"
-                        return {"state": pstate, "reason": "another agent runs in its pane", "background": None}
+                        return {"state": pstate, "reason": ANOTHER_AGENT_REASON, "background": None}
                     if pr.error_code != "agent_not_found":
                         return {"state": "unknown", "reason": f"{pr.error_code}: {pr.message}", "background": None}
                 return {"state": "gone", "reason": "agent exited", "background": None}
@@ -1113,6 +1122,7 @@ class AgentPool:
             return {"state": state, "reason": reason, "background": None}
         finally:
             self.herdr.log = prev_log
+            self.log = prev_pool_log
 
     def _pending(self, names: list[str]) -> list[str]:
         pending = []
@@ -1576,6 +1586,43 @@ class AgentPool:
         )
         return "ours"
 
+    def _check_tab_label(self, tab: str, expected_base: str | None, who: str, what: str) -> str:
+        """Check <tab> exists and still carries this run's label: "ours", "gone", "foreign", or an error text."""
+        r = self.herdr.tab_get(tab)
+        if not r.ok:
+            return "gone" if not_found(r) else f"{r.error_code}: {r.message}"
+        info = (r.result or {}).get("tab")
+        if not isinstance(info, dict):
+            return f"unexpected `tab get` response: {(r.text or '')[:300]}"
+        label = info.get("label")
+        if expected_base:
+            label_ok = isinstance(label, str) and label in {expected_base + s for s in KNOWN_TAB_SUFFIXES}
+        else:
+            label_ok = isinstance(label, str) and label.startswith(f"{self.spec.tab_prefix}-{self.run_id}:")
+        if not label_ok:
+            self.log(f"{who}: {tab} is now labelled {label!r}, not a tab of this run; {what}")
+            return "foreign"
+        return "ours"
+
+    def _check_agent_pane(self, a: Mapping) -> str:
+        """Whether agent <a>'s recorded tab and pane still belong to this run: "ours", "gone", "foreign", or an error text."""
+        tab = a.get("tab")
+        pane = a.get("pane")
+        if not (isinstance(tab, str) and tab and isinstance(pane, str) and pane):
+            return "foreign"
+        entries = self._tab_entries(tab)
+        tab_entry = entries[0] if entries else a
+        raw_base = tab_entry.get("tab_label")
+        expected_base = raw_base if isinstance(raw_base, str) and raw_base else None
+        verdict = self._check_tab_label(tab, expected_base, "status", "ignored")
+        if verdict != "ours":
+            return verdict
+        raw_tid = a.get("terminal_id")
+        expected_tid = raw_tid if isinstance(raw_tid, str) and raw_tid else None
+        if not expected_tid:
+            return "ours"
+        return self._check_pane(tab, pane, expected_tid, "status", "ignored")
+
     def _check_tab(self, tab: str, who: str, *, what: str = "left open") -> str:
         """What herdr says of <tab>: "ours" while it still shows this run's label and holds at least one recorded
         pane of this run whose terminal_id is its own or unowned by any other run (or by label alone for legacy runs
@@ -1591,20 +1638,9 @@ class AgentPool:
         raw_tid = entry.get("terminal_id")
         expected_tid = raw_tid if isinstance(raw_tid, str) and raw_tid else None
 
-        r = self.herdr.tab_get(tab)
-        if not r.ok:
-            return "gone" if not_found(r) else f"{r.error_code}: {r.message}"
-        info = (r.result or {}).get("tab")
-        if not isinstance(info, dict):
-            return f"unexpected `tab get` response: {(r.text or '')[:300]}"
-        label = info.get("label")
-        if expected_base:
-            label_ok = isinstance(label, str) and label in {expected_base + s for s in KNOWN_TAB_SUFFIXES}
-        else:
-            label_ok = isinstance(label, str) and label.startswith(f"{self.spec.tab_prefix}-{self.run_id}:")
-        if not label_ok:
-            self.log(f"{who}: {tab} is now labelled {label!r}, not a tab of this run; {what}")
-            return "foreign"
+        label_verdict = self._check_tab_label(tab, expected_base, who, what)
+        if label_verdict != "ours":
+            return label_verdict
 
         if not (expected_tid and expected_pane):
             return "ours"

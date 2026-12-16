@@ -556,6 +556,10 @@ class SkillAgyContractTest(unittest.TestCase):
         self.assertIn('<runner> status --run "<run_dir>" --json', d3)
         for active_state in ("working", "starting", "prompt_stalled", "blocked", "blocked-start", "unknown"):
             self.assertIn(active_state, d3)
+        self.assertRegex(
+            d3,
+            r'(?is)another agent runs in its pane.*idle.*done.*do\s+not\s+call\s+`?close`?',
+        )
         self.assertRegex(d3, r"(?is)do\s+not\s+call\s+`?close`?")
         self.assertIn('<runner> close --run "<run_dir>" --json', d3)
         self.assertRegex(d3, r"(?i)never\s+pass\s+`?--force`?|never\s+use\s+`?--force`?")

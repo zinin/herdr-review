@@ -24,7 +24,7 @@ From the JSON returned in step 3, extract `run_dir`, `run_id`, `tab_title`, `rep
 git -C "<repo>" log --oneline --first-parent --no-color --no-show-signature <head>..HEAD
 ```
 
-      - Ask the user in plain Russian text and end your turn: explain that `run finish` was not called while the agent is `<state>`, and ask whether to mark the delegation finished (`run finish`), audit the result, and close the tab (or leave the tab open if `no-close` / `keep-open` was requested or `caller_is_run_tab` is `true`).
+      - Ask the user in plain Russian text and end your turn: explain that `run finish` was not called while the agent is `<state>` (noting `reason` if another agent runs in its pane), and ask whether to mark the delegation finished (`run finish`), audit the result, and close the tab (or leave the tab open if `no-close` / `keep-open` was requested, `caller_is_run_tab` is `true`, or `reason` is `"another agent runs in its pane"`).
       - Only after an explicit **yes** from the user → run the `<runner> status` command above once more, since the user may have resumed the agent while the question was open. If `phase` is no longer `delegated`, start this gate again with a fresh `<runner> report --run "<run_dir>" --json`. If the worker's live `state` is now `working`, `starting`, `prompt_stalled`, `blocked`, `blocked-start` or `unknown`, or `waiting_for_user` is `true` on a live agent, do NOT run `run finish`: report that state and stop, leaving the run unchanged. Otherwise run:
 
 ```bash
@@ -136,8 +136,8 @@ git -C "<repo>" -c core.quotePath=false status --short --untracked-files=normal
 <runner> status --run "<run_dir>" --json
 ```
 
-  - If live `state` is `working`, `starting`, `prompt_stalled`, `blocked`, `blocked-start`, or `unknown` (the user resumed working in the delegated tab after `run finish`, another agent runs in its pane, or herdr did not answer; `reason` names the last two): **do NOT call `close`**; deliver the full audit and note clearly in Part 1 that the tab was left open because the agent is currently `<state>`.
-  - Only when live `state` is `idle`, `done`, or `gone` (or when live overlay is unavailable while `phase == "finished"`): run:
+  - If live `state` is `working`, `starting`, `prompt_stalled`, `blocked`, `blocked-start`, or `unknown`, **OR** live `reason` is `"another agent runs in its pane"` even when live `state` is `idle` or `done` (the user resumed working in the delegated tab after `run finish`, started another agent in its pane, or herdr did not answer; `reason` names the last two): **do NOT call `close`**; deliver the full audit and note clearly in Part 1 why the tab was left open (the agent is currently `<state>`, or another agent runs in the delegate's pane).
+  - Only when live `state` is `idle`, `done`, or `gone` **and** `reason` is not `"another agent runs in its pane"` (or when live overlay is unavailable while `phase == "finished"`): run:
 
 ```bash
 <runner> close --run "<run_dir>" --json
@@ -151,7 +151,7 @@ Do not parrot `report.md`. Compare every plan task, decision, and actual git/wor
 
 The reply has three parts, in Russian:
 
-1. **Итог и вкладка:** `run_id`, `tab_title` (если есть), режим (`subagent` / `native`), ветка (или «не git», либо пометка об unborn `HEAD`), число коммитов делегирования (с оговоркой об авторстве без `report.md`; отдельно — «другие коммиты за время делегирования (не указаны в report.md)» и «после делегирования», если есть), статус закрытия вкладки (`closed`, `already_closed`, `left_open`, `closed_at`, оставлена открытой по просьбе `keep-open`, оставлена открытой из-за вызова из вкладки самого делегата (`caller_is_run_tab`), оставлена открытой из-за активного агента `<state>`, или ошибка `close` дословно).
+1. **Итог и вкладка:** `run_id`, `tab_title` (если есть), режим (`subagent` / `native`), ветка (или «не git», либо пометка об unborn `HEAD`), число коммитов делегирования (с оговоркой об авторстве без `report.md`; отдельно — «другие коммиты за время делегирования (не указаны в report.md)» и «после делегирования», если есть), статус закрытия вкладки (`closed`, `already_closed`, `left_open`, `closed_at`, оставлена открытой по просьбе `keep-open`, оставлена открытой из-за вызова из вкладки самого делегата (`caller_is_run_tab`), оставлена открытой из-за активного агента `<state>` или другого агента в панели делегата, или ошибка `close` дословно).
 2. **Оценка выполнения плана** — only what asks nothing of the user:
    - Коротко: что выполнено по плану и итоги проверок/тестов.
    - **Предупреждения** (только пункты, не требующие решения пользователя): отсутствующий `report.md`, незакоммиченные остатки / файлы из живого `git status` (включая незакоммиченные удаления `docs/superpowers/`), пересечения коммитов делегата с `uncommitted_paths`, смена или перезапись ветки, правки плана в репозитории, не меняющие объём задач (например, отметки выполнения), и невосстановимые нарушения границ завершения (признаки merge/push или удаления ветки). Правки плана, меняющие/удаляющие задачи, и закоммиченные удаления `docs/superpowers/`, которые можно безопасно восстановить в шаге 6, выносятся только в вопросы шага 5.
