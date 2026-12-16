@@ -35,6 +35,7 @@ from .session import (
     format_tab_label,
     matches_herdr_session,
     spec_for,
+    terminal_owner,
 )
 from .status import TERMINAL_STATES, RunStatus, StatusError, now_iso, valid_codex_update_deadline
 
@@ -1528,7 +1529,9 @@ class AgentPool:
         return entries
 
     def _check_pane(self, tab: str, pane: str, expected_tid: str, who: str, what: str) -> str:
-        """Judge one recorded <pane> of <tab>: "ours", "foreign" (not ours), or an error text."""
+        """Judge one recorded <pane> of <tab>: "ours" while it is still in <tab> with its recorded terminal_id or a
+        new one that no other run recorded (restored after a herdr restart); "foreign" when the pane is missing, moved
+        to another tab, or holds a terminal_id recorded by another run; otherwise an error text."""
         pr = self.herdr.pane_get(pane)
         if not pr.ok:
             if not_found(pr):
@@ -1538,27 +1541,39 @@ class AgentPool:
         pane_info = (pr.result or {}).get("pane")
         if not isinstance(pane_info, dict):
             return f"unexpected `pane get` response: {(pr.text or '')[:300]}"
-        live_tid = pane_info.get("terminal_id")
-        if live_tid != expected_tid:
-            self.log(
-                f"{who}: {tab} ({pane}) now has terminal_id {live_tid!r} "
-                f"(expected {expected_tid!r}), not a tab of this run; {what}"
-            )
-            return "foreign"
         pane_tab = pane_info.get("tab_id")
         if not isinstance(pane_tab, str) or not pane_tab:
             return f"unexpected `pane get` response: {(pr.text or '')[:300]}"
         if pane_tab != tab:
             self.log(f"{who}: {pane} is now in {pane_tab}, not in {tab}; {what}")
             return "foreign"
+        live_tid = pane_info.get("terminal_id")
+        if not isinstance(live_tid, str) or not live_tid:
+            return f"unexpected `pane get` response: {(pr.text or '')[:300]}"
+        if live_tid == expected_tid:
+            return "ours"
+        try:
+            owner = terminal_owner(exclusive.runs_dir_of(self.run_dir), live_tid, but=self.run_dir)
+        except OSError as e:
+            return f"cannot look for the owner of {live_tid}: {e}"
+        if owner is not None:
+            self.log(
+                f"{who}: {tab} ({pane}) now has terminal_id {live_tid!r} of run {owner.name} "
+                f"(expected {expected_tid!r}), not a tab of this run; {what}"
+            )
+            return "foreign"
+        self.log(
+            f"{who}: {tab} ({pane}) has terminal_id {live_tid!r} instead of {expected_tid!r}, "
+            f"and no other run recorded it: herdr restored the tab after a restart"
+        )
         return "ours"
 
     def _check_tab(self, tab: str, who: str, *, what: str = "left open") -> str:
         """What herdr says of <tab>: "ours" while it still shows this run's label and holds at least one recorded
-        pane of this run with its recorded terminal_id (or by label alone for legacy runs without pane/terminal_id);
-        "gone" only when herdr no longer has the tab; "foreign" when the tab was renamed, holds no pane of this run,
-        or now names someone else's tab (e.g. a restarted server reissued IDs), which stays open; otherwise why herdr
-        could not tell."""
+        pane of this run whose terminal_id is its own or unowned by any other run (or by label alone for legacy runs
+        without pane/terminal_id); "gone" only when herdr no longer has the tab; "foreign" when the tab was renamed,
+        holds no pane of this run, or its pane now carries another run's terminal_id, which stays open; otherwise why
+        herdr could not tell."""
         entries = self._tab_entries(tab)
         entry = entries[0] if entries else {}
         raw_base = entry.get("tab_label")

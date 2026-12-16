@@ -369,6 +369,49 @@ def _planned_labels_from_run(run_data: Mapping) -> list[str]:
     return out
 
 
+def run_dirs(runs_dir: Path) -> list[Path]:
+    """Every run directory of every project under <runs_dir>, skipping symlinks and unreadable project dirs."""
+    out: list[Path] = []
+    for proj_dir in Path(runs_dir).iterdir():
+        try:
+            if proj_dir.is_symlink() or not proj_dir.is_dir():
+                continue
+            entries = list(proj_dir.iterdir())
+        except OSError:
+            continue
+        for run_dir in entries:
+            try:
+                if run_dir.is_symlink() or not run_dir.is_dir():
+                    continue
+            except OSError:
+                continue
+            out.append(run_dir)
+    return out
+
+
+def terminal_owner(runs_dir: Path, terminal_id: str, *, but: Path) -> Path | None:
+    """The run directory other than <but> whose status.json records <terminal_id>, or None."""
+    excluded = Path(but).resolve()
+    for run_dir in run_dirs(runs_dir):
+        try:
+            if run_dir.resolve() == excluded:
+                continue
+            data = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        orch = data.get("orchestrator")
+        if isinstance(orch, Mapping) and orch.get("terminal_id") == terminal_id:
+            return run_dir
+        agents = data.get("agents")
+        if isinstance(agents, Mapping):
+            for agent in agents.values():
+                if isinstance(agent, Mapping) and agent.get("terminal_id") == terminal_id:
+                    return run_dir
+    return None
+
+
 def collect_active_tab_labels(herdr: Herdr, runs_dir: Path, environ: Mapping[str, str]) -> set[str]:
     """Collect normalized base tab labels from live herdr tabs and active runs that may still open tabs."""
     labels: set[str] = set()
@@ -386,73 +429,61 @@ def collect_active_tab_labels(herdr: Herdr, runs_dir: Path, environ: Mapping[str
                 if isinstance(lbl, str) and lbl:
                     labels.add(strip_tab_suffix(lbl))
 
-    root = Path(runs_dir)
-    if not root.is_dir():
-        return labels
     try:
-        project_dirs = list(root.iterdir())
+        dirs = run_dirs(runs_dir)
     except OSError:
         return labels
-    for proj_dir in project_dirs:
-        if proj_dir.is_symlink() or not proj_dir.is_dir():
-            continue
+    for run_dir in dirs:
+        status_path = run_dir / "status.json"
         try:
-            run_dirs = list(proj_dir.iterdir())
-        except OSError:
+            status_data = json.loads(status_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
             continue
-        for run_dir in run_dirs:
-            if run_dir.is_symlink() or not run_dir.is_dir():
-                continue
-            status_path = run_dir / "status.json"
+        if not isinstance(status_data, dict) or status_data.get("closed_at") is not None:
+            continue
+        run_data = _read_run_json(run_dir)
+        if not matches_herdr_session(run_data, environ):
+            continue
+        # herdr listed its tabs, so a stored label adds nothing: its tab is in that list, was closed by hand, or
+        # was renamed. Only a run that may still open tabs reserves its planned names. Without the list, every
+        # unclosed run reserves its labels.
+        if tab_list_ok:
             try:
-                status_data = json.loads(status_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+                spec = spec_for(run_data)
+            except SessionError:
                 continue
-            if not isinstance(status_data, dict) or status_data.get("closed_at") is not None:
+            phase = status_data.get("phase")
+            if phase in spec.closable_phases:
                 continue
-            run_data = _read_run_json(run_dir)
-            if not matches_herdr_session(run_data, environ):
-                continue
-            # herdr listed its tabs, so a stored label adds nothing: its tab is in that list, was closed by hand, or
-            # was renamed. Only a run that may still open tabs reserves its planned names. Without the list, every
-            # unclosed run reserves its labels.
-            if tab_list_ok:
-                try:
-                    spec = spec_for(run_data)
-                except SessionError:
+            if spec.kind == "delegate":
+                if phase == "delegated":
                     continue
-                phase = status_data.get("phase")
-                if phase in spec.closable_phases:
+            elif spec.kind == "design-review":
+                if phase != "starting":
                     continue
-                if spec.kind == "delegate":
-                    if phase == "delegated":
+            elif spec.kind == "review":
+                if phase != "starting":
+                    orch = status_data.get("orchestrator")
+                    orch_tab = orch.get("tab") if isinstance(orch, Mapping) else None
+                    if isinstance(orch_tab, str) and orch_tab and orch_tab not in live_tab_ids:
                         continue
-                elif spec.kind == "design-review":
-                    if phase != "starting":
-                        continue
-                elif spec.kind == "review":
-                    if phase != "starting":
-                        orch = status_data.get("orchestrator")
-                        orch_tab = orch.get("tab") if isinstance(orch, Mapping) else None
-                        if isinstance(orch_tab, str) and orch_tab and orch_tab not in live_tab_ids:
-                            continue
-                for lbl in _planned_labels_from_run(run_data):
-                    labels.add(strip_tab_suffix(lbl))
-                continue
-            orch = status_data.get("orchestrator")
-            if isinstance(orch, Mapping):
-                lbl = orch.get("tab_label")
-                if isinstance(lbl, str) and lbl:
-                    labels.add(strip_tab_suffix(lbl))
-            agents = status_data.get("agents")
-            if isinstance(agents, Mapping):
-                for agent in agents.values():
-                    if isinstance(agent, Mapping):
-                        lbl = agent.get("tab_label")
-                        if isinstance(lbl, str) and lbl:
-                            labels.add(strip_tab_suffix(lbl))
             for lbl in _planned_labels_from_run(run_data):
                 labels.add(strip_tab_suffix(lbl))
+            continue
+        orch = status_data.get("orchestrator")
+        if isinstance(orch, Mapping):
+            lbl = orch.get("tab_label")
+            if isinstance(lbl, str) and lbl:
+                labels.add(strip_tab_suffix(lbl))
+        agents = status_data.get("agents")
+        if isinstance(agents, Mapping):
+            for agent in agents.values():
+                if isinstance(agent, Mapping):
+                    lbl = agent.get("tab_label")
+                    if isinstance(lbl, str) and lbl:
+                        labels.add(strip_tab_suffix(lbl))
+        for lbl in _planned_labels_from_run(run_data):
+            labels.add(strip_tab_suffix(lbl))
     return labels
 
 

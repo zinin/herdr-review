@@ -39,6 +39,7 @@ from herdr_review.session import (
     stage_text,
     start_single_tab_agent,
     strip_tab_suffix,
+    terminal_owner,
     title_max_len,
     unfinished_run_entries,
     unfinished_runs,
@@ -1308,6 +1309,62 @@ class SessionTest(unittest.TestCase):
         with mock.patch.object(Path, "is_file", side_effect=PermissionError("permission denied")):
             labels = collect_active_tab_labels(herdr_ok, runs_dir, environ)
         self.assertEqual(labels, {"dl: live-tab", "dr: perm-dr"})
+
+    def test_terminal_owner_finds_orchestrator_and_agent_and_skips_self_symlinks_and_broken(self):
+        runs_dir = self.root / "runs-owners"
+        proj_a = runs_dir / "repo-a-111111"
+        proj_b = runs_dir / "repo-b-222222"
+
+        self_run = proj_a / "20261216-000001-dl0001"
+        self_run.mkdir(parents=True)
+        (self_run / "status.json").write_text(
+            json.dumps({"agents": {"dl0001-codex": {"terminal_id": "term_self"}}}),
+            encoding="utf-8",
+        )
+
+        orch_run = proj_a / "20261216-000002-hr0001"
+        orch_run.mkdir(parents=True)
+        (orch_run / "status.json").write_text(
+            json.dumps({
+                "closed_at": "2026-12-16T01:00:00+00:00",
+                "orchestrator": {"terminal_id": "term_orch"},
+                "agents": {},
+            }),
+            encoding="utf-8",
+        )
+
+        agent_run = proj_b / "20261216-000003-dl0002"
+        agent_run.mkdir(parents=True)
+        (agent_run / "status.json").write_text(
+            json.dumps({"agents": {"dl0002-codex": {"terminal_id": "term_agent"}}}),
+            encoding="utf-8",
+        )
+
+        # Symlinked run dir pointing to a run outside runs_dir holding term_symlink (must be skipped)
+        outside_run = self.root / "outside-run"
+        outside_run.mkdir()
+        (outside_run / "status.json").write_text(
+            json.dumps({"agents": {"x": {"terminal_id": "term_symlink"}}}),
+            encoding="utf-8",
+        )
+        (proj_a / "latest-delegate").symlink_to(outside_run)
+
+        # Broken status.json (non-UTF-8 and non-object JSON) must be skipped
+        broken_run = proj_a / "20261216-000004-hr0002"
+        broken_run.mkdir(parents=True)
+        (broken_run / "status.json").write_bytes(b"\xff\xfe")
+        non_obj_run = proj_a / "20261216-000005-hr0003"
+        non_obj_run.mkdir(parents=True)
+        (non_obj_run / "status.json").write_text("[]", encoding="utf-8")
+
+        # Finds orchestrator's terminal (including closed run) and agent's terminal
+        self.assertEqual(terminal_owner(runs_dir, "term_orch", but=self_run), orch_run)
+        self.assertEqual(terminal_owner(runs_dir, "term_agent", but=self_run), agent_run)
+        # Skips <but> even via unnormalized path
+        self.assertIsNone(terminal_owner(runs_dir, "term_self", but=self_run / ".." / self_run.name))
+        # Skips symlinked run directory and returns None when nobody owns the terminal
+        self.assertIsNone(terminal_owner(runs_dir, "term_symlink", but=self_run))
+        self.assertIsNone(terminal_owner(runs_dir, "term_nobody", but=self_run))
 
 
 if __name__ == "__main__":

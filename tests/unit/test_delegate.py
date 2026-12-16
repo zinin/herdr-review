@@ -1212,6 +1212,18 @@ class DelegateTest(unittest.TestCase):
             ("notification_show", "herdr-review: план выполнен", "tab-names/repo2 (codex): готово, коммитов 0", "done"),
         )
 
+    def test_finish_relabels_tab_after_herdr_restart_with_new_unowned_terminal_id(self):
+        res = launch_delegate(
+            DelegateOptions(profile="codex", mode="subagent", plan=str(self.plan)),
+            self.cfg, self.herdr, self.env, self.repo, self.runner, which=which_ok, run_id="dlrs01",
+        )
+        # Simulate herdr restart: same tab ID, pane ID and label, but a brand-new terminal_id.
+        self.herdr.pane_terminals[res["pane"]] = "term_after_restart"
+
+        wf = self.make_workflow(Path(res["run_dir"]))
+        wf.finish()
+        self.assertEqual(self.herdr.tab_labels[res["tab"]], f"{res['tab_label']} ✓")
+
 
 if __name__ == "__main__":
     unittest.main()

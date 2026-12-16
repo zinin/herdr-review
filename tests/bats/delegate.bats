@@ -138,4 +138,9 @@ EOF
   [ "$status" -eq 0 ]
   json_has "$output" 'd["left_open"]==["w1:t2"] and d["closed"]==[] and d["failed"]=={}'
   [ "$(grep -c 'tab close w1:t2' "$FAKE_HERDR_LOG")" -eq 0 ]
+
+  echo '{"terminals": {"w1:p2": "term_after_restart"}}' > "$FAKE_HERDR_SCENARIO"
+  run "$HR" close --run "$RUN1" --json
+  [ "$status" -eq 0 ]
+  json_has "$output" 'd["closed"]==["w1:t2"] and d["left_open"]==[] and d["failed"]=={}'
 }
