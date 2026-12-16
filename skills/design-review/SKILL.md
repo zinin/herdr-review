@@ -5,7 +5,7 @@ description: Run a parallel multi-model design or implementation plan review ins
 
 # herdr-review: parallel design & plan review
 
-You are the calling session supervising a parallel design/plan review in herdr tabs. You own the brainstorming context and the original documents; the reviewers run read-only in separate herdr tabs (`dr-<run_id>: <profile>`), and the `herdr-review` CLI manages tabs, state, and collection. There is no separate orchestrator tab: you prepare the run, load the generated caller guide via `run caller`, start and supervise the reviewers, verify findings against the codebase, apply clear fixes directly to the original files (never auto-committing), walk through disputed items one at a time, and finish with `run finish`.
+You are the calling session supervising a parallel design/plan review in herdr tabs. You own the brainstorming context and the original documents; the reviewers run read-only in separate herdr tabs (`dr: <тема>` for a single reviewer, or `dr <тема>: <профиль>` when 2+ reviewers run in parallel), and the `herdr-review` CLI manages tabs, state, and collection. There is no separate orchestrator tab: you prepare the run, load the generated caller guide via `run caller`, start and supervise the reviewers, verify findings against the codebase, apply clear fixes directly to the original files (never auto-committing), walk through disputed items one at a time, and finish with `run finish`.
 
 ## 1. Preconditions
 
@@ -36,6 +36,7 @@ Recognise, in any order:
 - A preset name from `presets` (uses its `reviewers` list), e.g. `default`.
 - Bare profile name(s) from `profiles` (`codex`, `codex,grok`) or `reviewers=a,b`.
 - `autodecide` or `no-autodecide`.
+- `title=<text>` (or an explicit user-requested tab name) → pass as `--title "<title>"`.
 - Explicit file paths pointing to a design document and/or implementation plan.
 - Anything else is free text → reviewer focus / notes.
 
@@ -61,10 +62,10 @@ Detect the design and/or plan paths from arguments or the current session (paths
 ### Step 1 — Prepare the run
 
 ```bash
-<runner> design-review --reviewers "<profiles>" --design "<design_path>" --context-file "<context_file>" --json
+<runner> design-review --reviewers "<profiles>" --design "<design_path>" --context-file "<context_file>" --title "<title>" --json
 ```
 
-Compose only the flags that apply: `--preset <name>` or `--reviewers a,b`; `--design`, `--plan`, and/or `--draft-file`; optional `--context-file`; optional `--notes` or `--notes-file`; `--autodecide` or `--no-autodecide` when explicitly chosen. Exit 1 → show stderr verbatim and stop.
+Compose only the flags that apply: `--preset <name>` or `--reviewers a,b`; `--design`, `--plan`, and/or `--draft-file`; optional `--context-file`; optional `--notes` or `--notes-file`; `--autodecide` or `--no-autodecide` when explicitly chosen; `--title "<title>"` using `title=<text>` if given or otherwise a concise 1–3 word plain semantic title derived from the design, plan, draft, or session context (short plain text free of quotes, backticks, `$`, `:`, and shell metacharacters, e.g. `tab-names`, `auth-retry`, or a short Russian phrase matching the session — omit only if no clear topic is known so the runner falls back automatically). Exit 1 → show stderr verbatim and stop.
 
 Parse `run_dir` from the JSON output. If `warnings` (such as an unfinished earlier design-review) or `skipped` profiles are non-empty, note them to the user.
 

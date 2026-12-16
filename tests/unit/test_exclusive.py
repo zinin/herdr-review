@@ -14,8 +14,8 @@ from pathlib import Path
 
 from herdr_review import PACKAGE_ROOT
 from herdr_review.exclusive import (
-    ExclusiveError, Where, _finish_off, command_text, format_duration, holder_text, live_wrappers, locate, queue_state,
-    read_holder, remove_holder, runs_dir_of, wrapper_files, write_holder,
+    ExclusiveError, Where, _finish_off, command_text, format_duration, holder_state, holder_text, live_wrappers, locate,
+    queue_state, read_holder, remove_holder, runs_dir_of, wrapper_files, write_holder,
 )
 
 BIN = PACKAGE_ROOT / "bin" / "herdr-review"
@@ -206,8 +206,45 @@ class QueueStateTest(ExclusiveBase):
     def test_a_held_queue_without_a_holder_file_has_an_unnamed_holder(self):   # Review Focus 3
         self.hold()                                   # a holder killed before it wrote the file, or while it left
         state = queue_state(self.runs)
-        self.assertEqual(state, {"held": True, "agent": None, "run_id": None, "pid": None, "command": None, "since_sec": None})
+        self.assertEqual(state, {
+            "held": True, "agent": None, "run_id": None, "tab_title": None, "pid": None, "command": None, "since_sec": None,
+        })
         self.assertEqual(holder_text(state), "another process holds the queue")
+
+    def test_holder_state_and_locate_carry_tab_title(self):
+        # Legacy run.json without tab_title -> Where.tab_title is None, holder_state tab_title is None.
+        legacy_where = locate({"HERDR_REVIEW_RUN": str(self.run_dir)}, self.root)
+        self.assertIsNone(legacy_where.tab_title)
+        self.assertIsNone(holder_state({"pid": 42, "agent": "hrtest-codex", "run_id": "hrtest", "command": "make"})["tab_title"])
+
+        # Run with tab_title in run.json -> locate() reads it, run() writes it into exclusive.json, holder_state() returns it.
+        titled_dir = make_run_dir(self.runs, run_id="hrtitle")
+        data = json.loads((titled_dir / "run.json").read_text(encoding="utf-8"))
+        data["tab_title"] = "auth-retry"
+        (titled_dir / "run.json").write_text(json.dumps(data), encoding="utf-8")
+
+        where = locate({"HERDR_REVIEW_RUN": str(titled_dir)}, self.root)
+        self.assertEqual(where, Where(self.runs, titled_dir, "hrtitle", "auth-retry"))
+
+        seen = self.root / "seen-titled.json"
+        env = clean_env(HERDR_REVIEW_RUN=str(titled_dir), HERDR_REVIEW_AGENT="hrtitle-codex")
+        p = subprocess.run(
+            exclusive_cmd("--", "sh", "-c", 'cp "$1" "$2"', "copy", str(self.runs / "exclusive.json"), str(seen)),
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        holder = json.loads(seen.read_text(encoding="utf-8"))
+        self.assertEqual(holder["tab_title"], "auth-retry")
+        self.assertEqual(holder_state(holder)["tab_title"], "auth-retry")
+
+        # Whitespace-only tab_title is normalized to None; surrounding whitespace is stripped.
+        blank_dir = make_run_dir(self.runs, run_id="hrblank")
+        blank_data = json.loads((blank_dir / "run.json").read_text(encoding="utf-8"))
+        blank_data["tab_title"] = "   \t "
+        (blank_dir / "run.json").write_text(json.dumps(blank_data), encoding="utf-8")
+        self.assertIsNone(locate({"HERDR_REVIEW_RUN": str(blank_dir)}, self.root).tab_title)
+        self.assertIsNone(holder_state({"pid": 42, "tab_title": "   \t "})["tab_title"])
+        self.assertEqual(holder_state({"pid": 42, "tab_title": "  auth-retry  "})["tab_title"], "auth-retry")
 
     @unittest.skipIf(os.geteuid() == 0, "root reads a file whatever its mode")
     def test_an_unreadable_queue_file_cannot_be_probed(self):

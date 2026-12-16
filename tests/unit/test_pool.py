@@ -282,7 +282,13 @@ class AgentPoolTest(unittest.TestCase):
         st = RunStatus.load(sess_dir)
         st.add_agent("dltest-agy", role="worker", profile="agy", kind="agy", state="working", tab="w1:t2", pane="w1:p2")
         st.add_agent("dltest-grok", role="worker", profile="grok", kind="grok", state="working", tab="w1:t3", pane="w1:p3")
-        st.add_agent("dltest-claude", role="worker", profile="claude-opus", kind="claude", state="working", tab="w1:t4", pane="w1:p4")
+        st.add_agent(
+            "dltest-claude", role="worker", profile="claude-opus", kind="claude", state="working",
+            tab="w1:t4", pane="w1:p4", tab_label="dl: test-claude", terminal_id="term_claude",
+        )
+        self.herdr.tab_labels["w1:t4"] = "dl: test-claude"
+        self.herdr.pane_terminals["w1:p4"] = "term_claude"
+        self.herdr.pane_tabs["w1:p4"] = "w1:t4"
         status_before = (sess_dir / "status.json").read_bytes()
 
         pool = self.make_pool(sess_dir)
@@ -338,22 +344,74 @@ class AgentPoolTest(unittest.TestCase):
                 {"state": "working", "reason": None, "background": "running its command: env TOKEN=*** pytest"},
             )
 
-            # agent_not_found -> gone without retries, without writing status.json, without stopping holder
+            # agent_not_found -> checks pane once, then gone without writing status.json or stopping holder
             self.herdr.calls.clear()
             self.herdr.agent_status["dltest-claude"] = ["gone"]
             self.assertEqual(
                 pool.live_agent_view("dltest-claude", good_env),
                 {"state": "gone", "reason": "agent exited", "background": None},
             )
-            self.assertEqual(self.herdr.calls_named("agent_get"), [("agent_get", "dltest-claude")])
+            self.assertEqual(
+                self.herdr.calls_named("agent_get"),
+                [("agent_get", "dltest-claude"), ("agent_get", "w1:p4")],
+            )
 
-            # transient herdr error -> None, single call (no retries)
+            # another agent started in the same pane -> reports its state, skips old-name checks
+            self.herdr.calls.clear()
+            self.herdr.agent_status["w1:p4"] = ["working"]
+            self.assertEqual(
+                pool.live_agent_view("dltest-claude", good_env),
+                {"state": "working", "reason": "another agent runs in its pane", "background": None},
+            )
+            self.assertEqual(
+                self.herdr.calls_named("agent_get"),
+                [("agent_get", "dltest-claude"), ("agent_get", "w1:p4")],
+            )
+
+            # pane hosts an idle agent: old-name live wrapper must be skipped (reports idle, not working)
+            self.herdr.calls.clear()
+            self.herdr.agent_status["w1:p4"] = ["idle"]
+            self.assertEqual(
+                pool.live_agent_view("dltest-claude", good_env),
+                {"state": "idle", "reason": "another agent runs in its pane", "background": None},
+            )
+
+            # pane hosts an agent with unrecognized status -> unknown with pane reason
+            self.herdr.agent_status["w1:p4"] = ["weird"]
+            self.assertEqual(
+                pool.live_agent_view("dltest-claude", good_env),
+                {"state": "unknown", "reason": "another agent runs in its pane", "background": None},
+            )
+            self.herdr.agent_status.pop("w1:p4", None)
+
+            # transient herdr error on pane fallback -> unknown
             self.herdr.calls.clear()
             orig_get = self.herdr.agent_get
+            def fail_on_pane(target):
+                if target == "w1:p4":
+                    self.herdr.calls.append(("agent_get", target))
+                    return HerdrResult(False, 124, error_code="timeout", message="pane probe timed out")
+                return orig_get(target)
+            self.herdr.agent_get = fail_on_pane
+            self.assertEqual(
+                pool.live_agent_view("dltest-claude", good_env),
+                {"state": "unknown", "reason": "timeout: pane probe timed out", "background": None},
+            )
+            self.assertEqual(
+                self.herdr.calls_named("agent_get"),
+                [("agent_get", "dltest-claude"), ("agent_get", "w1:p4")],
+            )
+            self.herdr.agent_get = orig_get
+
+            # transient herdr error -> unknown view, single call (no retries)
+            self.herdr.calls.clear()
             self.herdr.agent_get = lambda name: (
                 self.herdr.calls.append(("agent_get", name)) or HerdrResult(False, 124, error_code="timeout", message="timed out")
             )
-            self.assertIsNone(pool.live_agent_view("dltest-agy", good_env))
+            self.assertEqual(
+                pool.live_agent_view("dltest-agy", good_env),
+                {"state": "unknown", "reason": "timeout: timed out", "background": None},
+            )
             self.assertEqual(self.herdr.calls_named("agent_get"), [("agent_get", "dltest-agy")])
             self.herdr.agent_get = orig_get
 
@@ -385,6 +443,116 @@ class AgentPoolTest(unittest.TestCase):
             {"state": "blocked-start", "reason": "agy waits for a confirmation", "background": None},
         )
         self.assertEqual((sess_only_dir / "status.json").read_bytes(), only_before)
+
+    def test_live_agent_view_checks_pane_ownership_before_pane_fallback(self):
+        runs_root = self.root / "runs-live-own"
+        run1 = make_pool_run(
+            runs_root, self.repo,
+            run_kind="delegate", run_id="dl0001", reviewers=("codex",), with_orchestrator=False, phase="finished",
+            herdr_session="ai", herdr_socket_path="/tmp/ai.sock",
+        )
+        st1 = RunStatus.load(run1)
+        st1.add_agent(
+            "dl0001-codex", role="delegate", profile="codex", kind="codex", state="done",
+            tab="w1:t4", pane="w1:p4", tab_label="dl: own-check", terminal_id="term_1",
+        )
+        status_before = (run1 / "status.json").read_bytes()
+
+        run2 = make_pool_run(
+            runs_root, self.repo,
+            run_kind="delegate", run_id="dl0002", reviewers=("codex",), with_orchestrator=False, phase="delegated",
+            herdr_session="ai", herdr_socket_path="/tmp/ai.sock",
+        )
+        RunStatus.load(run2).add_agent(
+            "dl0002-codex", role="delegate", profile="codex", kind="codex", state="working",
+            tab="w1:t4", pane="w1:p4", tab_label="dl: own-check", terminal_id="term_other_run",
+        )
+
+        pool = self.make_pool(run1)
+        env = {"HERDR_SESSION": "ai", "HERDR_SOCKET_PATH": "/tmp/ai.sock"}
+        self.herdr.agent_status["dl0001-codex"] = ["gone"]
+        self.herdr.agent_status["w1:p4"] = ["working"]
+
+        # 1) Tab closed while another agent now runs on a reused pane_id -> gone, no pane_get / agent_get(pane).
+        self.herdr.calls.clear()
+        self.assertEqual(
+            pool.live_agent_view("dl0001-codex", env),
+            {"state": "gone", "reason": "agent exited", "background": None},
+        )
+        self.assertEqual(self.herdr.calls_named("agent_get"), [("agent_get", "dl0001-codex")])
+        self.assertEqual(self.herdr.calls_named("pane_get"), [])
+
+        # 2) Tab renamed by user -> foreign, returns gone without probing agent_get(pane).
+        self.herdr.calls.clear()
+        self.herdr.tab_labels["w1:t4"] = "my-work"
+        self.herdr.pane_terminals["w1:p4"] = "term_1"
+        self.herdr.pane_tabs["w1:p4"] = "w1:t4"
+        self.assertEqual(
+            pool.live_agent_view("dl0001-codex", env),
+            {"state": "gone", "reason": "agent exited", "background": None},
+        )
+        self.assertEqual(self.herdr.calls_named("agent_get"), [("agent_get", "dl0001-codex")])
+        self.assertEqual(self.herdr.calls_named("pane_get"), [])
+
+        # 3) Pane moved to another tab -> foreign, returns gone without probing agent_get(pane).
+        self.herdr.calls.clear()
+        self.herdr.tab_labels["w1:t4"] = "dl: own-check ✓"
+        self.herdr.pane_tabs["w1:p4"] = "w1:t9"
+        self.assertEqual(
+            pool.live_agent_view("dl0001-codex", env),
+            {"state": "gone", "reason": "agent exited", "background": None},
+        )
+        self.assertEqual(self.herdr.calls_named("agent_get"), [("agent_get", "dl0001-codex")])
+
+        # 4) Pane holds terminal_id recorded by another run -> foreign, returns gone without probing agent_get(pane).
+        self.herdr.calls.clear()
+        self.herdr.pane_tabs["w1:p4"] = "w1:t4"
+        self.herdr.pane_terminals["w1:p4"] = "term_other_run"
+        self.assertEqual(
+            pool.live_agent_view("dl0001-codex", env),
+            {"state": "gone", "reason": "agent exited", "background": None},
+        )
+        self.assertEqual(self.herdr.calls_named("agent_get"), [("agent_get", "dl0001-codex")])
+
+        # 5) Restored after herdr restart (unowned new terminal_id) -> still ours, probes agent_get(pane).
+        self.herdr.calls.clear()
+        self.herdr.pane_terminals["w1:p4"] = "term_after_restart"
+        self.assertEqual(
+            pool.live_agent_view("dl0001-codex", env),
+            {"state": "working", "reason": "another agent runs in its pane", "background": None},
+        )
+        self.assertEqual(
+            self.herdr.calls_named("agent_get"),
+            [("agent_get", "dl0001-codex"), ("agent_get", "w1:p4")],
+        )
+
+        # 6) tab_get or pane_get error during ownership check -> unknown (fail-closed), no agent_get(pane).
+        self.herdr.calls.clear()
+        orig_tab_get = self.herdr.tab_get
+        self.herdr.tab_get = lambda tab: HerdrResult(False, 124, error_code="timeout", message="tab timed out")
+        try:
+            self.assertEqual(
+                pool.live_agent_view("dl0001-codex", env),
+                {"state": "unknown", "reason": "timeout: tab timed out", "background": None},
+            )
+        finally:
+            self.herdr.tab_get = orig_tab_get
+        self.assertEqual(self.herdr.calls_named("agent_get"), [("agent_get", "dl0001-codex")])
+
+        self.herdr.calls.clear()
+        self.herdr.pane_get_errors["w1:p4"] = ("timeout", "pane timed out")
+        try:
+            self.assertEqual(
+                pool.live_agent_view("dl0001-codex", env),
+                {"state": "unknown", "reason": "timeout: pane timed out", "background": None},
+            )
+        finally:
+            self.herdr.pane_get_errors.pop("w1:p4", None)
+        self.assertEqual(self.herdr.calls_named("agent_get"), [("agent_get", "dl0001-codex")])
+
+        # Strictly read-only across all cases: status.json untouched and runner.log never created.
+        self.assertEqual((run1 / "status.json").read_bytes(), status_before)
+        self.assertFalse((run1 / "runner.log").exists())
 
     def test_log_commits_handles_delegate_and_non_git_runs(self):
         # Non-git run without branch/head/merge_base returns None cleanly (no KeyError).

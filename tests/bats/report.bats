@@ -122,3 +122,75 @@ EOF
   [ "$(sha256sum "$RUN/status.json" | awk '{print $1}')" = "$STATUS_SHA" ]
   [ "$(sha256sum "$RUN/runner.log" | awk '{print $1}')" = "$LOG_SHA" ]
 }
+
+@test "report --kind any: resolves single, detects ambiguity, preserves bare review default" {
+  # status and close must NOT accept --kind any
+  run "$HR" status --kind any
+  [ "$status" -eq 2 ]
+  run "$HR" close --kind any
+  [ "$status" -eq 2 ]
+
+  # Before any runs exist
+  run "$HR" report --kind any
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"no review or delegate runs"* ]]
+
+  # Launch only a delegate run
+  mkdir -p "$REPO/docs"
+  printf '# Plan\n\nTask 1.\n' > "$REPO/docs/plan.md"
+  run "$HR" delegate --json --profile codex --mode subagent --plan docs/plan.md --title "del-task"
+  [ "$status" -eq 0 ]
+  DL_RUN="$(readlink -f "$(project_dir_of)/latest-delegate")"
+
+  # Bare `report` still resolves review-only (fails when only delegate exists)
+  run "$HR" report
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"no runs"* ]]
+
+  # `report --kind any --json` resolves the sole delegate run
+  run "$HR" report --kind any --json
+  [ "$status" -eq 0 ]
+  json_has "$output" '"ambiguous" not in d and d["run_kind"]=="delegate" and d["tab_title"]=="del-task" and d["run_dir"]=="'"$DL_RUN"'"'
+
+  # Now also launch a code review -> both review and delegate are unclosed
+  run "$HR" launch --json --title "rev-task"
+  [ "$status" -eq 0 ]
+  RV_RUN="$(run_dir_of)"
+
+  # Bare `report --json` still resolves review directly (not ambiguous)
+  run "$HR" report --json
+  [ "$status" -eq 0 ]
+  json_has "$output" '"ambiguous" not in d and d["run_kind"]=="review" and d["run_dir"]=="'"$RV_RUN"'"'
+
+  # `report --kind any --json` exits 0 with ambiguous: true and both candidates
+  run "$HR" report --kind any --json
+  [ "$status" -eq 0 ]
+  json_has "$output" 'd["ambiguous"] is True and len(d["candidates"])==2 and {c["run_kind"] for c in d["candidates"]}=={"review","delegate"} and {c["tab_title"] for c in d["candidates"]}=={"rev-task","del-task"}'
+
+  # Non-JSON and --artifact on ambiguous `--kind any` exit 1 listing both candidates
+  run "$HR" report --kind any
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"rev-task"* ]]
+  [[ "$output" == *"del-task"* ]]
+  [[ "$output" == *"--kind review"* ]]
+  [[ "$output" == *"--kind delegate"* ]]
+
+  run "$HR" report --kind any --artifact report --json
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"--kind review"* ]]
+
+  # Explicit --run disambiguates `--kind any`
+  run "$HR" report --kind any --run "$DL_RUN" --json
+  [ "$status" -eq 0 ]
+  json_has "$output" '"ambiguous" not in d and d["run_kind"]=="delegate" and d["run_dir"]=="'"$DL_RUN"'"'
+
+  # Closing the review run makes the unclosed delegate unambiguous again
+  run "$HR" run finish --run "$RV_RUN"
+  [ "$status" -eq 0 ]
+  run "$HR" close --run "$RV_RUN" --json
+  [ "$status" -eq 0 ]
+
+  run "$HR" report --kind any --json
+  [ "$status" -eq 0 ]
+  json_has "$output" '"ambiguous" not in d and d["run_kind"]=="delegate" and d["run_dir"]=="'"$DL_RUN"'"'
+}

@@ -829,6 +829,55 @@ class PromptTemplatesTest(unittest.TestCase):
         self.assertIn(f'{runner} run fail dl01-codex --reason "superpowers unavailable: superpowers:executing-plans" --run "{run_dir}"', native_text)
         self.assertNotIn("{", native_text)
 
+    def test_delegate_prompt_writes_report_before_finish_with_non_blocking_fallback(self):
+        runner = "/opt/hr/bin/herdr-review"
+        run_dir = "/run"
+        values = {
+            "RUN_ID": "dl01",
+            "RUN_DIR": run_dir,
+            "RUNNER": runner,
+            "WORKDIR": "/repo",
+            "BRANCH": "feat/x",
+            "PROFILE": "codex",
+            "AGENT_NAME": "dl01-codex",
+            "MODE": "subagent",
+            "SKILL_NAME": "superpowers:subagent-driven-development",
+            "SKILL_BARE_NAME": "subagent-driven-development",
+            "SUBAGENT_GATE_RULE": "In `subagent` mode you must ALSO verify that a live subagent dispatch tool is available.",
+            "PLAN_CANONICAL": "/repo/plan.md",
+            "PLAN_FALLBACK": "(none)",
+            "DESIGN_REFERENCE": "(not provided)",
+            "CONTEXT_REFERENCE": "(not provided)",
+            "INSTRUCTIONS_REFERENCE": "(not provided)",
+            "KIND_RULES": "",
+        }
+        text = render_file(PROMPTS_DIR / "delegate.md", values)
+        section5 = text[text.index("## 5. Completion Boundary"):]
+        report_path = f"{run_dir}/report.md"
+        finish_cmd = f'{runner} run finish --run "{run_dir}"'
+
+        self.assertIn(report_path, section5)
+        self.assertIn(finish_cmd, section5)
+        # report.md instruction must come BEFORE run finish
+        self.assertLess(section5.index(report_path), section5.index(finish_cmd))
+
+        # Required Russian summary sections for report.md
+        for heading in (
+            "Выполнено",
+            "Коммиты",
+            "Проверки",
+            "Решения и замечания",
+            "Незакоммиченные файлы",
+        ):
+            self.assertIn(heading, section5)
+
+        # Explicit non-blocking fallback if writing report.md fails or is blocked
+        self.assertRegex(
+            section5,
+            rf"(?is)if writing `{re.escape(report_path)}` fails or is blocked.*do NOT stop.*still run `{re.escape(finish_cmd)}`.*print.*summary in this tab",
+        )
+        self.assertNotIn("{", text)
+
     def test_runner_with_spaces_is_single_quoted_safely_in_prompts_and_herdr_agent_prompt(self):
         self.assertEqual(runner_cmd("/opt/hr/bin/herdr-review"), "/opt/hr/bin/herdr-review")
         tricky_paths = (

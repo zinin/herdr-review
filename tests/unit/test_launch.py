@@ -126,7 +126,7 @@ class LaunchTest(unittest.TestCase):
         self.assertEqual(status["phase"], "reviewing")
         self.assertEqual(status["orchestrator"]["pane"], "w1:p2")
         tab_call = self.herdr.calls_named("tab_create")[0]
-        self.assertEqual(tab_call[3], "rv-hrtest: orch")
+        self.assertEqual(tab_call[3], "rv x: orch")
         self.assertEqual(tab_call[4]["HERDR_REVIEW_RUN"], str(run_dir))
         self.assertEqual(tab_call[4]["ANTHROPIC_AUTH_TOKEN"], "s3cret")
         self.assertEqual(self.herdr.calls_named("agent_start")[0], ("agent_start", "hrtest-orch", "claude", "w1:p2", ["--settings", session_settings((self.root / "runs").resolve()), "--model", "opus"]))
@@ -886,6 +886,37 @@ class LaunchTest(unittest.TestCase):
         spaced.write_text("#!/bin/sh\nexit 0\n")
         res = launch(LaunchOptions(), self.cfg, FakeHerdr(), ENV, self.repo, spaced, which=which_ok, run_id="hrsp01")
         self.assertEqual(res["hints"]["status"], f"'{spaced}' status latest")
+
+    def test_launch_uses_semantic_tab_title_and_explicit_title_flag(self):
+        # Default fallback from branch feat/x -> tab_title "x", label "rv x: orch"
+        res_default = self.do_launch(description="Added the thing")
+        run_dir_default = Path(res_default["run_dir"])
+        self.assertEqual(res_default["tab_title"], "x")
+        self.assertEqual(res_default["tab_label"], "rv x: orch")
+        self.assertEqual(self.herdr.calls_named("tab_create")[-1][3], "rv x: orch")
+        run_json_default = json.loads((run_dir_default / "run.json").read_text(encoding="utf-8"))
+        status_default = json.loads((run_dir_default / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(run_json_default["tab_title"], "x")
+        self.assertEqual(status_default["tab_title"], "x")
+        self.assertEqual(status_default["orchestrator"]["tab_label"], "rv x: orch")
+        self.assertEqual(status_default["orchestrator"]["terminal_id"], "term_fake_2")
+
+        # Explicit LaunchOptions(title="auth retry") -> tab_title "auth retry", label "rv auth retry: orch"
+        herdr2 = FakeHerdr()
+        res_explicit = launch(
+            LaunchOptions(title="auth retry", description="Ignored desc"),
+            self.cfg, herdr2, ENV, self.repo, self.runner, which=which_ok, run_id="hrauth",
+        )
+        run_dir_explicit = Path(res_explicit["run_dir"])
+        self.assertEqual(res_explicit["tab_title"], "auth retry")
+        self.assertEqual(res_explicit["tab_label"], "rv auth retry: orch")
+        self.assertEqual(herdr2.calls_named("tab_create")[-1][3], "rv auth retry: orch")
+        run_json_explicit = json.loads((run_dir_explicit / "run.json").read_text(encoding="utf-8"))
+        status_explicit = json.loads((run_dir_explicit / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(run_json_explicit["tab_title"], "auth retry")
+        self.assertEqual(status_explicit["tab_title"], "auth retry")
+        self.assertEqual(status_explicit["orchestrator"]["tab_label"], "rv auth retry: orch")
+        self.assertEqual(status_explicit["orchestrator"]["terminal_id"], "term_fake_2")
 
 if __name__ == "__main__":
     unittest.main()

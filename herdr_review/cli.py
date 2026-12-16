@@ -20,18 +20,29 @@ from .pool import AgentPool
 from .render import RenderError
 from .report import (
     build_report_index,
+    format_ambiguous_error,
     format_artifact_text,
     format_default_text,
     format_reviews_text,
     read_artifact,
     read_reviews,
+    select_any_candidate,
 )
 from .runner import Runner, RunnerError
 from .scope import uncommitted_counts
-from .session import RUN_KINDS, SessionError, basename_slug, project_slug, resolve_workspace, spec_for
+from .session import (
+    RUN_KINDS,
+    SessionError,
+    basename_slug,
+    matches_herdr_session,
+    project_slug,
+    resolve_workspace,
+    spec_for,
+)
 from .status import RunStatus, StatusError
 
 EXCLUSIVE_USAGE = "herdr-review exclusive [--wait SEC] [--timeout SEC] -- COMMAND [ARG...]"
+_ANY_REPORT_KINDS: tuple[str, ...] = ("review", "delegate")
 
 
 def seconds(zero_ok: bool) -> Callable[[str], float]:
@@ -83,6 +94,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--plan", help="the plan / requirements: a file path or free text (goes into the review prompt)")
     p.add_argument("--scope", choices=SCOPES,
                    help="the change under review: auto (the branch's commits, else the working tree), commits, worktree")
+    p.add_argument("--title", help="short semantic tab title (optional)")
     p.add_argument("--focus", action="store_true", help="switch to the orchestrator tab")
     p.add_argument("--json", action="store_true")
 
@@ -99,6 +111,7 @@ def build_parser() -> argparse.ArgumentParser:
     ag = p.add_mutually_exclusive_group()
     ag.add_argument("--autodecide", dest="autodecide", action="store_true", default=None)
     ag.add_argument("--no-autodecide", dest="autodecide", action="store_false")
+    p.add_argument("--title", help="short semantic tab title (optional)")
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("delegate", help="delegate plan execution to an interactive herdr tab")
@@ -110,6 +123,7 @@ def build_parser() -> argparse.ArgumentParser:
     ig = p.add_mutually_exclusive_group()
     ig.add_argument("--instructions", help="additional instructions text")
     ig.add_argument("--instructions-file", help="path to additional instructions file")
+    p.add_argument("--title", help="short semantic tab title (optional)")
     p.add_argument("--focus", action="store_true", help="switch to the delegate tab")
     p.add_argument("--json", action="store_true")
 
@@ -122,12 +136,19 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("report", help="show a run's report, metadata index, or individual artifacts")
     p.add_argument("run_pos", nargs="?", metavar="DIR", help="run directory or 'latest'")
     p.add_argument("--run", help="run directory or 'latest' (default: $HERDR_REVIEW_RUN, else latest)")
-    p.add_argument("--kind", choices=tuple(RUN_KINDS), help="run kind when resolving latest")
+    p.add_argument(
+        "--kind",
+        choices=(*RUN_KINDS, "any"),
+        help="run kind when resolving latest ('any' searches review and delegate)",
+    )
     rg = p.add_mutually_exclusive_group()
     rg.add_argument(
         "--artifact",
         metavar="NAME",
-        help="artifact to print: report, issues, decisions, plan, fix-reports, fix-report:<id>, fix-tasks, fix-task:<id>",
+        help=(
+            "artifact to print: report, issues, decisions, handoff, plan, design, context, instructions, "
+            "fix-reports, fix-report:<id>, fix-tasks, fix-task:<id>"
+        ),
     )
     rg.add_argument("--review", action="append", metavar="PROFILE", help="reviewer profile to print (repeatable)")
     p.add_argument("--json", action="store_true")
@@ -218,6 +239,14 @@ def _read_run_json(run_dir: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def _read_status_json(run_dir: Path) -> dict | None:
+    try:
+        data = json.loads((Path(run_dir) / "status.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def _run_kind_from_data(data: Mapping | None) -> str:
     if data is None:
         return "review"
@@ -235,17 +264,11 @@ def _run_kind_of(run_dir: Path) -> str:
 def _env_run_kind(run_dir: Path) -> str | None:
     """Inspect a HERDR_REVIEW_RUN directory's run_kind when --kind is passed explicitly."""
     data = _read_run_json(run_dir)
-    if data is not None:
-        raw = data.get("run_kind")
-        candidate = "review" if raw is None else raw
-        return candidate if isinstance(candidate, str) and candidate in RUN_KINDS else None
-    try:
-        st_data = json.loads((Path(run_dir) / "status.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    if data is None:
+        data = _read_status_json(run_dir)
+    if data is None:
         return None
-    if not isinstance(st_data, dict):
-        return None
-    raw = st_data.get("run_kind")
+    raw = data.get("run_kind")
     candidate = "review" if raw is None else raw
     return candidate if isinstance(candidate, str) and candidate in RUN_KINDS else None
 
@@ -308,6 +331,83 @@ def resolve_status_run_dir(
     raise RunnerError(f"no runs for this repository under {latest.parent}")
 
 
+def _probe_latest_candidate(
+    runs_dir: Path,
+    workdir: Path,
+    kind: str,
+) -> tuple[Path, RunStatus, dict | None] | None:
+    spec = spec_for(kind)
+    links: list[tuple[Path, bool]] = [(runs_dir / project_slug(workdir) / spec.latest_name, False)]
+    if kind == "review":
+        legacy = runs_dir / basename_slug(workdir) / spec.latest_name
+        if legacy != links[0][0]:
+            links.append((legacy, True))
+    for link, is_legacy in links:
+        try:
+            if not link.exists():
+                continue
+            run_dir = link.resolve()
+            if not run_dir.is_dir():
+                continue
+        except (OSError, RuntimeError):
+            continue
+        try:
+            st = RunStatus.load(run_dir)
+        except (StatusError, OSError, ValueError):
+            continue
+        raw_repo = st.data.get("repo")
+        recorded = raw_repo if isinstance(raw_repo, str) and raw_repo else None
+        if is_legacy:
+            if recorded is None or Path(recorded) != Path(workdir):
+                continue
+        elif recorded is not None and Path(recorded) != Path(workdir):
+            continue
+        run_json = _read_run_json(run_dir)
+        try:
+            actual_kind = _run_kind_from_data(run_json if run_json is not None else st.data)
+        except RunnerError:
+            continue
+        if actual_kind != kind:
+            continue
+        return run_dir, st, run_json
+    return None
+
+
+def resolve_any_report_run(
+    arg: str | None,
+    environ: Mapping[str, str],
+    cwd: Path,
+) -> tuple[Path | None, list[dict]]:
+    if arg and arg != "latest":
+        path = Path(arg).expanduser()
+        data = _read_run_json(path)
+        actual = _run_kind_from_data(data if data is not None else _read_status_json(path))
+        if actual not in _ANY_REPORT_KINDS:
+            raise RunnerError(f"{path} is a {actual} run, not review or delegate")
+        return path, []
+    if not arg and environ.get("HERDR_REVIEW_RUN"):
+        env_dir = Path(environ["HERDR_REVIEW_RUN"]).expanduser()
+        if _env_run_kind(env_dir) in _ANY_REPORT_KINDS:
+            return env_dir, []
+    try:
+        cfg = load_config(environ=environ)
+        workdir, _ = resolve_workspace(cwd, require_git=False, allow_unsafe_root=True, environ=environ)
+    except (ConfigError, SessionError) as e:
+        raise RunnerError(str(e)) from e
+    runs_dir = (Path(cwd) / cfg.settings.runs_dir).resolve()
+    project_dir = runs_dir / project_slug(workdir)
+    candidates: list[tuple[Path, RunStatus, dict | None]] = []
+    for kind in _ANY_REPORT_KINDS:
+        found = _probe_latest_candidate(runs_dir, workdir, kind)
+        if found is not None:
+            candidates.append(found)
+    if not candidates:
+        raise RunnerError(f"no review or delegate runs for this workspace under {project_dir}")
+    if len(candidates) == 1:
+        return candidates[0][0], []
+    return select_any_candidate(candidates)
+
+
 def _run_dir_arg(args: argparse.Namespace, environ: Mapping[str, str]) -> Path:
     value = getattr(args, "run", None) or environ.get("HERDR_REVIEW_RUN")
     if not value:
@@ -358,7 +458,7 @@ def cmd_launch(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
     opts = LaunchOptions(
         preset=args.preset, reviewers=reviewers, orchestrator=args.orchestrator, fixer=args.fixer, base=args.base,
         autodecide=args.autodecide, layout=args.layout, description=args.description, plan=args.plan, focus=args.focus,
-        scope=args.scope,
+        scope=args.scope, title=args.title,
     )
     result = launch(opts, cfg, Herdr(), environ, Path.cwd(), RUNNER_PATH)
     if args.json:
@@ -366,7 +466,8 @@ def cmd_launch(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
         return 0
     print(f"Запущен прогон {result['run_id']}")
     print(f"  run dir:      {result['run_dir']}")
-    print(f"  оркестратор:  {result['orchestrator']} (вкладка {result['tab']})")
+    tab_desc = f"вкладка {result['tab']} «{result['tab_label']}»" if result.get("tab_label") else f"вкладка {result['tab']}"
+    print(f"  оркестратор:  {result['orchestrator']} ({tab_desc})")
     print(f"  ревьюеры:     {', '.join(result['reviewers'])}")
     if result["skipped"]:
         print(f"  пропущены:    {', '.join(result['skipped'])}")
@@ -394,6 +495,7 @@ def cmd_design_review(args: argparse.Namespace, environ: Mapping[str, str]) -> i
         notes=args.notes,
         notes_file=args.notes_file,
         autodecide=args.autodecide,
+        title=args.title,
     )
     result = prepare_design_review(opts, cfg, Herdr(), environ, Path.cwd(), RUNNER_PATH)
     if args.json:
@@ -425,6 +527,7 @@ def cmd_delegate(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
         context_file=args.context_file,
         instructions=args.instructions,
         instructions_file=args.instructions_file,
+        title=args.title,
         focus=args.focus,
     )
     result = launch_delegate(opts, cfg, Herdr(), environ, Path.cwd(), RUNNER_PATH)
@@ -433,7 +536,8 @@ def cmd_delegate(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
         return 0
     print(f"Запущено делегирование {result['run_id']}")
     print(f"  run dir:      {result['run_dir']}")
-    print(f"  агент:        {result['profile']} ({result['agent']}, вкладка {result['tab']})")
+    tab_desc = f"вкладка {result['tab']} «{result['tab_label']}»" if result.get("tab_label") else f"вкладка {result['tab']}"
+    print(f"  агент:        {result['profile']} ({result['agent']}, {tab_desc})")
     print(f"  режим:        {result['mode']} ({result['skill']})")
     phase = result.get("phase")
     if phase and phase != "delegated":
@@ -460,7 +564,9 @@ def queue_line(state: Mapping) -> str:
         return "очередь сборок: занята — процессом, который себя не назвал"
     if state.get("run_id"):
         name = state.get("agent") or f"pid {pid}"
-        who = f"{name} (прогон {state['run_id']})"
+        raw_title = state.get("tab_title")
+        title_part = f" · {raw_title.strip()}" if isinstance(raw_title, str) and raw_title.strip() else ""
+        who = f"{name} (прогон {state['run_id']}{title_part})"
     else:
         who = f"pid {pid} вне ревью"
     line = f"очередь сборок: занята — {who}: {state.get('command')}"
@@ -508,10 +614,10 @@ def cmd_status(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
     except StatusError as e:
         raise RunnerError(str(e)) from e
     run_json = _read_run_json(run_dir)
-    run_kind = _run_kind_from_data(run_json)
+    run_kind = _run_kind_from_data(run_json if run_json is not None else st.data)
     data = copy.deepcopy(st.data)
     live_changed: set[str] = set()
-    if run_kind == "delegate" and data.get("phase") == "delegated":
+    if run_json is not None and run_kind == "delegate" and data.get("closed_at") is None and data.get("phase") in ("delegated", "finished"):
         wf = DelegateWorkflow(run_dir, read_only=True, environ=environ)
         for name, agent in data.get("agents", {}).items():
             if agent.get("role") == "delegate":
@@ -523,16 +629,27 @@ def cmd_status(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
                     agent["reason"] = view.get("reason")
                     agent["background"] = view.get("background")
     queue = exclusive.queue_state(exclusive.runs_dir_of(run_dir))
+    tab_title = None
+    for candidate in (data.get("tab_title"), run_json.get("tab_title") if run_json else None):
+        if isinstance(candidate, str) and candidate.strip():
+            tab_title = candidate.strip()
+            break
     if args.json:
         out = copy.deepcopy(data)
         out["run_dir"] = str(run_dir)
         out["run_kind"] = run_kind
+        if tab_title:
+            out["tab_title"] = tab_title
+        elif isinstance(out.get("tab_title"), str) and not out["tab_title"].strip():
+            out["tab_title"] = None
         out["exclusive"] = queue
         for n in data.get("agents", {}):
             out["agents"][n]["since_sec"] = None if n in live_changed else st.since_sec(n)
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
     print(_status_header(run_kind, data, run_json))
+    if tab_title:
+        print(f"title: {tab_title}")
     print(f"dir: {run_dir}")
     if run_kind != "delegate":
         if data.get("autodecide"):
@@ -558,13 +675,21 @@ def cmd_status(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
 
 
 def cmd_report(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
-    run_dir = resolve_status_run_dir(status_run_spec(args), environ, Path.cwd(), kind=args.kind)
+    if args.kind == "any":
+        run_dir, candidates = resolve_any_report_run(status_run_spec(args), environ, Path.cwd())
+        if run_dir is None:
+            if args.json and args.artifact is None and args.review is None:
+                print(json.dumps({"ambiguous": True, "candidates": candidates}, ensure_ascii=False, indent=2))
+                return 0
+            raise RunnerError(format_ambiguous_error(candidates))
+    else:
+        run_dir = resolve_status_run_dir(status_run_spec(args), environ, Path.cwd(), kind=args.kind)
     try:
         st = RunStatus.load(run_dir)
     except StatusError as e:
         raise RunnerError(str(e)) from e
     run_json = _read_run_json(run_dir)
-    _run_kind_from_data(run_json)
+    _run_kind_from_data(run_json if run_json is not None else st.data)
     if args.artifact is not None:
         payload = read_artifact(run_dir, st, run_json, args.artifact)
         if args.json:
@@ -580,7 +705,15 @@ def cmd_report(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
             print(format_reviews_text(payload), end="")
         return 0
     if args.json:
-        print(json.dumps(build_report_index(run_dir, st, run_json), ensure_ascii=False, indent=2))
+        same_session = matches_herdr_session(run_json, environ)
+        payload = build_report_index(
+            run_dir,
+            st,
+            run_json,
+            caller_tab=environ.get("HERDR_TAB_ID"),
+            same_session=same_session,
+        )
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
     print(format_default_text(run_dir, st, run_json), end="")
     return 0
@@ -600,7 +733,7 @@ def cmd_close(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
         if result["already_closed"]:
             print(f"уже закрыты: {', '.join(result['already_closed'])}")
         if result["left_open"]:
-            print(f"оставлены открытыми (ID теперь у чужой вкладки): {', '.join(result['left_open'])}")
+            print(f"оставлены открытыми (переименованы вами или уже не принадлежат прогону): {', '.join(result['left_open'])}")
         if result.get("exclusive_stopped"):
             print(queue_stop_line(result["exclusive_stopped"]))
         if result.get("exclusive_stopped_while_closing"):

@@ -4,9 +4,10 @@
 Environment:
   FAKE_HERDR_LOG       every invocation's argv is appended here, one line each
   FAKE_HERDR_SCENARIO  JSON file: server_down, agent_start, agent_prompt, agent_get, screens, close,
-                       labels (a tab's label as `tab get` shows it, over the one it was given)
-  FAKE_HERDR_STATE     JSON file with counters (tabs, panes, per-agent `agent get` call counts) and the
-                       label of every open tab
+                       labels (a tab's label as `tab get`/`tab list` shows it, over the one it was given),
+                       terminals (a pane's terminal_id as `pane get` shows it, over the one it was given)
+  FAKE_HERDR_STATE     JSON file with counters (tabs, panes, per-agent `agent get` call counts), open tab
+                       labels, and pane terminal_id / tab_id mappings
 """
 import fnmatch
 import json
@@ -48,6 +49,8 @@ def main():
     state_path = os.environ.get("FAKE_HERDR_STATE") or ((log + ".state") if log else "/tmp/fake-herdr.state")
     state = load(state_path, {"tabs": 1, "panes": 1, "get_calls": {}, "waited_idle": []})   # w1:t1 / w1:p1 exist (the caller's pane)
     labels = state.setdefault("labels", {})
+    terminals = state.setdefault("terminals", {})
+    pane_tabs = state.setdefault("pane_tabs", {})
 
     def save():
         with open(state_path, "w", encoding="utf-8") as f:
@@ -73,9 +76,25 @@ def main():
     if head == ["tab", "create"]:
         state["tabs"] += 1
         state["panes"] += 1
-        labels[f"w1:t{state['tabs']}"] = option(argv, "--label", "")
+        tab_id = f"w1:t{state['tabs']}"
+        pane_id = f"w1:p{state['panes']}"
+        tid = f"term_fake_{state['panes']}"
+        label = option(argv, "--label", "")
+        labels[tab_id] = label
+        terminals[pane_id] = tid
+        pane_tabs[pane_id] = tab_id
         save()
-        return ok({"type": "tab_created", "tab": {"tab_id": f"w1:t{state['tabs']}", "label": option(argv, "--label", "")}, "root_pane": {"pane_id": f"w1:p{state['panes']}"}})
+        return ok({
+            "type": "tab_created",
+            "tab": {"tab_id": tab_id, "label": label},
+            "root_pane": {"pane_id": pane_id, "terminal_id": tid},
+        })
+    if head == ["tab", "list"]:
+        tabs = []
+        for tab_id, lbl in labels.items():
+            override = lookup(scenario.get("labels"), tab_id)
+            tabs.append({"tab_id": tab_id, "label": lbl if override is None else override, "workspace_id": "w1"})
+        return ok({"type": "tab_list", "tabs": tabs})
     if head == ["tab", "get"]:
         tab = argv[2]
         if tab not in labels:
@@ -91,8 +110,27 @@ def main():
         return ok({"type": "ok"})
     if head == ["pane", "split"]:
         state["panes"] += 1
+        pane_id = f"w1:p{state['panes']}"
+        tid = f"term_fake_{state['panes']}"
+        parent = option(argv, "--pane")
+        terminals[pane_id] = tid
+        if parent in pane_tabs:
+            pane_tabs[pane_id] = pane_tabs[parent]
         save()
-        return ok({"type": "pane_info", "pane": {"pane_id": f"w1:p{state['panes']}"}})
+        return ok({"type": "pane_info", "pane": {"pane_id": pane_id, "terminal_id": tid}})
+    if head == ["pane", "get"]:
+        pane = argv[2]
+        if pane not in terminals:
+            return err("pane_not_found", f"pane {pane} not found")
+        tid = lookup(scenario.get("terminals"), pane)
+        return ok({
+            "type": "pane_info",
+            "pane": {
+                "pane_id": pane,
+                "tab_id": pane_tabs.get(pane),
+                "terminal_id": terminals[pane] if tid is None else tid,
+            },
+        })
     if head == ["agent", "start"]:
         name = argv[2]
         e = lookup(scenario.get("agent_start"), name)
@@ -135,10 +173,24 @@ def main():
         sys.stdout.write(text if text is not None else f"screen of {target}\n")
         return 0
     if head in (["tab", "close"], ["pane", "close"]):
-        e = lookup(scenario.get("close"), argv[2])
+        target = argv[2]
+        e = lookup(scenario.get("close"), target)
         if e:
             return err(e["code"], e.get("message", e["code"]))
-        if labels.pop(argv[2], None) is not None:
+        changed = False
+        if head[0] == "tab":
+            if labels.pop(target, None) is not None:
+                changed = True
+            for p in [p for p, t in pane_tabs.items() if t == target]:
+                pane_tabs.pop(p, None)
+                terminals.pop(p, None)
+                changed = True
+        else:
+            if terminals.pop(target, None) is not None:
+                changed = True
+            if pane_tabs.pop(target, None) is not None:
+                changed = True
+        if changed:
             save()
         return ok({"type": "ok"})
     if head in (["agent", "send-keys"], ["pane", "rename"], ["tab", "focus"]):

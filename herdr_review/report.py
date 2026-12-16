@@ -13,7 +13,7 @@ from typing import Iterator, Mapping, Sequence
 from .gitutil import status_paths
 from .pool import RunnerError
 from .session import SessionError, spec_for
-from .status import RunStatus
+from .status import RunStatus, parse_iso
 
 MAX_ARTIFACT_BYTES: int = 1_048_576
 TRUNCATION_MARKER: str = f"[truncated at {MAX_ARTIFACT_BYTES} bytes]"
@@ -28,7 +28,10 @@ _SIMPLE_ARTIFACTS: dict[str, str] = {
     "report": "report.md",
     "issues": "issues.md",
     "decisions": "decisions.md",
+    "handoff": "handoff.md",
 }
+_STAGED_DOC_ROLES: tuple[str, ...] = ("design", "context", "instructions")
+_KNOWN_DOC_ROLES: tuple[str, ...] = ("plan", "design", "draft", "context", "instructions")
 
 
 def _utf8_lead_len(byte: int) -> int:
@@ -186,6 +189,14 @@ def _read_fix_task(run_root: Path, filename: str) -> tuple[str, bool] | None:
     return head, False
 
 
+def _find_staged_doc(run_root: Path, role: str) -> str | None:
+    prefix = f"{role}."
+    for name in _list_regular_files(run_root, "docs"):
+        if name == role or name.startswith(prefix):
+            return name
+    return None
+
+
 def _plan_filename(run_root: Path, run_json: Mapping | None) -> str | None:
     files = _list_regular_files(run_root, "plan")
     if not files:
@@ -199,6 +210,51 @@ def _plan_filename(run_root: Path, run_json: Mapping | None) -> str | None:
                 if preferred in files:
                     return preferred
     return files[0]
+
+
+def _plan_location(run_root: Path, run_json: Mapping | None) -> tuple[tuple[str, ...], str] | None:
+    plan_name = _plan_filename(run_root, run_json)
+    if plan_name is not None:
+        return ("plan", plan_name), plan_name
+    staged_plan = _find_staged_doc(run_root, "plan")
+    if staged_plan is not None:
+        return ("docs", staged_plan), staged_plan
+    return None
+
+
+def _sanitize_docs(run_json: Mapping | None) -> dict[str, dict[str, str | bool | None]] | None:
+    if not isinstance(run_json, Mapping):
+        return None
+    raw_docs = run_json.get("docs")
+    if not isinstance(raw_docs, Mapping):
+        return None
+    sanitized: dict[str, dict[str, str | bool | None]] = {}
+    for role in _KNOWN_DOC_ROLES:
+        entry = raw_docs.get(role)
+        if not isinstance(entry, Mapping):
+            continue
+        original = entry.get("original")
+        canonical = entry.get("canonical")
+        sanitized[role] = {
+            "original": original if isinstance(original, str) else None,
+            "canonical": canonical if isinstance(canonical, str) else None,
+            "staged": bool(entry.get("staged")),
+        }
+    return sanitized
+
+
+def _caller_is_run_tab(status: RunStatus, caller_tab: str | None, same_session: bool) -> bool:
+    if not same_session or not isinstance(caller_tab, str) or not caller_tab.strip():
+        return False
+    orch = status.data.get("orchestrator")
+    if isinstance(orch, Mapping) and orch.get("tab") == caller_tab:
+        return True
+    agents = status.data.get("agents")
+    if isinstance(agents, Mapping):
+        for agent in agents.values():
+            if isinstance(agent, Mapping) and agent.get("tab") == caller_tab:
+                return True
+    return False
 
 
 def _decisions_expected(run_root: Path) -> bool:
@@ -287,15 +343,121 @@ def _run_kind_of(run_json: Mapping | None) -> str:
         raise RunnerError(str(e)) from e
 
 
+def _normalized_tab_title(run_json: Mapping | None, status_data: Mapping | None) -> str | None:
+    rj = run_json if isinstance(run_json, Mapping) else {}
+    sd = status_data if isinstance(status_data, Mapping) else {}
+    for candidate in (rj.get("tab_title"), sd.get("tab_title")):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    return None
+
+
+def _parse_iso_timestamp(value: object) -> float | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        dt = parse_iso(text)
+        if dt.tzinfo is None or dt.utcoffset() is None:
+            return None
+        return dt.timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _status_mtime(run_dir: Path) -> float:
+    try:
+        return (Path(run_dir) / "status.json").stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _activity_sort_key(run_dir: Path, status: RunStatus) -> tuple[float, float, float]:
+    """Sort key for candidate activity: (finished_at, or started_at when finished_at is missing or unreadable; started_at; status.json mtime). The mtime stands in for a started_at that is missing or unreadable."""
+    mtime = _status_mtime(run_dir)
+    data = status.data if isinstance(status.data, Mapping) else {}
+    finished_ts = _parse_iso_timestamp(data.get("finished_at"))
+    started_ts = _parse_iso_timestamp(data.get("started_at"))
+    activity_ts = finished_ts if finished_ts is not None else started_ts
+    return (
+        activity_ts if activity_ts is not None else mtime,
+        started_ts if started_ts is not None else mtime,
+        mtime,
+    )
+
+
+def candidate_summary(run_dir: Path, status: RunStatus, run_json: Mapping | None) -> dict:
+    """Build a compact candidate descriptor for ambiguous `report --kind any` output."""
+    run_root = Path(run_dir).resolve()
+    sd = status.data if isinstance(status.data, Mapping) else {}
+    rj = run_json if isinstance(run_json, Mapping) else {}
+    run_kind = _run_kind_of(run_json if run_json is not None else sd)
+    commits = sd.get("commits")
+    run_id = sd.get("run_id") if sd.get("run_id") is not None else rj.get("run_id")
+    branch = sd.get("branch") if sd.get("branch") is not None else rj.get("branch")
+    return {
+        "run_kind": run_kind,
+        "run_id": run_id,
+        "run_dir": str(run_root),
+        "tab_title": _normalized_tab_title(run_json, sd),
+        "phase": sd.get("phase"),
+        "started_at": sd.get("started_at"),
+        "finished_at": sd.get("finished_at"),
+        "closed_at": sd.get("closed_at"),
+        "branch": branch,
+        "commits_count": len(commits) if isinstance(commits, list) else 0,
+    }
+
+
+def select_any_candidate(
+    candidates: Sequence[tuple[Path, RunStatus, Mapping | None]],
+) -> tuple[Path | None, list[dict]]:
+    """Select an unambiguous review/delegate candidate or return newest-first summaries when ambiguous."""
+    if not candidates:
+        return None, []
+    unclosed = [c for c in candidates if c[1].data.get("closed_at") is None]
+    if len(unclosed) == 1:
+        return Path(unclosed[0][0]).resolve(), []
+    if len(unclosed) > 1:
+        ranked = sorted(unclosed, key=lambda c: _activity_sort_key(c[0], c[1]), reverse=True)
+        return None, [candidate_summary(run_dir, st, rj) for run_dir, st, rj in ranked]
+    best = max(candidates, key=lambda c: _activity_sort_key(c[0], c[1]))
+    return Path(best[0]).resolve(), []
+
+
+def format_ambiguous_error(candidates: Sequence[Mapping]) -> str:
+    """Format a human-readable stderr message listing ambiguous unclosed candidates."""
+    lines = ["ambiguous runs: multiple unclosed runs exist for this workspace:"]
+    for c in candidates:
+        run_kind = c.get("run_kind") or "?"
+        run_id = c.get("run_id") or "?"
+        tab_title = c.get("tab_title")
+        phase = c.get("phase") or "?"
+        run_dir = c.get("run_dir") or "?"
+        title_part = f" [{tab_title}]" if isinstance(tab_title, str) and tab_title else ""
+        lines.append(f"  - {run_kind} {run_id}{title_part} (phase: {phase}) — {run_dir}")
+    lines.append("pass --kind review, --kind delegate, or --run <dir> to select one")
+    return "\n".join(lines)
+
+
 def _index_entry(name: str, text: str) -> dict:
     size, lines = _text_stats(text)
     return {"name": name, "bytes": size, "lines": lines}
 
 
-def build_report_index(run_dir: Path, status: RunStatus, run_json: Mapping | None) -> dict:
+def build_report_index(
+    run_dir: Path,
+    status: RunStatus,
+    run_json: Mapping | None,
+    *,
+    caller_tab: str | None = None,
+    same_session: bool = False,
+) -> dict:
     """Build compact run metadata and artifact index without exposing run.json internals."""
     run_root = Path(run_dir).resolve()
-    run_kind = _run_kind_of(run_json)
+    run_kind = _run_kind_of(run_json if run_json is not None else status.data)
     out = copy.deepcopy(status.data)
     agents = out.get("agents")
     if isinstance(agents, dict):
@@ -308,30 +470,45 @@ def build_report_index(run_dir: Path, status: RunStatus, run_json: Mapping | Non
     merge_base = out.get("merge_base")
     if not merge_base:
         merge_base = rj.get("merge_base")
+    tab_title = _normalized_tab_title(run_json, out)
 
     out["run_dir"] = str(run_root)
     out["run_kind"] = run_kind
+    out["tab_title"] = tab_title
     out["scope"] = rj.get("scope")
     out["head"] = rj.get("head")
     out["merge_base"] = merge_base if merge_base else None
     out["description"] = rj.get("description")
     out["plan"] = rj.get("plan")
+    out["mode"] = out.get("mode") or rj.get("mode") or None
+    out["skill"] = out.get("skill") or rj.get("skill") or None
+    out["docs"] = _sanitize_docs(run_json)
     out["uncommitted"] = list(raw_uncommitted) if isinstance(raw_uncommitted, list) else None
     out["uncommitted_paths"] = _uncommitted_paths(run_json)
     out["close_agents_on_finish"] = rj.get("close_agents_on_finish")
     out["decisions_expected"] = _decisions_expected(run_root)
+    out["caller_is_run_tab"] = _caller_is_run_tab(status, caller_tab, same_session)
 
     artifacts: dict[str, object] = {}
     for key, filename in _SIMPLE_ARTIFACTS.items():
         res = _read_run_file(run_root, filename)
         artifacts[key] = _index_entry(filename, res[0]) if res is not None else None
 
-    plan_name = _plan_filename(run_root, run_json)
-    if plan_name is not None:
-        plan_res = _read_run_file(run_root, "plan", plan_name)
+    plan_loc = _plan_location(run_root, run_json)
+    if plan_loc is not None:
+        plan_parts, plan_name = plan_loc
+        plan_res = _read_run_file(run_root, *plan_parts)
         artifacts["plan"] = _index_entry(plan_name, plan_res[0]) if plan_res is not None else None
     else:
         artifacts["plan"] = None
+
+    for role in _STAGED_DOC_ROLES:
+        staged_name = _find_staged_doc(run_root, role)
+        if staged_name is not None:
+            doc_res = _read_run_file(run_root, "docs", staged_name)
+            artifacts[role] = _index_entry(staged_name, doc_res[0]) if doc_res is not None else None
+        else:
+            artifacts[role] = None
 
     fix_reports: list[dict] = []
     for fix_id, filename in _discover_fix_files(run_root, _FIX_REPORT_RE):
@@ -395,15 +572,32 @@ def read_artifact(run_dir: Path, status: RunStatus, run_json: Mapping | None, se
         }
 
     if selector == "plan":
-        plan_name = _plan_filename(run_root, run_json)
-        res = _read_run_file(run_root, "plan", plan_name) if plan_name is not None else None
-        if plan_name is None or res is None:
+        plan_loc = _plan_location(run_root, run_json)
+        if plan_loc is None:
+            raise RunnerError(f"artifact 'plan' not found in {run_root}")
+        plan_parts, plan_name = plan_loc
+        res = _read_run_file(run_root, *plan_parts)
+        if res is None:
             raise RunnerError(f"artifact 'plan' not found in {run_root}")
         content, truncated = res
         return {
             "run_dir": str(run_root),
             "artifact": "plan",
             "name": plan_name,
+            "content": content,
+            "truncated": truncated,
+        }
+
+    if selector in _STAGED_DOC_ROLES:
+        staged_name = _find_staged_doc(run_root, selector)
+        res = _read_run_file(run_root, "docs", staged_name) if staged_name is not None else None
+        if staged_name is None or res is None:
+            raise RunnerError(f"artifact '{selector}' not found in {run_root}")
+        content, truncated = res
+        return {
+            "run_dir": str(run_root),
+            "artifact": selector,
+            "name": staged_name,
             "content": content,
             "truncated": truncated,
         }
@@ -468,7 +662,8 @@ def read_artifact(run_dir: Path, status: RunStatus, run_json: Mapping | None, se
 
     raise RunnerError(
         f"unknown artifact selector {selector!r} "
-        "(expected: report, issues, decisions, plan, fix-reports, fix-report:<id>, fix-tasks, fix-task:<id>)"
+        "(expected: report, issues, decisions, handoff, plan, design, context, instructions, "
+        "fix-reports, fix-report:<id>, fix-tasks, fix-task:<id>)"
     )
 
 

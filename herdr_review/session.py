@@ -10,18 +10,31 @@ import secrets
 import shutil
 import string
 import time
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable, Mapping
+from typing import Callable, Iterable, Mapping, Sequence
 
 from . import agy, gitutil
 from .config import Config, is_secretish
 from .dialogs import MCP_UNCHECKED, mcp_check, resolve_startup_dialog, screen_changed_materially
-from .herdr import Herdr, HerdrResult
+from .herdr import Herdr, HerdrResult, response_id
 from .kinds import OPENCODE_CONFIG_NAME, opencode_config, startup_args
 from .status import RunStatus
 
 RUN_ID_ALPHABET = string.ascii_lowercase + string.digits
+SINGLE_TAB_TITLE_MAX: int = 24
+MULTI_TAB_TITLE_MAX: int = 18
+KNOWN_TAB_SUFFIXES: tuple[str, ...] = ("", " ⏳", " ✓", " ✗", " ❓")
+
+_GENERIC_STEMS = {
+    "plan", "design", "spec", "draft", "readme", "notes", "context", "instructions", "untitled",
+}
+_GENERIC_BRANCHES = {"master", "main", "develop", "dev", "head"}
+_BRANCH_PREFIX_RE = re.compile(r"^(?:feat|feature|fix|bugfix|hotfix|chore|refactor|docs|task|wip)/", re.I)
+_DATE_PREFIX_RE = re.compile(r"^(?:\d{4}-\d{2}-\d{2}-|\d{8}-)")
+_ROLE_SUFFIX_RE = re.compile(r"(?:-(?:implementation-plan|plan|design|spec|draft|notes))+$", re.I)
+_STATUS_EMOJI_RE = re.compile(r"[⏳✓✗❓\ufe0f]")
 
 
 class SessionError(Exception):
@@ -92,6 +105,449 @@ def spec_for(kind_or_run: str | Mapping | None) -> RunKindSpec:
     if not isinstance(kind, str) or kind not in RUN_KINDS:
         raise SessionError(f"unknown run kind {kind!r} (expected one of: {', '.join(RUN_KINDS)})")
     return RUN_KINDS[kind]
+
+
+def title_max_len(run_kind: str, multi_model: bool = True) -> int:
+    """Maximum length of the semantic title segment for <run_kind>."""
+    if run_kind == "delegate" or (run_kind == "design-review" and not multi_model):
+        return SINGLE_TAB_TITLE_MAX
+    return MULTI_TAB_TITLE_MAX
+
+
+def matches_herdr_session(run_json: Mapping | None, environ: Mapping[str, str]) -> bool:
+    """Whether <environ> proves the caller is in the exact herdr session recorded in run.json."""
+    if not isinstance(run_json, Mapping):
+        return False
+    raw_socket = run_json.get("herdr_socket_path")
+    raw_session = run_json.get("herdr_session")
+    socket = raw_socket if isinstance(raw_socket, str) and raw_socket else None
+    session = raw_session if isinstance(raw_session, str) and raw_session else None
+    if not socket and not session:
+        return False
+    if socket:
+        if environ.get("HERDR_SOCKET_PATH") != socket:
+            return False
+        if session and environ.get("HERDR_SESSION") and environ.get("HERDR_SESSION") != session:
+            return False
+        return True
+    return environ.get("HERDR_SESSION") == session
+
+
+def strip_tab_suffix(label: str) -> str:
+    """Strip a known trailing herdr-review status suffix from a tab label."""
+    for suffix in KNOWN_TAB_SUFFIXES:
+        if suffix and label.endswith(suffix):
+            return label[:-len(suffix)]
+    return label
+
+
+def _strip_trailing_punct(s: str) -> str:
+    end = len(s)
+    while end > 0 and (s[end - 1].isspace() or unicodedata.category(s[end - 1]).startswith("P")):
+        end -= 1
+    return s[:end]
+
+
+def _trim_title(s: str, max_len: int) -> str:
+    if max_len <= 0:
+        return ""
+    if len(s) <= max_len:
+        return s
+    window = s[: max_len + 1]
+    cut = -1
+    for idx in range(len(window) - 1, -1, -1):
+        if window[idx].isspace() or window[idx] == "-":
+            cut = idx
+            break
+    if cut > 0:
+        candidate = _strip_trailing_punct(s[:cut])
+        if len(candidate) * 5 >= max_len * 3:
+            return candidate
+    return _strip_trailing_punct(s[:max_len])
+
+
+def sanitize_tab_title(raw: str | None, *, max_len: int) -> str | None:
+    """Normalize a candidate tab title: strip control chars, ':', and status emojis; trim to <max_len>."""
+    if not isinstance(raw, str) or not raw or max_len <= 0:
+        return None
+    cleaned = "".join(
+        " " if (ch == ":" or unicodedata.category(ch) == "Cc") else ch
+        for ch in raw
+    )
+    cleaned = _STATUS_EMOJI_RE.sub("", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not any(ch.isalnum() for ch in cleaned):
+        return None
+    if len(cleaned) > max_len:
+        cleaned = _trim_title(cleaned, max_len)
+    if not cleaned or not any(ch.isalnum() for ch in cleaned):
+        return None
+    return cleaned
+
+
+def _stem_title(path: str | Path | None) -> str | None:
+    if not path:
+        return None
+    if isinstance(path, str):
+        text = path.strip()
+        if not text:
+            return None
+        stem = Path(text).stem
+    elif isinstance(path, Path):
+        stem = path.stem
+    else:
+        return None
+    if not stem or stem.lower().startswith("herdr-review-"):
+        return None
+    stem = _DATE_PREFIX_RE.sub("", stem)
+    stem = _ROLE_SUFFIX_RE.sub("", stem)
+    stem = stem.strip(" -_")
+    if not stem or stem.lower() in _GENERIC_STEMS:
+        return None
+    return stem
+
+
+def file_backed_plan_path(plan_path: str | Path | None, workdir: Path) -> Path | None:
+    if not plan_path:
+        return None
+    text = str(plan_path).strip()
+    if not text or "\n" in text or "\r" in text or text == "(not provided)":
+        return None
+    try:
+        candidate = Path(text).expanduser()
+        if not candidate.is_absolute():
+            candidate = Path(workdir) / candidate
+        if candidate.is_file():
+            return candidate
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return None
+
+
+def _branch_title(branch: str | None) -> str | None:
+    if not isinstance(branch, str):
+        return None
+    name = branch.strip()
+    if not name or name.lower() in _GENERIC_BRANCHES:
+        return None
+    name = _BRANCH_PREFIX_RE.sub("", name)
+    name = name.replace("/", "-").strip(" -")
+    if not name or name.lower() in _GENERIC_BRANCHES:
+        return None
+    return name
+
+
+def _description_title(description: str | None) -> str | None:
+    if not isinstance(description, str):
+        return None
+    text = description.strip()
+    if not text or text.lower() == "(not provided)":
+        return None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped and any(ch.isalnum() for ch in stripped):
+            return stripped
+    return None
+
+
+def derive_tab_title(
+    run_kind: str,
+    *,
+    explicit_title: str | None = None,
+    plan_path: str | Path | None = None,
+    design_path: str | Path | None = None,
+    draft_path: str | Path | None = None,
+    branch: str | None = None,
+    description: str | None = None,
+    workdir: Path,
+    run_id: str,
+    multi_model: bool = True,
+) -> str:
+    """Derive a concise semantic tab title from explicit input or kind-specific fallbacks."""
+    spec = spec_for(run_kind)
+    max_len = title_max_len(spec.kind, multi_model)
+    workdir_name = Path(workdir).name
+    if spec.kind == "delegate":
+        candidates: list[str | None] = [
+            explicit_title,
+            _stem_title(plan_path),
+            _stem_title(design_path),
+            _branch_title(branch),
+            workdir_name,
+        ]
+    elif spec.kind == "design-review":
+        candidates = [
+            explicit_title,
+            _stem_title(design_path),
+            _stem_title(plan_path),
+            _stem_title(draft_path),
+            _branch_title(branch),
+            workdir_name,
+        ]
+    else:
+        candidates = [
+            explicit_title,
+            _branch_title(branch),
+            _stem_title(file_backed_plan_path(plan_path, workdir)),
+            _description_title(description),
+            workdir_name,
+        ]
+    for raw in candidates:
+        cleaned = sanitize_tab_title(raw, max_len=max_len)
+        if cleaned:
+            return cleaned
+    return sanitize_tab_title(run_id, max_len=max_len) or run_id[:max_len]
+
+
+def format_tab_label(
+    run_kind: str,
+    tab_title: str | None,
+    *,
+    run_id: str,
+    tab_prefix: str,
+    role: str,
+    profile: str | None = None,
+    multi_model: bool = True,
+) -> str:
+    """Format the base tab label (without status suffix) for new semantic runs or legacy runs."""
+    if role == "orchestrator":
+        who = "orch"
+    elif role == "fixer":
+        who = "fixer"
+    else:
+        who = profile or role
+    clean_title = tab_title.strip() if isinstance(tab_title, str) else ""
+    if not clean_title:
+        return f"{tab_prefix}-{run_id}: {who}"
+    if run_kind == "delegate":
+        return f"{tab_prefix}: {clean_title}"
+    if run_kind == "design-review" and not multi_model:
+        return f"{tab_prefix}: {clean_title}"
+    return f"{tab_prefix} {clean_title}: {who}"
+
+
+def _planned_labels_from_run(run_data: Mapping) -> list[str]:
+    raw_title = run_data.get("tab_title")
+    tab_title = raw_title.strip() if isinstance(raw_title, str) else ""
+    if not tab_title:
+        return []
+    try:
+        spec = spec_for(run_data)
+    except SessionError:
+        return []
+    run_id = run_data.get("run_id") if isinstance(run_data.get("run_id"), str) else ""
+    out: list[str] = []
+    if spec.kind == "delegate":
+        out.append(format_tab_label(
+            "delegate", tab_title, run_id=run_id, tab_prefix=spec.tab_prefix, role="delegate", multi_model=False,
+        ))
+    elif spec.kind == "design-review":
+        reviewers = run_data.get("reviewers")
+        if isinstance(reviewers, list) and reviewers:
+            multi = len(reviewers) > 1
+            for rv in reviewers:
+                prof = rv.get("profile") if isinstance(rv, Mapping) else None
+                out.append(format_tab_label(
+                    "design-review", tab_title, run_id=run_id, tab_prefix=spec.tab_prefix,
+                    role="reviewer", profile=prof if isinstance(prof, str) else None, multi_model=multi,
+                ))
+        else:
+            out.append(format_tab_label(
+                "design-review", tab_title, run_id=run_id, tab_prefix=spec.tab_prefix, role="reviewer", multi_model=False,
+            ))
+    elif spec.kind == "review":
+        out.append(format_tab_label("review", tab_title, run_id=run_id, tab_prefix=spec.tab_prefix, role="orchestrator"))
+        out.append(format_tab_label("review", tab_title, run_id=run_id, tab_prefix=spec.tab_prefix, role="fixer"))
+        reviewers = run_data.get("reviewers")
+        if isinstance(reviewers, list):
+            for rv in reviewers:
+                prof = rv.get("profile") if isinstance(rv, Mapping) else None
+                if isinstance(prof, str) and prof:
+                    out.append(format_tab_label(
+                        "review", tab_title, run_id=run_id, tab_prefix=spec.tab_prefix, role="reviewer", profile=prof,
+                    ))
+    return out
+
+
+def run_dirs(runs_dir: Path) -> list[Path]:
+    """Every run directory of every project under <runs_dir>, skipping symlinks and unreadable project dirs."""
+    out: list[Path] = []
+    for proj_dir in Path(runs_dir).iterdir():
+        try:
+            if proj_dir.is_symlink() or not proj_dir.is_dir():
+                continue
+            entries = list(proj_dir.iterdir())
+        except OSError:
+            continue
+        for run_dir in entries:
+            try:
+                if run_dir.is_symlink() or not run_dir.is_dir():
+                    continue
+            except OSError:
+                continue
+            out.append(run_dir)
+    return out
+
+
+def terminal_owner(runs_dir: Path, terminal_id: str, *, but: Path) -> Path | None:
+    """The run directory other than <but> whose status.json records <terminal_id>, or None."""
+    excluded = Path(but).resolve()
+    for run_dir in run_dirs(runs_dir):
+        try:
+            if run_dir.resolve() == excluded:
+                continue
+            data = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        orch = data.get("orchestrator")
+        if isinstance(orch, Mapping) and orch.get("terminal_id") == terminal_id:
+            return run_dir
+        agents = data.get("agents")
+        if isinstance(agents, Mapping):
+            for agent in agents.values():
+                if isinstance(agent, Mapping) and agent.get("terminal_id") == terminal_id:
+                    return run_dir
+    return None
+
+
+def collect_active_tab_labels(herdr: Herdr, runs_dir: Path, environ: Mapping[str, str]) -> set[str]:
+    """Collect normalized base tab labels from live herdr tabs and active runs that may still open tabs."""
+    labels: set[str] = set()
+    live_tab_ids: set[str] = set()
+    r = herdr.tab_list()
+    tabs = r.result.get("tabs") if (r.ok and isinstance(r.result, Mapping)) else None
+    tab_list_ok = isinstance(tabs, list)
+    if tab_list_ok:
+        for tab in tabs:
+            if isinstance(tab, Mapping):
+                tid = tab.get("tab_id")
+                if isinstance(tid, str) and tid:
+                    live_tab_ids.add(tid)
+                lbl = tab.get("label")
+                if isinstance(lbl, str) and lbl:
+                    labels.add(strip_tab_suffix(lbl))
+
+    try:
+        dirs = run_dirs(runs_dir)
+    except OSError:
+        return labels
+    for run_dir in dirs:
+        status_path = run_dir / "status.json"
+        try:
+            status_data = json.loads(status_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(status_data, dict) or status_data.get("closed_at") is not None:
+            continue
+        run_data = _read_run_json(run_dir)
+        if not matches_herdr_session(run_data, environ):
+            continue
+        # herdr listed its tabs, so a stored label adds nothing: its tab is in that list, was closed by hand, or
+        # was renamed. Only a run that may still open tabs reserves its planned names. Without the list, every
+        # unclosed run reserves its labels.
+        if tab_list_ok:
+            try:
+                spec = spec_for(run_data)
+            except SessionError:
+                continue
+            phase = status_data.get("phase")
+            if phase in spec.closable_phases:
+                continue
+            if spec.kind == "delegate":
+                if phase == "delegated":
+                    continue
+            elif spec.kind == "design-review":
+                if phase != "starting":
+                    continue
+            elif spec.kind == "review":
+                if phase != "starting":
+                    orch = status_data.get("orchestrator")
+                    orch_tab = orch.get("tab") if isinstance(orch, Mapping) else None
+                    if isinstance(orch_tab, str) and orch_tab and orch_tab not in live_tab_ids:
+                        continue
+            for lbl in _planned_labels_from_run(run_data):
+                labels.add(strip_tab_suffix(lbl))
+            continue
+        orch = status_data.get("orchestrator")
+        if isinstance(orch, Mapping):
+            lbl = orch.get("tab_label")
+            if isinstance(lbl, str) and lbl:
+                labels.add(strip_tab_suffix(lbl))
+        agents = status_data.get("agents")
+        if isinstance(agents, Mapping):
+            for agent in agents.values():
+                if isinstance(agent, Mapping):
+                    lbl = agent.get("tab_label")
+                    if isinstance(lbl, str) and lbl:
+                        labels.add(strip_tab_suffix(lbl))
+        for lbl in _planned_labels_from_run(run_data):
+            labels.add(strip_tab_suffix(lbl))
+    return labels
+
+
+def disambiguate_tab_title(
+    run_kind: str,
+    tab_title: str,
+    *,
+    active_labels: set[str],
+    workdir: Path,
+    run_id: str,
+    tab_prefix: str,
+    roles_profiles: Sequence[tuple[str, str | None]],
+    multi_model: bool = True,
+) -> str:
+    """Disambiguate <tab_title> when any proposed base label collides with <active_labels>."""
+    active = {strip_tab_suffix(lbl) for lbl in active_labels if isinstance(lbl, str)}
+
+    def collides(candidate: str) -> bool:
+        return any(
+            format_tab_label(
+                run_kind,
+                candidate,
+                run_id=run_id,
+                tab_prefix=tab_prefix,
+                role=role,
+                profile=profile,
+                multi_model=multi_model,
+            ) in active
+            for role, profile in roles_profiles
+        )
+
+    if not collides(tab_title):
+        return tab_title
+
+    max_len = title_max_len(run_kind, multi_model)
+    repo_full = sanitize_tab_title(Path(workdir).name, max_len=max_len)
+    if repo_full and repo_full.lower() != tab_title.strip().lower():
+        repo_max = max(1, max_len - 2)
+        repo_budget = min(repo_max, max(max_len // 2, max_len - 1 - len(tab_title)))
+        repo_short = repo_full if len(repo_full) <= repo_budget else sanitize_tab_title(Path(workdir).name, max_len=repo_budget)
+        if repo_short and repo_short.lower() != tab_title.strip().lower():
+            title_budget = max_len - 1 - len(repo_short)
+            title_part = tab_title if len(tab_title) <= title_budget else sanitize_tab_title(tab_title, max_len=title_budget)
+            if title_part and title_part.lower() != repo_short.lower():
+                candidate = f"{title_part}/{repo_short}"
+                if not collides(candidate):
+                    return candidate
+
+    n = 2
+    while True:
+        suffix = f" #{n}"
+        title_budget = max_len - len(suffix)
+        if title_budget > 0:
+            base = (
+                tab_title
+                if len(tab_title) <= title_budget
+                else (sanitize_tab_title(tab_title, max_len=title_budget) or tab_title[:title_budget].strip())
+            )
+            candidate = f"{base}{suffix}" if base else f"#{n}"[:max_len]
+        else:
+            candidate = f"#{n}"[:max_len]
+        if not collides(candidate):
+            return candidate
+        n += 1
 
 
 def check_herdr_env(herdr: Herdr, environ: Mapping[str, str], runner_path: Path) -> str:
@@ -289,15 +745,16 @@ def stage_text(text: str, run_dir: Path, rel_path: str) -> Path:
     return dest
 
 
-def _run_kind_of_dir(run_dir: Path) -> RunKindSpec:
-    run_file = run_dir / "run.json"
+def _read_run_json(run_dir: Path) -> dict:
     try:
-        data = json.loads(run_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return RUN_KINDS["review"]
-    if not isinstance(data, dict):
-        return RUN_KINDS["review"]
-    raw = data.get("run_kind")
+        data = json.loads((Path(run_dir) / "run.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _run_kind_of_dir(run_dir: Path) -> RunKindSpec:
+    raw = _read_run_json(run_dir).get("run_kind")
     return RUN_KINDS[raw] if isinstance(raw, str) and raw in RUN_KINDS else RUN_KINDS["review"]
 
 
@@ -312,7 +769,7 @@ def unfinished_run_entries(project_dir: Path) -> list[tuple[str, str, str]]:
             continue
         try:
             data = json.loads(st.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             continue
         if not isinstance(data, dict):
             continue
@@ -325,10 +782,13 @@ def unfinished_run_entries(project_dir: Path) -> list[tuple[str, str, str]]:
 
 def unfinished_runs(project_dir: Path) -> list[str]:
     """Warning lines worded per run kind for every unfinished run under <project_dir>."""
-    return [
-        f"{_UNFINISHED_PREFIX[kind]}: {name} ({phase})"
-        for kind, name, phase in unfinished_run_entries(project_dir)
-    ]
+    out: list[str] = []
+    base = Path(project_dir)
+    for kind, name, phase in unfinished_run_entries(base):
+        raw_title = _read_run_json(base / name).get("tab_title")
+        title_part = f" [{raw_title.strip()}]" if isinstance(raw_title, str) and raw_title.strip() else ""
+        out.append(f"{_UNFINISHED_PREFIX[kind]}: {name}{title_part} ({phase})")
+    return out
 
 
 def collect_secrets(cfg: Config, environ: Mapping[str, str]) -> list[str]:
@@ -433,7 +893,7 @@ def start_single_tab_agent(
     prompt_text: str,
     role_label: str,
     log: Callable[[str], None],
-    status_record_cb: Callable[[str, str], None],
+    on_tab_created: Callable[[str, str, str | None], None] | None = None,
     timeout_ms: int = 60000,
 ) -> tuple[str, str]:
     """Create one tab, start its agent with startup-dialog/Codex-update/agy guards, and send the initial prompt.
@@ -451,7 +911,9 @@ def start_single_tab_agent(
             pane_id = r.result["root_pane"]["pane_id"]
         except (KeyError, TypeError) as e:
             raise SessionError(f"unexpected `tab create` response: {r.text[:300]}\nRun directory: {run_dir}") from e
-        status_record_cb(tab_id, pane_id)
+        terminal_id = response_id(r.result, "root_pane", "terminal_id")
+        if on_tab_created is not None:
+            on_tab_created(tab_id, pane_id, terminal_id)
 
         r = herdr.agent_start(spec["name"], spec["kind"], pane_id, spec["args"])
         refusal = None

@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Mapping
 
 from .config import load_config
+from .herdr import response_id
 from .layout import fixer_split
 from .pool import (
     BUSY_GRACE_SEC,
@@ -13,11 +14,11 @@ from .pool import (
     AgentPool,
     RunnerError,
     check_review_file,
-    response_id,
     retry_text,
     same_commits,
     template_filler_lines,
 )
+from .session import format_tab_label
 from .status import StatusError
 
 __all__ = [
@@ -51,9 +52,19 @@ class Runner(AgentPool):
         if name in self.status.data["agents"]:
             raise RunnerError(f"fixer {name} is already started")
         env = self._agent_env(name, fx["profile"], fx["kind"])
+        base_label = format_tab_label(
+            self.run_kind,
+            self.run.get("tab_title"),
+            run_id=self.run_id,
+            tab_prefix=self.spec.tab_prefix,
+            role="fixer",
+            profile=fx["profile"],
+            multi_model=True,
+        )
+        terminal_id: str | None = None
         self.log(f"start-fixer {name} layout={self.layout}")
         if self.layout == "tabs":
-            r = self.herdr.tab_create(self.run["workspace_id"], self.repo, f"{self.spec.tab_prefix}-{self.run_id}: fixer", env)
+            r = self.herdr.tab_create(self.run["workspace_id"], self.repo, base_label, env)
             if not r.ok or not r.result:
                 raise RunnerError(f"herdr tab create failed: {r.error_code}: {r.message}")
             try:
@@ -63,6 +74,7 @@ class Runner(AgentPool):
                 if ident:
                     self.herdr.tab_close(ident)
                 raise RunnerError(f"unexpected `tab create` response: {(r.text or '')[:300]}") from e
+            terminal_id = response_id(r.result, "root_pane", "terminal_id")
         else:
             tab, orch_pane = self._orch_pane()
             step = fixer_split()
@@ -76,7 +88,11 @@ class Runner(AgentPool):
                 if ident:
                     self.herdr.pane_close(ident)
                 raise RunnerError(f"unexpected `pane split` response: {(r.text or '')[:300]}") from e
-        self.status.add_agent(name, role="fixer", profile=fx["profile"], kind=fx["kind"], state="starting", tab=tab, pane=pane, result_file=None)
+            terminal_id = response_id(r.result, "pane", "terminal_id")
+        self.status.add_agent(
+            name, role="fixer", profile=fx["profile"], kind=fx["kind"], state="starting",
+            tab=tab, pane=pane, tab_label=base_label, terminal_id=terminal_id, result_file=None,
+        )
         self._relabel(name, "starting")
         self._start_agent(name, fx, pane)
         try:
@@ -102,7 +118,11 @@ class Runner(AgentPool):
             raise RunnerError(str(e)) from e
         self._relabel_orch(" ✓")
         reviews = sum(1 for a in self.status.agents_by_role("reviewer").values() if a["state"] == "collected")
-        self.herdr.notification_show("herdr-review: готово", body=f"{self.run_id}: отзывов {reviews}, коммитов {len(data['commits'])}", sound="done")
+        self.herdr.notification_show(
+            "herdr-review: готово",
+            body=f"{self._notification_tag()}: отзывов {reviews}, коммитов {len(data['commits'])}",
+            sound="done",
+        )
         stopped = self._stop_queue_holder()          # before scratch/ goes: the command may run there
         closed: list[str] = []
         if self.run.get("close_agents_on_finish") and self.spec.auto_close_allowed:

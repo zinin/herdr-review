@@ -9,7 +9,8 @@ from pathlib import Path
 from unittest import mock
 
 from herdr_review import __version__, exclusive, gitutil
-from herdr_review.cli import build_parser, main, resolve_status_run_dir, scope_lines, status_run_spec
+from herdr_review.cli import build_parser, main, resolve_any_report_run, resolve_status_run_dir, scope_lines, status_run_spec
+from herdr_review.herdr import HerdrResult
 from herdr_review.launch import basename_slug, project_slug
 from herdr_review.runner import RunnerError
 from herdr_review.status import RunStatus
@@ -983,6 +984,240 @@ class MultiKindCliTest(unittest.TestCase):
         self.assertEqual(log_path.read_bytes(), log_before)
         self.assertEqual((dl_dir / "status.json").read_bytes(), status_before)
 
+    def test_title_flag_parsed_on_launch_delegate_and_design_review(self):
+        p = build_parser()
+        self.assertEqual(p.parse_args(["launch", "--title", "auth retry"]).title, "auth retry")
+        self.assertIsNone(p.parse_args(["launch"]).title)
+        self.assertEqual(p.parse_args(["design-review", "--design", "d.md", "--title", "spec v2"]).title, "spec v2")
+        self.assertIsNone(p.parse_args(["design-review", "--design", "d.md"]).title)
+        self.assertEqual(
+            p.parse_args(["delegate", "--profile", "codex", "--mode", "subagent", "--plan", "p.md", "--title", "tab-names"]).title,
+            "tab-names",
+        )
+        self.assertIsNone(p.parse_args(["delegate", "--profile", "codex", "--mode", "subagent", "--plan", "p.md"]).title)
+
+        # Verify cmd_launch, cmd_delegate, cmd_design_review forward title and print tab_label / title
+        out = io.StringIO()
+        launch_res = {
+            "run_id": "hr1234", "run_dir": "/r/hr1234", "orchestrator": "hr1234-orch",
+            "tab": "w1:t2", "pane": "w1:p2", "tab_title": "auth retry", "tab_label": "rv auth retry: orch",
+            "reviewers": ["codex"], "skipped": [], "base": "master", "merge_base": "0" * 40,
+            "scope": "commits", "uncommitted": [], "untracked": None, "autodecide": False, "layout": "tabs",
+            "warnings": [], "hints": {"focus": "f", "status": "s"},
+        }
+        with mock.patch.dict(os.environ, self.base_env, clear=False), \
+                mock.patch("herdr_review.cli.launch", return_value=launch_res) as mock_launch, \
+                redirect_stdout(out):
+            self.assertEqual(main(["launch", "--title", "auth retry"]), 0)
+        self.assertEqual(mock_launch.call_args.args[0].title, "auth retry")
+        self.assertIn("вкладка w1:t2 «rv auth retry: orch»", out.getvalue())
+
+        out = io.StringIO()
+        dl_res = {
+            "run_id": "dl1234", "run_dir": "/r/dl1234", "handoff_prompt": "/r/dl1234/handoff.md",
+            "workdir": "/w", "is_git": True, "branch": "feat", "head": "abc", "agent": "dl1234-codex",
+            "profile": "codex", "kind": "codex", "mode": "subagent", "skill": "superpowers:subagent-driven-development",
+            "phase": "delegated", "tab": "w1:t2", "pane": "w1:p2", "tab_title": "tab-names", "tab_label": "dl: tab-names",
+            "docs": {}, "warnings": [], "hints": {"focus": "f", "status": "s", "close": "c"},
+        }
+        with mock.patch.dict(os.environ, self.base_env, clear=False), \
+                mock.patch("herdr_review.cli.launch_delegate", return_value=dl_res) as mock_dl, \
+                redirect_stdout(out):
+            self.assertEqual(main(["delegate", "--profile", "codex", "--mode", "subagent", "--plan", "p.md", "--title", "tab-names"]), 0)
+        self.assertEqual(mock_dl.call_args.args[0].title, "tab-names")
+        self.assertIn("вкладка w1:t2 «dl: tab-names»", out.getvalue())
+
+        out = io.StringIO()
+        dr_res = {
+            "run_id": "dr1234", "run_dir": "/r/dr1234", "caller_prompt": "/r/dr1234/caller.md",
+            "workdir": "/w", "is_git": True, "branch": "feat", "reviewers": ["codex"], "skipped": [],
+            "docs": {}, "autodecide": False, "layout": "tabs", "tab_title": "spec v2", "warnings": [],
+            "hints": {"start": "st", "status": "s"},
+        }
+        with mock.patch.dict(os.environ, self.base_env, clear=False), \
+                mock.patch("herdr_review.cli.prepare_design_review", return_value=dr_res) as mock_dr, \
+                redirect_stdout(out):
+            self.assertEqual(main(["design-review", "--design", "d.md", "--title", "spec v2"]), 0)
+        self.assertEqual(mock_dr.call_args.args[0].title, "spec v2")
+
+    def test_status_overlays_live_state_on_finished_unclosed_delegate(self):
+        repo = self._make_git_repo("fin-live")
+        slug = project_slug(repo)
+        dl_dir = self._make_run(
+            slug,
+            "20261215-100001-dl0001",
+            run_kind="delegate",
+            repo=repo,
+            phase="finished",
+            symlink_name="latest-delegate",
+            extra_run={
+                "is_git": True, "branch": "feat", "mode": "subagent", "tab_title": "tab-names",
+                "worker": {"name": "dl0001-codex", "profile": "codex", "kind": "codex"},
+            },
+            extra_status={"is_git": True, "branch": "feat", "mode": "subagent", "tab_title": "tab-names"},
+        )
+        st = RunStatus.load(dl_dir)
+        st.add_agent("dl0001-codex", role="delegate", profile="codex", kind="codex", state="done", tab="w1:t2", pane="w1:p2")
+
+        # phase == "finished", closed_at is None -> live overlay runs and reports live "working"
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.base_env, clear=False), \
+                mock.patch("herdr_review.cli.Path.cwd", return_value=repo), \
+                mock.patch("herdr_review.cli.DelegateWorkflow") as mock_wf, \
+                redirect_stdout(out):
+            mock_wf.return_value.live_agent_view.return_value = {"state": "working", "reason": None, "background": None}
+            self.assertEqual(main(["status", "--kind", "delegate", "--json"]), 0)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["agents"]["dl0001-codex"]["state"], "working")
+        self.assertIsNone(payload["agents"]["dl0001-codex"]["since_sec"])
+        mock_wf.assert_called_once()
+
+        # Also check text output shows `title: tab-names`
+        out_txt = io.StringIO()
+        with mock.patch.dict(os.environ, self.base_env, clear=False), \
+                mock.patch("herdr_review.cli.Path.cwd", return_value=repo), \
+                mock.patch("herdr_review.cli.DelegateWorkflow") as mock_wf, \
+                redirect_stdout(out_txt):
+            mock_wf.return_value.live_agent_view.return_value = {"state": "working", "reason": None, "background": None}
+            self.assertEqual(main(["status", "--kind", "delegate"]), 0)
+        self.assertIn("title: tab-names", out_txt.getvalue())
+
+        # Once closed_at is set -> no live overlay is performed
+        st = RunStatus.load(dl_dir)
+        st.set("closed_at", "2026-12-15T10:15:00+00:00")
+        st.save()
+        out2 = io.StringIO()
+        with mock.patch.dict(os.environ, self.base_env, clear=False), \
+                mock.patch("herdr_review.cli.Path.cwd", return_value=repo), \
+                mock.patch("herdr_review.cli.DelegateWorkflow") as mock_wf2, \
+                redirect_stdout(out2):
+            self.assertEqual(main(["status", "--kind", "delegate", "--json"]), 0)
+        mock_wf2.assert_not_called()
+        payload2 = json.loads(out2.getvalue())
+        self.assertEqual(payload2["agents"]["dl0001-codex"]["state"], "done")
+        self.assertIsInstance(payload2["agents"]["dl0001-codex"]["since_sec"], int)
+
+    def test_status_json_shows_unknown_not_done_when_live_probe_times_out(self):
+        repo = self._make_git_repo("fin-timeout")
+        slug = project_slug(repo)
+        dl_dir = self._make_run(
+            slug,
+            "20261215-100002-dl0002",
+            run_kind="delegate",
+            repo=repo,
+            phase="finished",
+            symlink_name="latest-delegate",
+            extra_run={
+                "is_git": True, "branch": "feat", "mode": "subagent", "tab_title": "tab-names",
+                "worker": {"name": "dl0002-codex", "profile": "codex", "kind": "codex"},
+            },
+            extra_status={"is_git": True, "branch": "feat", "mode": "subagent", "tab_title": "tab-names"},
+        )
+        st = RunStatus.load(dl_dir)
+        st.add_agent("dl0002-codex", role="delegate", profile="codex", kind="codex", state="done", tab="w1:t2", pane="w1:p2")
+
+        out = io.StringIO()
+        timeout_res = HerdrResult(False, 124, error_code="timeout", message="herdr call timed out")
+        with mock.patch.dict(os.environ, self.base_env, clear=False), \
+                mock.patch("herdr_review.herdr.Herdr.agent_get", return_value=timeout_res) as mock_get, \
+                redirect_stdout(out):
+            self.assertEqual(main(["status", "--run", str(dl_dir), "--json"]), 0)
+        mock_get.assert_called_once_with("dl0002-codex")
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["agents"]["dl0002-codex"]["state"], "unknown")
+        self.assertEqual(payload["agents"]["dl0002-codex"]["reason"], "timeout: herdr call timed out")
+        self.assertIsNone(payload["agents"]["dl0002-codex"]["since_sec"])
+
+    def test_queue_line_shows_tab_title_when_present(self):
+        from herdr_review.cli import queue_line
+        base = {"held": True, "pid": 42, "agent": "hr1234-codex", "run_id": "hr1234", "command": "pytest", "since_sec": 12}
+        self.assertEqual(
+            queue_line({**base, "tab_title": "tab-names"}),
+            "очередь сборок: занята — hr1234-codex (прогон hr1234 · tab-names): pytest, 12 с",
+        )
+        self.assertEqual(
+            queue_line(base),
+            "очередь сборок: занята — hr1234-codex (прогон hr1234): pytest, 12 с",
+        )
+        self.assertEqual(
+            queue_line({**base, "tab_title": None}),
+            "очередь сборок: занята — hr1234-codex (прогон hr1234): pytest, 12 с",
+        )
+        self.assertEqual(
+            queue_line({**base, "tab_title": "   "}),
+            "очередь сборок: занята — hr1234-codex (прогон hr1234): pytest, 12 с",
+        )
+
+    def test_status_json_normalizes_tab_title_and_falls_back_to_run_json(self):
+        repo = self._make_git_repo("status-title")
+        slug = project_slug(repo)
+
+        # 1) run.json-only tab_title fallback (status.json omits tab_title)
+        run_only = self._make_run(
+            slug,
+            "20261216-100001-hr0001",
+            run_kind="review",
+            repo=repo,
+            phase="finished",
+            extra_run={"tab_title": "  from-run  "},
+        )
+        out_json = io.StringIO()
+        out_txt = io.StringIO()
+        with redirect_stdout(out_json):
+            self.assertEqual(main(["status", "--run", str(run_only), "--json"]), 0)
+        with redirect_stdout(out_txt):
+            self.assertEqual(main(["status", "--run", str(run_only)]), 0)
+        self.assertEqual(json.loads(out_json.getvalue())["tab_title"], "from-run")
+        self.assertIn("title: from-run", out_txt.getvalue())
+
+        # 2) Whitespace-only status.json tab_title falls back to run.json tab_title in --json
+        ws_with_run = self._make_run(
+            slug,
+            "20261216-100002-hr0002",
+            run_kind="review",
+            repo=repo,
+            phase="finished",
+            extra_run={"tab_title": "  fallback-title  "},
+            extra_status={"tab_title": "   \t "},
+        )
+        out_json = io.StringIO()
+        with redirect_stdout(out_json):
+            self.assertEqual(main(["status", "--run", str(ws_with_run), "--json"]), 0)
+        self.assertEqual(json.loads(out_json.getvalue())["tab_title"], "fallback-title")
+
+        # 3) Whitespace-only status.json tab_title WITHOUT run.json tab_title normalizes to None in --json
+        ws_no_run = self._make_run(
+            slug,
+            "20261216-100003-hr0003",
+            run_kind="review",
+            repo=repo,
+            phase="finished",
+            extra_status={"tab_title": "   \t "},
+        )
+        out_json = io.StringIO()
+        out_txt = io.StringIO()
+        with redirect_stdout(out_json):
+            self.assertEqual(main(["status", "--run", str(ws_no_run), "--json"]), 0)
+        with redirect_stdout(out_txt):
+            self.assertEqual(main(["status", "--run", str(ws_no_run)]), 0)
+        payload = json.loads(out_json.getvalue())
+        self.assertIn("tab_title", payload)
+        self.assertIsNone(payload["tab_title"])
+        self.assertNotIn("title:", out_txt.getvalue())
+
+        # 4) Legacy run with no tab_title in either file keeps tab_title absent
+        legacy = self._make_run(
+            slug,
+            "20261216-100004-hr0004",
+            run_kind="review",
+            repo=repo,
+            phase="finished",
+        )
+        out_json = io.StringIO()
+        with redirect_stdout(out_json):
+            self.assertEqual(main(["status", "--run", str(legacy), "--json"]), 0)
+        self.assertNotIn("tab_title", json.loads(out_json.getvalue()))
+
 
 class ReportCliTest(unittest.TestCase):
     def setUp(self):
@@ -1033,17 +1268,17 @@ class ReportCliTest(unittest.TestCase):
             **(extra_run or {}),
         }
         (run_dir / "run.json").write_text(json.dumps(run_json), encoding="utf-8")
-        st = RunStatus.create(
-            run_dir,
-            run_id=run_json["run_id"],
-            run_kind=run_kind,
-            repo=str(repo),
-            branch="feat/demo",
-            base="master",
-            layout="tabs",
-            phase=phase,
+        status_fields = {
+            "run_id": run_json["run_id"],
+            "run_kind": run_kind,
+            "repo": str(repo),
+            "branch": "feat/demo",
+            "base": "master",
+            "layout": "tabs",
+            "phase": phase,
             **(extra_status or {}),
-        )
+        }
+        st = RunStatus.create(run_dir, **status_fields)
         st.save()
         if symlink_name:
             link = self.runs / project / symlink_name
@@ -1323,6 +1558,594 @@ class ReportCliTest(unittest.TestCase):
                 self.assertEqual(rc, 1)
                 self.assertEqual(out.getvalue(), "")
                 self.assertIn(expected_substr, err.getvalue())
+
+    def test_cmd_report_caller_is_run_tab_and_delegate_artifacts(self):
+        from herdr_review.cli import cmd_report
+
+        repo = self._make_git_repo("dlreport")
+        slug = project_slug(repo)
+        dl_dir = self._make_run(
+            slug,
+            "20261215-120001-dl0001",
+            run_kind="delegate",
+            repo=repo,
+            symlink_name="latest-delegate",
+            extra_run={
+                "scope": None,
+                "merge_base": None,
+                "tab_title": "tab-names",
+                "mode": "subagent",
+                "skill": "superpowers:subagent-driven-development",
+                "herdr_session": "sess-1",
+                "herdr_socket_path": "/tmp/herdr.sock",
+                "docs": {
+                    "plan": {"original": "/ext/plan.md", "canonical": "/ext/plan.md", "staged": str(self.runs / "p"), "path": str(self.runs / "p")},
+                },
+            },
+            extra_status={"tab_title": "tab-names", "mode": "subagent", "skill": "superpowers:subagent-driven-development"},
+        )
+        st = RunStatus.load(dl_dir)
+        st.add_agent("dl0001-codex", role="delegate", profile="codex", kind="codex", state="done", tab="w1:t2", pane="w1:p2")
+        (dl_dir / "handoff.md").write_text("# Handoff\n", encoding="utf-8")
+        (dl_dir / "docs").mkdir()
+        (dl_dir / "docs" / "plan.md").write_text("# Plan\n", encoding="utf-8")
+        (dl_dir / "docs" / "context.md").write_text("# Context\n", encoding="utf-8")
+        (dl_dir / "docs" / "instructions.md").write_text("# Instructions\n", encoding="utf-8")
+
+        p = build_parser()
+        args = p.parse_args(["report", "--run", str(dl_dir), "--json"])
+
+        # Same session & matching tab -> caller_is_run_tab: True
+        same_env = {"HERDR_SESSION": "sess-1", "HERDR_SOCKET_PATH": "/tmp/herdr.sock", "HERDR_TAB_ID": "w1:t2"}
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(cmd_report(args, same_env), 0)
+        payload = json.loads(out.getvalue())
+        self.assertIs(payload["caller_is_run_tab"], True)
+        self.assertEqual(payload["tab_title"], "tab-names")
+
+        # Same session & different tab -> caller_is_run_tab: False
+        other_tab_env = {**same_env, "HERDR_TAB_ID": "w1:t1"}
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(cmd_report(args, other_tab_env), 0)
+        self.assertIs(json.loads(out.getvalue())["caller_is_run_tab"], False)
+
+        # Different session & same tab ID -> caller_is_run_tab: False
+        other_sess_env = {"HERDR_SESSION": "sess-2", "HERDR_SOCKET_PATH": "/tmp/other.sock", "HERDR_TAB_ID": "w1:t2"}
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(cmd_report(args, other_sess_env), 0)
+        self.assertIs(json.loads(out.getvalue())["caller_is_run_tab"], False)
+
+        # Delegate artifact selectors work through CLI
+        for sel, expected in (
+            ("handoff", "# Handoff\n"),
+            ("plan", "# Plan\n"),
+            ("context", "# Context\n"),
+            ("instructions", "# Instructions\n"),
+        ):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(cmd_report(p.parse_args(["report", "--run", str(dl_dir), "--artifact", sel]), {}), 0)
+            self.assertEqual(out.getvalue(), expected)
+
+        # Help text lists the new artifact selectors
+        help_text = io.StringIO()
+        with redirect_stdout(help_text):
+            with self.assertRaises(SystemExit):
+                p.parse_args(["report", "--help"])
+        for sel in ("handoff", "design", "context", "instructions"):
+            self.assertIn(sel, help_text.getvalue())
+
+    def test_report_kind_any_single_candidate_and_non_git_delegate(self):
+        p = build_parser()
+        # Parser accepts `--kind any` on report ONLY; status and close MUST reject it
+        self.assertEqual(p.parse_args(["report", "--kind", "any"]).kind, "any")
+        for cmd in ("status", "close"):
+            with redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx:
+                    p.parse_args([cmd, "--kind", "any"])
+            self.assertEqual(ctx.exception.code, 2)
+
+        # 0 candidates -> RunnerError with exact message
+        empty_repo = self._make_git_repo("emptyrepo")
+        with self.assertRaisesRegex(RunnerError, "no review or delegate runs for this workspace under"):
+            resolve_any_report_run(None, self.config_env, empty_repo)
+
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, self.config_env, clear=True), \
+                mock.patch("herdr_review.cli.Path.cwd", return_value=empty_repo), \
+                redirect_stderr(err):
+            self.assertEqual(main(["report", "--kind", "any", "--json"]), 1)
+        self.assertIn("no review or delegate runs for this workspace", err.getvalue())
+
+        # Only review exists -> resolves review
+        rv_repo = self._make_git_repo("onlyrv")
+        rv_dir = self._make_run(
+            project_slug(rv_repo),
+            "20261215-100001-hr0001",
+            run_kind="review",
+            repo=rv_repo,
+            symlink_name="latest",
+            extra_run={"tab_title": "rev-only"},
+            extra_status={"tab_title": "rev-only"},
+        )
+        self.assertEqual(resolve_any_report_run(None, self.config_env, rv_repo), (rv_dir, []))
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.config_env, clear=True), \
+                mock.patch("herdr_review.cli.Path.cwd", return_value=rv_repo), \
+                redirect_stdout(out):
+            self.assertEqual(main(["report", "--kind", "any", "--json"]), 0)
+        payload = json.loads(out.getvalue())
+        self.assertNotIn("ambiguous", payload)
+        self.assertEqual(payload["run_kind"], "review")
+        self.assertEqual(payload["run_dir"], str(rv_dir))
+
+        # Only delegate exists in git repo -> resolves delegate
+        dl_repo = self._make_git_repo("onlydl")
+        dl_dir = self._make_run(
+            project_slug(dl_repo),
+            "20261215-100002-dl0001",
+            run_kind="delegate",
+            repo=dl_repo,
+            symlink_name="latest-delegate",
+            extra_run={"scope": None, "merge_base": None, "tab_title": "del-only"},
+            extra_status={"tab_title": "del-only"},
+        )
+        self.assertEqual(resolve_any_report_run(None, self.config_env, dl_repo), (dl_dir, []))
+
+        # Non-git workspace with only delegate -> resolves delegate cleanly
+        nongit = (self.root / "nongit-ws").resolve()
+        nongit.mkdir()
+        ng_dir = self._make_run(
+            project_slug(nongit),
+            "20261215-100003-dl0002",
+            run_kind="delegate",
+            repo=nongit,
+            symlink_name="latest-delegate",
+            extra_run={"is_git": False, "branch": None, "scope": None, "head": None, "merge_base": None, "tab_title": "notes"},
+            extra_status={"is_git": False, "branch": None, "tab_title": "notes"},
+        )
+        self.assertEqual(resolve_any_report_run(None, self.config_env, nongit), (ng_dir, []))
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.config_env, clear=True), \
+                mock.patch("herdr_review.cli.Path.cwd", return_value=nongit), \
+                redirect_stdout(out):
+            self.assertEqual(main(["report", "--kind", "any", "--json"]), 0)
+        ng_payload = json.loads(out.getvalue())
+        self.assertEqual(ng_payload["run_kind"], "delegate")
+        self.assertEqual(ng_payload["run_dir"], str(ng_dir))
+        self.assertIsNone(ng_payload["branch"])
+
+    def test_report_kind_any_unclosed_beats_newer_closed_and_ignores_dangling_symlink(self):
+        repo = self._make_git_repo("unclosedrepo")
+        slug = project_slug(repo)
+        dl_dir = self._make_run(
+            slug,
+            "20261215-100000-dl0001",
+            run_kind="delegate",
+            repo=repo,
+            phase="delegated",
+            symlink_name="latest-delegate",
+            extra_run={"scope": None, "merge_base": None, "tab_title": "del-open"},
+            extra_status={
+                "started_at": "2026-12-15T10:00:00+00:00",
+                "finished_at": None,
+                "closed_at": None,
+                "tab_title": "del-open",
+            },
+        )
+        rv_dir = self._make_run(
+            slug,
+            "20261215-130000-hr0001",
+            run_kind="review",
+            repo=repo,
+            phase="finished",
+            symlink_name="latest",
+            extra_run={"tab_title": "rev-closed"},
+            extra_status={
+                "started_at": "2026-12-15T12:00:00+00:00",
+                "finished_at": "2026-12-15T13:00:00+00:00",
+                "closed_at": "2026-12-15T13:05:00+00:00",
+                "tab_title": "rev-closed",
+            },
+        )
+        # Unclosed earlier delegate beats newer closed review
+        self.assertEqual(resolve_any_report_run(None, self.config_env, repo), (dl_dir, []))
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.config_env, clear=True), \
+                mock.patch("herdr_review.cli.Path.cwd", return_value=repo), \
+                redirect_stdout(out):
+            self.assertEqual(main(["report", "--kind", "any", "--json"]), 0)
+        self.assertEqual(json.loads(out.getvalue())["run_dir"], str(dl_dir))
+
+        # Reverse: unclosed earlier review beats newer closed delegate
+        st_dl = RunStatus.load(dl_dir)
+        st_dl.set("phase", "finished")
+        st_dl.set("finished_at", "2026-12-15T14:00:00+00:00")
+        st_dl.set("closed_at", "2026-12-15T14:05:00+00:00")
+        st_dl.save()
+        st_rv = RunStatus.load(rv_dir)
+        st_rv.set("closed_at", None)
+        st_rv.save()
+        self.assertEqual(resolve_any_report_run(None, self.config_env, repo), (rv_dir, []))
+
+        # Dangling `latest` symlink + valid `latest-delegate` -> selects delegate without error
+        proj_dir = self.runs / slug
+        (proj_dir / "latest").unlink()
+        (proj_dir / "latest").symlink_to("20261215-999999-missing")
+        self.assertEqual(resolve_any_report_run(None, self.config_env, repo), (dl_dir, []))
+
+        # Wrong-repo `latest` target + valid `latest-delegate` -> ignores wrong repo, selects delegate
+        other_repo = self._make_git_repo("otherrepo")
+        wrong_rv = self._make_run(
+            slug,
+            "20261215-150000-hr9999",
+            run_kind="review",
+            repo=other_repo,
+            phase="finished",
+            symlink_name="latest",
+            extra_status={"closed_at": None},
+        )
+        self.assertNotEqual(wrong_rv, dl_dir)
+        self.assertEqual(resolve_any_report_run(None, self.config_env, repo), (dl_dir, []))
+
+        # Corrupt status.json on `latest` + valid `latest-delegate` -> ignores corrupt, selects delegate
+        bad_rv = proj_dir / "20261215-160000-hrbad"
+        bad_rv.mkdir()
+        (bad_rv / "status.json").write_text("{corrupt", encoding="utf-8")
+        (proj_dir / "latest").unlink()
+        (proj_dir / "latest").symlink_to(bad_rv.name)
+        self.assertEqual(resolve_any_report_run(None, self.config_env, repo), (dl_dir, []))
+
+        # Non-UTF-8 corrupted status.json on `latest` + valid `latest-delegate` -> skips non-UTF-8, selects delegate
+        non_utf8_rv = proj_dir / "20261215-160500-hrbin"
+        non_utf8_rv.mkdir()
+        (non_utf8_rv / "status.json").write_bytes(b"\xff\xfe")
+        (proj_dir / "latest").unlink()
+        (proj_dir / "latest").symlink_to(non_utf8_rv.name)
+        self.assertEqual(resolve_any_report_run(None, self.config_env, repo), (dl_dir, []))
+        out_bin = io.StringIO()
+        with mock.patch.dict(os.environ, self.config_env, clear=True), \
+                mock.patch("herdr_review.cli.Path.cwd", return_value=repo), \
+                redirect_stdout(out_bin):
+            self.assertEqual(main(["report", "--kind", "any", "--json"]), 0)
+        self.assertEqual(json.loads(out_bin.getvalue())["run_dir"], str(dl_dir))
+
+        # Explicit report against non-UTF-8 status.json exits 1 cleanly (no uncaught UnicodeDecodeError)
+        err_bin = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), redirect_stderr(err_bin):
+            self.assertEqual(main(["report", str(non_utf8_rv)]), 1)
+        self.assertIn("status.json", err_bin.getvalue())
+
+        # Stray `latest` symlink pointing at the delegate run must not cause duplicate/ambiguous result
+        (proj_dir / "latest").unlink()
+        (proj_dir / "latest").symlink_to(dl_dir.name)
+        self.assertEqual(resolve_any_report_run(None, self.config_env, repo), (dl_dir, []))
+
+        # Legacy bare-basename `latest` fallback works when project_slug has no `latest`
+        legacy_repo = self._make_git_repo("legacyapp")
+        legacy_rv = self._make_run(
+            basename_slug(legacy_repo),
+            "20261215-110000-hrleg",
+            run_kind="review",
+            repo=legacy_repo,
+            symlink_name="latest",
+        )
+        self.assertEqual(resolve_any_report_run(None, self.config_env, legacy_repo), (legacy_rv, []))
+
+        # Legacy bare-basename `latest` belonging to another checkout is ignored
+        other_legacy = self._make_git_repo("sub/legacyapp")
+        with self.assertRaisesRegex(RunnerError, "no review or delegate runs"):
+            resolve_any_report_run(None, self.config_env, other_legacy)
+
+    def test_report_kind_any_two_unclosed_returns_ambiguous_json_and_text_error(self):
+        repo = self._make_git_repo("ambigrepo")
+        slug = project_slug(repo)
+        rv_dir = self._make_run(
+            slug,
+            "20261215-130000-hr4a1b",
+            run_kind="review",
+            repo=repo,
+            phase="finished",
+            symlink_name="latest",
+            extra_run={"tab_title": "tab-names"},
+            extra_status={
+                "started_at": "2026-12-15T12:00:00+00:00",
+                "finished_at": "2026-12-15T13:00:00+00:00",
+                "closed_at": None,
+                "branch": "feat/tab-names",
+                "commits": ["111aaa", "222bbb"],
+                "tab_title": "tab-names",
+            },
+        )
+        dl_dir = self._make_run(
+            slug,
+            "20261215-120000-dlg4td",
+            run_kind="delegate",
+            repo=repo,
+            phase="finished",
+            symlink_name="latest-delegate",
+            extra_run={"scope": None, "merge_base": None, "tab_title": "tab-names"},
+            extra_status={
+                "started_at": "2026-12-15T11:00:00+00:00",
+                "finished_at": "2026-12-15T12:00:00+00:00",
+                "closed_at": None,
+                "branch": "feat/tab-names",
+                "commits": ["333ccc"],
+                "tab_title": "tab-names",
+            },
+        )
+        (rv_dir / "report.md").write_text("# Review\n", encoding="utf-8")
+        (dl_dir / "report.md").write_text("# Delegate\n", encoding="utf-8")
+
+        # --kind any --json -> exit 0 with ambiguous: True and newest-first candidates
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, self.config_env, clear=True), \
+                mock.patch("herdr_review.cli.Path.cwd", return_value=repo), \
+                mock.patch("herdr_review.cli.Herdr") as mock_herdr, \
+                redirect_stdout(out), redirect_stderr(err):
+            rc = main(["report", "--kind", "any", "--json"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(err.getvalue(), "")
+        mock_herdr.assert_not_called()
+        payload = json.loads(out.getvalue())
+        self.assertIs(payload["ambiguous"], True)
+        self.assertEqual(len(payload["candidates"]), 2)
+        expected_keys = {
+            "run_kind", "run_id", "run_dir", "tab_title", "phase",
+            "started_at", "finished_at", "closed_at", "branch", "commits_count",
+        }
+        for c in payload["candidates"]:
+            self.assertEqual(set(c), expected_keys)
+        self.assertEqual([c["run_kind"] for c in payload["candidates"]], ["review", "delegate"])
+        self.assertEqual(payload["candidates"][0]["run_id"], "hr4a1b")
+        self.assertEqual(payload["candidates"][0]["run_dir"], str(rv_dir))
+        self.assertEqual(payload["candidates"][0]["commits_count"], 2)
+        self.assertEqual(payload["candidates"][1]["run_id"], "dlg4td")
+        self.assertEqual(payload["candidates"][1]["run_dir"], str(dl_dir))
+        self.assertEqual(payload["candidates"][1]["commits_count"], 1)
+
+        # When delegate is newer than review, candidates list sorts delegate first
+        st_dl = RunStatus.load(dl_dir)
+        st_dl.set("finished_at", "2026-12-15T14:00:00+00:00")
+        st_dl.save()
+        out_rev = io.StringIO()
+        with mock.patch.dict(os.environ, self.config_env, clear=True), \
+                mock.patch("herdr_review.cli.Path.cwd", return_value=repo), \
+                redirect_stdout(out_rev):
+            self.assertEqual(main(["report", "--kind", "any", "--json"]), 0)
+        self.assertEqual([c["run_kind"] for c in json.loads(out_rev.getvalue())["candidates"]], ["delegate", "review"])
+
+        # Without --json, or with --artifact / --review (even alongside --json) -> exit 1 + both candidates on stderr
+        for argv in (
+            ["report", "--kind", "any"],
+            ["report", "--kind", "any", "--artifact", "report"],
+            ["report", "--kind", "any", "--artifact", "report", "--json"],
+            ["report", "--kind", "any", "--review", "codex"],
+            ["report", "--kind", "any", "--review", "codex", "--json"],
+        ):
+            with self.subTest(argv=argv):
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.dict(os.environ, self.config_env, clear=True), \
+                        mock.patch("herdr_review.cli.Path.cwd", return_value=repo), \
+                        redirect_stdout(out), redirect_stderr(err):
+                    rc = main(argv)
+                self.assertEqual(rc, 1)
+                self.assertEqual(out.getvalue(), "")
+                stderr = err.getvalue()
+                for needle in ("review", "hr4a1b", str(rv_dir), "delegate", "dlg4td", str(dl_dir), "--kind review", "--kind delegate", "--run"):
+                    self.assertIn(needle, stderr)
+
+    def test_report_kind_any_both_closed_picks_newest_by_activity_timestamp(self):
+        repo = self._make_git_repo("closedrepo")
+        slug = project_slug(repo)
+        rv_dir = self._make_run(
+            slug,
+            "20261215-100000-hr0001",
+            run_kind="review",
+            repo=repo,
+            phase="finished",
+            symlink_name="latest",
+            extra_status={
+                "started_at": "2026-12-15T10:00:00+00:00",
+                "finished_at": "2026-12-15T12:00:00+00:00",
+                "closed_at": "2026-12-15T12:05:00+00:00",
+            },
+        )
+        dl_dir = self._make_run(
+            slug,
+            "20261215-110000-dl0001",
+            run_kind="delegate",
+            repo=repo,
+            phase="finished",
+            symlink_name="latest-delegate",
+            extra_run={"scope": None, "merge_base": None},
+            extra_status={
+                "started_at": "2026-12-15T11:00:00+00:00",
+                "finished_at": "2026-12-15T13:00:00+00:00",
+                "closed_at": "2026-12-15T13:05:00+00:00",
+            },
+        )
+        # 1. Newer finished_at wins (delegate 13:00 > review 12:00)
+        self.assertEqual(resolve_any_report_run(None, self.config_env, repo), (dl_dir, []))
+
+        # 2. Aborted run without finished_at uses started_at (review 14:00 > delegate 13:00)
+        st_rv = RunStatus.load(rv_dir)
+        st_rv.set("phase", "aborted")
+        st_rv.set("started_at", "2026-12-15T14:00:00+00:00")
+        st_rv.set("finished_at", None)
+        st_rv.save()
+        self.assertEqual(resolve_any_report_run(None, self.config_env, repo), (rv_dir, []))
+
+        # 3. Tie on finished_at breaks by started_at (delegate started 11:30 > review started 10:00)
+        st_rv.set("phase", "finished")
+        st_rv.set("started_at", "2026-12-15T10:00:00+00:00")
+        st_rv.set("finished_at", "2026-12-15T13:00:00+00:00")
+        st_rv.save()
+        st_dl = RunStatus.load(dl_dir)
+        st_dl.set("started_at", "2026-12-15T11:30:00+00:00")
+        st_dl.set("finished_at", "2026-12-15T13:00:00+00:00")
+        st_dl.save()
+        self.assertEqual(resolve_any_report_run(None, self.config_env, repo), (dl_dir, []))
+
+        # 4. Tie on both finished_at and started_at breaks by status.json mtime
+        st_dl.set("started_at", "2026-12-15T10:00:00+00:00")
+        st_dl.save()
+        os.utime(rv_dir / "status.json", (1_700_002_000, 1_700_002_000))
+        os.utime(dl_dir / "status.json", (1_700_001_000, 1_700_001_000))
+        self.assertEqual(resolve_any_report_run(None, self.config_env, repo), (rv_dir, []))
+
+        os.utime(dl_dir / "status.json", (1_700_003_000, 1_700_003_000))
+        self.assertEqual(resolve_any_report_run(None, self.config_env, repo), (dl_dir, []))
+
+    def test_report_kind_any_explicit_run_and_herdr_review_run_and_bare_report_unchanged(self):
+        repo = self._make_git_repo("explicitrepo")
+        slug = project_slug(repo)
+        rv_dir = self._make_run(
+            slug,
+            "20261215-100000-hr0001",
+            run_kind="review",
+            repo=repo,
+            phase="finished",
+            symlink_name="latest",
+            extra_status={"started_at": "2026-12-15T10:00:00+00:00", "finished_at": "2026-12-15T10:30:00+00:00", "closed_at": None},
+        )
+        dl_dir = self._make_run(
+            slug,
+            "20261215-120000-dl0001",
+            run_kind="delegate",
+            repo=repo,
+            phase="finished",
+            symlink_name="latest-delegate",
+            extra_run={"scope": None, "merge_base": None},
+            extra_status={"started_at": "2026-12-15T12:00:00+00:00", "finished_at": "2026-12-15T12:30:00+00:00", "closed_at": None},
+        )
+        dr_dir = self._make_run(
+            slug,
+            "20261215-130000-dr0001",
+            run_kind="design-review",
+            repo=repo,
+            phase="finished",
+            symlink_name="latest-design-review",
+            extra_run={"scope": None, "head": None, "merge_base": None},
+        )
+        (rv_dir / "report.md").write_text("# Review Report\n", encoding="utf-8")
+        (dl_dir / "report.md").write_text("# Delegate Report\n", encoding="utf-8")
+        (dr_dir / "report.md").write_text("# Design Report\n", encoding="utf-8")
+
+        # Explicit --run with --kind any succeeds for review and delegate, fails for design-review
+        for target_dir, expected_text in ((rv_dir, "# Review Report\n"), (dl_dir, "# Delegate Report\n")):
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, {}, clear=True), redirect_stdout(out):
+                self.assertEqual(main(["report", "--run", str(target_dir), "--kind", "any"]), 0)
+            self.assertEqual(out.getvalue(), expected_text)
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(main(["report", "--run", str(dr_dir), "--kind", "any"]), 1)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn(f"{dr_dir} is a design-review run, not review or delegate", err.getvalue())
+
+        # HERDR_REVIEW_RUN pointing to review or delegate is honored when no explicit arg is given
+        for env_dir, expected_kind in ((rv_dir, "review"), (dl_dir, "delegate")):
+            env = {"HERDR_REVIEW_RUN": str(env_dir), "HERDR_REVIEW_CONFIG": str(self.root / "missing.yaml")}
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True), redirect_stdout(out):
+                self.assertEqual(main(["report", "--kind", "any", "--json"]), 0)
+            payload = json.loads(out.getvalue())
+            self.assertEqual(payload["run_kind"], expected_kind)
+            self.assertEqual(payload["run_dir"], str(env_dir))
+
+        # HERDR_REVIEW_RUN pointing to design-review is NOT honored by --kind any -> falls through to workspace probe
+        env_dr = {**self.config_env, "HERDR_REVIEW_RUN": str(dr_dir)}
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env_dr, clear=True), \
+                mock.patch("herdr_review.cli.Path.cwd", return_value=repo), \
+                redirect_stdout(out):
+            self.assertEqual(main(["report", "--kind", "any", "--json"]), 0)
+        self.assertIs(json.loads(out.getvalue())["ambiguous"], True)
+
+        # Bare `herdr-review report` (no --kind) still resolves review (`latest`) only, even when a newer delegate exists
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.config_env, clear=True), \
+                mock.patch("herdr_review.cli.Path.cwd", return_value=repo), \
+                redirect_stdout(out):
+            self.assertEqual(main(["report", "--json"]), 0)
+        bare_payload = json.loads(out.getvalue())
+        self.assertNotIn("ambiguous", bare_payload)
+        self.assertEqual(bare_payload["run_kind"], "review")
+        self.assertEqual(bare_payload["run_dir"], str(rv_dir))
+
+        # Bare `report` still fails when only a delegate exists (no `latest` symlink)
+        (self.runs / slug / "latest").unlink()
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, self.config_env, clear=True), \
+                mock.patch("herdr_review.cli.Path.cwd", return_value=repo), \
+                redirect_stderr(err):
+            self.assertEqual(main(["report"]), 1)
+        self.assertIn("no runs", err.getvalue())
+
+    def test_missing_run_json_falls_back_to_status_run_kind(self):
+        repo = self._make_git_repo("no-run-json")
+        slug = project_slug(repo)
+        dl_dir = self._make_run(
+            slug,
+            "20261215-140000-dl0001",
+            run_kind="delegate",
+            repo=repo,
+            phase="finished",
+            symlink_name="latest-delegate",
+            extra_status={"mode": "subagent", "closed_at": None},
+        )
+        st = RunStatus.load(dl_dir)
+        st.add_agent("dl0001-codex", role="delegate", profile="codex", kind="codex", state="done", tab="w1:t2", pane="w1:p2")
+        (dl_dir / "run.json").unlink()
+
+        dr_dir = self._make_run(
+            slug,
+            "20261215-140100-dr0001",
+            run_kind="design-review",
+            repo=repo,
+            phase="finished",
+            symlink_name="latest-design-review",
+        )
+        (dr_dir / "run.json").unlink()
+
+        # 1) report --kind any --json discovers delegate without run.json and reports run_kind == "delegate"
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.config_env, clear=True), \
+                mock.patch("herdr_review.cli.Path.cwd", return_value=repo), \
+                redirect_stdout(out):
+            self.assertEqual(main(["report", "--kind", "any", "--json"]), 0)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["run_kind"], "delegate")
+        self.assertEqual(payload["run_dir"], str(dl_dir))
+
+        # 2) status --run <dl_dir> --json reports run_kind == "delegate" and does not crash trying to build DelegateWorkflow
+        out_st = io.StringIO()
+        with mock.patch.dict(os.environ, self.config_env, clear=True), redirect_stdout(out_st):
+            self.assertEqual(main(["status", "--run", str(dl_dir), "--json"]), 0)
+        st_payload = json.loads(out_st.getvalue())
+        self.assertEqual(st_payload["run_kind"], "delegate")
+        self.assertEqual(st_payload["agents"]["dl0001-codex"]["state"], "done")
+
+        # 3) report --run <dr_dir> --kind any is refused as a design-review run even without run.json
+        out_dr, err_dr = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), redirect_stdout(out_dr), redirect_stderr(err_dr):
+            self.assertEqual(main(["report", "--run", str(dr_dir), "--kind", "any"]), 1)
+        self.assertEqual(out_dr.getvalue(), "")
+        self.assertIn(f"{dr_dir} is a design-review run, not review or delegate", err_dr.getvalue())
+
+        # 4) A run whose files name no run_kind stays a review
+        legacy_dir = self.runs / slug / "20261215-140200-hr0009"
+        legacy_dir.mkdir(parents=True)
+        RunStatus.create(legacy_dir, run_id="hr0009", repo=str(repo), phase="finished")
+        out_leg = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), redirect_stdout(out_leg):
+            self.assertEqual(main(["report", "--run", str(legacy_dir), "--kind", "any", "--json"]), 0)
+        self.assertEqual(json.loads(out_leg.getvalue())["run_kind"], "review")
 
 
 if __name__ == "__main__":

@@ -619,6 +619,122 @@ class PromptFailFixerTest(RunnerBase):
         self.assertTrue(second["was"])
         self.assertEqual(second["switched_at"], first["switched_at"])
 
+    def test_semantic_tab_labels_for_reviewers_fixer_and_orchestrator_tabs_and_grid(self):
+        # Tabs layout with tab_title in run.json and tab_label on orchestrator
+        run_dir = make_run(self.root / "sem-tabs", self.repo, layout="tabs", reviewers=("claude-opus", "codex"))
+        run_data = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+        run_data["tab_title"] = "auth-retry"
+        (run_dir / "run.json").write_text(json.dumps(run_data), encoding="utf-8")
+        st = RunStatus.load(run_dir)
+        st.set("orchestrator", {
+            "name": "hrtest-orch", "profile": "claude-opus", "kind": "claude",
+            "tab": "w1:t1", "pane": "w1:p1", "tab_label": "rv auth-retry: orch", "terminal_id": "term_orch",
+        })
+        st.save()
+        herdr = FakeHerdr()
+        herdr.tab_labels["w1:t1"] = "rv auth-retry: orch"
+        herdr.pane_terminals["w1:p1"] = "term_orch"
+        herdr.pane_tabs["w1:p1"] = "w1:t1"
+        r = Runner(run_dir, herdr=herdr, poll_sec=0, sleep=lambda s: None)
+
+        r.start_reviewers()
+        self.assertEqual([c[3] for c in herdr.calls_named("tab_create")], ["rv auth-retry: claude-opus", "rv auth-retry: codex"])
+        self.assertEqual(herdr.tab_labels["w1:t2"], "rv auth-retry: claude-opus ⏳")
+        self.assertEqual(herdr.tab_labels["w1:t3"], "rv auth-retry: codex ⏳")
+        disk = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(disk["agents"]["hrtest-claude-opus"]["tab_label"], "rv auth-retry: claude-opus")
+        self.assertEqual(disk["agents"]["hrtest-claude-opus"]["terminal_id"], "term_fake_2")
+
+        r.start_fixer()
+        self.assertEqual(herdr.calls_named("tab_create")[-1][3], "rv auth-retry: fixer")
+        disk = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(disk["agents"]["hrtest-fixer"]["tab_label"], "rv auth-retry: fixer")
+        self.assertEqual(disk["agents"]["hrtest-fixer"]["terminal_id"], "term_fake_4")
+
+        r.notify("q", sound="request")
+        self.assertEqual(herdr.tab_labels["w1:t1"], "rv auth-retry: orch ❓")
+        r.phase("disputed")
+        self.assertEqual(herdr.tab_labels["w1:t1"], "rv auth-retry: orch")
+        r.finish([])
+        self.assertEqual(herdr.tab_labels["w1:t1"], "rv auth-retry: orch ✓")
+        self.assertEqual(
+            herdr.calls_named("notification_show")[-1],
+            ("notification_show", "herdr-review: готово", "auth-retry: отзывов 0, коммитов 0", "done"),
+        )
+
+        # Grid layout stores tab_label and renames panes with semantic format
+        grid_dir = make_run(self.root / "sem-grid", self.repo, layout="grid", reviewers=("codex",))
+        grid_run = json.loads((grid_dir / "run.json").read_text(encoding="utf-8"))
+        grid_run["tab_title"] = "auth-retry"
+        (grid_dir / "run.json").write_text(json.dumps(grid_run), encoding="utf-8")
+        herdr_g = FakeHerdr()
+        herdr_g.tab_labels["w1:t1"] = "rv auth-retry: orch"
+        rg = Runner(grid_dir, herdr=herdr_g, poll_sec=0, sleep=lambda s: None)
+        rg.start_reviewers()
+        self.assertIn(("pane_rename", "w1:p2", "rv auth-retry: codex ⏳"), herdr_g.calls)
+        rg.start_fixer()
+        self.assertIn(("pane_rename", "w1:p3", "rv auth-retry: fixer ⏳"), herdr_g.calls)
+        grid_disk = json.loads((grid_dir / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(grid_disk["agents"]["hrtest-codex"]["tab_label"], "rv auth-retry: codex")
+        self.assertEqual(grid_disk["agents"]["hrtest-fixer"]["tab_label"], "rv auth-retry: fixer")
+
+    def test_orchestrator_tab_renamed_by_hand_keeps_name_and_stays_open(self):
+        self.herdr.tab_labels["w1:t1"] = "my review"
+        self.herdr.calls.clear()
+
+        out_notify = self.r.notify("herdr-review: нужен ответ", body="1/2: x", sound="request")
+        self.assertEqual(out_notify, {"shown": True, "reason": "shown"})
+        self.assertTrue(self.r.status.data["waiting_for_user"])
+        self.assertIn(("notification_show", "herdr-review: нужен ответ", "1/2: x", "request"), self.herdr.calls)
+        self.assertEqual(self.herdr.tab_labels["w1:t1"], "my review")
+
+        self.r.phase("disputed")
+        self.assertEqual(self.herdr.tab_labels["w1:t1"], "my review")
+
+        self.r.autodecide()
+        self.assertEqual(self.herdr.tab_labels["w1:t1"], "my review")
+
+        self.r.finish([])
+        self.assertEqual(self.herdr.tab_labels["w1:t1"], "my review")
+        self.assertEqual([c for c in self.herdr.calls_named("tab_rename") if c[1] == "w1:t1"], [])
+
+        closed = self.r.close()
+        self.assertEqual(closed["left_open"], ["w1:t1"])
+        self.assertEqual(closed["closed"], ["w1:t2"])
+        self.assertEqual(closed["failed"], {})
+
+    def test_reviewer_tab_renamed_by_hand_keeps_name_and_stays_open(self):
+        self.herdr.tab_labels["w1:t2"] = "my reviewer"
+        self.herdr.calls.clear()
+
+        out = self.r.fail("hrtest-codex", "stopped")
+        self.assertEqual(out, {"name": "hrtest-codex", "state": "failed"})
+        disk = json.loads((self.run_dir / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(disk["agents"]["hrtest-codex"]["state"], "failed")
+        self.assertEqual(self.herdr.tab_labels["w1:t2"], "my reviewer")
+        self.assertEqual(self.herdr.calls_named("tab_rename"), [])
+
+        self.r.finish([])
+        closed = self.r.close()
+        self.assertEqual(closed["left_open"], ["w1:t2"])
+        self.assertEqual(closed["closed"], ["w1:t1"])
+        self.assertEqual(closed["failed"], {})
+
+    def test_relabel_skips_rename_when_tab_get_times_out(self):
+        self.herdr.calls.clear()
+        orig_tab_get = self.herdr.tab_get
+        self.herdr.tab_get = lambda tab: HerdrResult(False, 124, error_code="timeout", message="herdr call timed out")
+        try:
+            out = self.r.fail("hrtest-codex", "stopped")
+        finally:
+            self.herdr.tab_get = orig_tab_get
+
+        self.assertEqual(out, {"name": "hrtest-codex", "state": "failed"})
+        disk = json.loads((self.run_dir / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(disk["agents"]["hrtest-codex"]["state"], "failed")
+        self.assertEqual(self.herdr.calls_named("tab_rename"), [])
+        self.assertIn("not renamed", (self.run_dir / "runner.log").read_text(encoding="utf-8"))
+
 
 class CheckReviewFileTest(unittest.TestCase):
     def test_check_review_file(self):

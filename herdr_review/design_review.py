@@ -19,7 +19,10 @@ from .scope import design_workspace_rules, exclusive_rules, kind_rules, supervis
 from .session import (
     SessionError,
     check_herdr_env,
+    collect_active_tab_labels,
     copy_private_file,
+    derive_tab_title,
+    disambiguate_tab_title,
     doc_reference,
     make_logger,
     new_run_id,
@@ -53,6 +56,7 @@ class DesignReviewOptions:
     notes: str | None = None
     notes_file: str | None = None
     autodecide: bool | None = None
+    title: str | None = None
 
 
 def _resolve_reviewers(cfg: Config, opts: DesignReviewOptions) -> list[str]:
@@ -198,6 +202,29 @@ def prepare_design_review(
 
     # ----- run directory & staging
     run_id = run_id or new_run_id(kind_spec.id_prefix)
+    multi_model = len(usable) > 1
+    raw_tab_title = derive_tab_title(
+        "design-review",
+        explicit_title=opts.title,
+        design_path=input_files["design"][0] if "design" in input_files else None,
+        plan_path=input_files["plan"][0] if "plan" in input_files else None,
+        draft_path=input_files["draft"][0] if "draft" in input_files else None,
+        branch=branch,
+        workdir=workdir,
+        run_id=run_id,
+        multi_model=multi_model,
+    )
+    active_labels = collect_active_tab_labels(herdr, runs_dir, environ)
+    tab_title = disambiguate_tab_title(
+        "design-review",
+        raw_tab_title,
+        active_labels=active_labels,
+        workdir=workdir,
+        run_id=run_id,
+        tab_prefix=kind_spec.tab_prefix,
+        roles_profiles=[("reviewer", p) for p in usable],
+        multi_model=multi_model,
+    )
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now()))
     run_dir = project_dir / f"{stamp}-{run_id}"
     try:
@@ -236,6 +263,7 @@ def prepare_design_review(
             "is_git": is_git,
             "has_head": has_head,
             "run_id": run_id,
+            "tab_title": tab_title,
             "run_dir": str(run_dir),
             "runs_dir": str(runs_dir),
             "repo": str(workdir),
@@ -307,6 +335,7 @@ def prepare_design_review(
             run_dir,
             run_id=run_id,
             run_kind="design-review",
+            tab_title=tab_title,
             is_git=is_git,
             repo=str(workdir),
             branch=branch,
@@ -333,6 +362,7 @@ def prepare_design_review(
     return {
         "run_id": run_id,
         "run_dir": str(run_dir),
+        "tab_title": tab_title,
         "caller_prompt": str(caller_path),
         "workdir": str(workdir),
         "is_git": is_git,
@@ -453,7 +483,7 @@ class DesignReviewWorkflow(AgentPool):
         reviews_count = sum(1 for a in self.status.agents_by_role("reviewer").values() if a["state"] == "collected")
         self.herdr.notification_show(
             "herdr-review: дизайн-ревью готово",
-            body=f"{self.run_id}: отзывов {reviews_count}",
+            body=f"{self._notification_tag()}: отзывов {reviews_count}",
             sound="done",
         )
         stopped = self._stop_queue_holder()

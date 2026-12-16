@@ -20,8 +20,12 @@ from .scope import kind_rules
 from .session import (
     SessionError,
     check_herdr_env,
+    collect_active_tab_labels,
     collect_secrets,
+    derive_tab_title,
+    disambiguate_tab_title,
     doc_reference,
+    format_tab_label,
     make_logger,
     new_run_id,
     profile_spec,
@@ -70,6 +74,7 @@ class DelegateOptions:
     context_file: str | None = None
     instructions: str | None = None
     instructions_file: str | None = None
+    title: str | None = None
     focus: bool = False
 
 
@@ -132,6 +137,7 @@ def launch_delegate(
 
     branch: str | None = None
     head: str | None = None
+    uncommitted: list[str] | None = None
     if is_git:
         try:
             if gitutil.ref_exists(workdir, "HEAD"):
@@ -140,6 +146,7 @@ def launch_delegate(
             else:
                 branch = gitutil.unborn_branch(workdir)
                 head = None
+            uncommitted = gitutil.status_lines(workdir)
         except gitutil.GitError as e:
             raise DelegateError(str(e)) from e
 
@@ -150,6 +157,36 @@ def launch_delegate(
 
     # ----- run directory, staging, and handoff prompt
     run_id = run_id or new_run_id(kind_spec.id_prefix)
+    raw_tab_title = derive_tab_title(
+        "delegate",
+        explicit_title=opts.title,
+        plan_path=plan_input[0],
+        design_path=optional_inputs["design"][0] if "design" in optional_inputs else None,
+        branch=branch,
+        workdir=workdir,
+        run_id=run_id,
+        multi_model=False,
+    )
+    active_labels = collect_active_tab_labels(herdr, runs_dir, environ)
+    tab_title = disambiguate_tab_title(
+        "delegate",
+        raw_tab_title,
+        active_labels=active_labels,
+        workdir=workdir,
+        run_id=run_id,
+        tab_prefix=kind_spec.tab_prefix,
+        roles_profiles=[("delegate", opts.profile)],
+        multi_model=False,
+    )
+    tab_label = format_tab_label(
+        "delegate",
+        tab_title,
+        run_id=run_id,
+        tab_prefix=kind_spec.tab_prefix,
+        role="delegate",
+        profile=opts.profile,
+        multi_model=False,
+    )
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now()))
     run_dir = project_dir / f"{stamp}-{run_id}"
     skill_name = SKILL_FOR_MODE[opts.mode]
@@ -208,12 +245,14 @@ def launch_delegate(
             "run_kind": "delegate",
             "is_git": is_git,
             "run_id": run_id,
+            "tab_title": tab_title,
             "run_dir": str(run_dir),
             "runs_dir": str(runs_dir),
             "repo": str(workdir),
             "project": project,
             "branch": branch,
             "head": head,
+            "uncommitted": uncommitted,
             "mode": opts.mode,
             "skill": skill_name,
             "layout": "tabs",
@@ -259,6 +298,7 @@ def launch_delegate(
             run_dir,
             run_id=run_id,
             run_kind="delegate",
+            tab_title=tab_title,
             is_git=is_git,
             repo=str(workdir),
             branch=branch,
@@ -298,9 +338,8 @@ def launch_delegate(
             tab_env[LAUNCH_ENV_PREFIX + name] = environ[name]
 
     prompt_text = render_file(PROMPTS_DIR / "terminal.md", {"FILE": str(handoff_path)}).strip()
-    tab_label = f"{kind_spec.tab_prefix}-{run_id}: {opts.profile}"
 
-    def record_worker(tab_id: str, pane_id: str) -> None:
+    def record_worker(tab_id: str, pane_id: str, terminal_id: str | None) -> None:
         status.add_agent(
             worker["name"],
             role="delegate",
@@ -309,6 +348,8 @@ def launch_delegate(
             state="starting",
             tab=tab_id,
             pane=pane_id,
+            tab_label=tab_label,
+            terminal_id=terminal_id,
             result_file=None,
         )
 
@@ -325,7 +366,7 @@ def launch_delegate(
             prompt_text=prompt_text,
             role_label="delegate",
             log=log,
-            status_record_cb=record_worker,
+            on_tab_created=record_worker,
             timeout_ms=DELEGATE_PROMPT_TIMEOUT_MS,
         )
     except SessionError as e:
@@ -350,6 +391,8 @@ def launch_delegate(
     return {
         "run_id": run_id,
         "run_dir": str(run_dir),
+        "tab_title": tab_title,
+        "tab_label": tab_label,
         "handoff_prompt": str(handoff_path),
         "workdir": str(workdir),
         "is_git": is_git,
@@ -399,30 +442,15 @@ class DelegateWorkflow(AgentPool):
     def _label(self, name: str, state: str) -> str:
         a = self.status.agent(name)
         if a.get("role") == "delegate" and state == "done":
-            return f"{self.spec.tab_prefix}-{self.run_id}: {a['profile']} ✓"
+            return f"{self._base_label(name)} ✓"
         return super()._label(name, state)
-
-    def _rename_tab_if_ours(self, tab: str, label: str) -> None:
-        verdict = self._check_tab(tab, "relabel", what="not renamed")
-        if verdict == "ours":
-            self.herdr.tab_rename(tab, label)
-        elif verdict not in ("gone", "foreign"):
-            self.log(f"relabel: cannot check {tab}: {verdict}; not renamed")
-
-    def _relabel(self, name: str, state: str) -> None:
-        a = self.status.agent(name)
-        label = self._label(name, state)
-        if self.layout == "tabs" and a.get("tab"):
-            self._rename_tab_if_ours(a["tab"], label)
-        elif a.get("pane"):
-            self.herdr.pane_rename(a["pane"], label)
 
     def _relabel_worker(self, suffix: str, name: str | None = None) -> None:
         worker_name = name or self._worker_name()
         if not worker_name:
             return
         a = self.status.agent(worker_name)
-        label = f"{self.spec.tab_prefix}-{self.run_id}: {a['profile']}{suffix}"
+        label = f"{self._base_label(worker_name)}{suffix}"
         if self.layout == "tabs" and a.get("tab"):
             self._rename_tab_if_ours(a["tab"], label)
         elif a.get("pane"):
@@ -479,7 +507,7 @@ class DelegateWorkflow(AgentPool):
         profile = self._worker_profile(worker_name)
         self.herdr.notification_show(
             "herdr-review: план выполнен",
-            body=f"{self.run_id} ({profile}): готово, коммитов {len(recorded)}",
+            body=f"{self._notification_tag()} ({profile}): готово, коммитов {len(recorded)}",
             sound="done",
         )
         # Never close the delegated tab even when close_agents_on_finish is True (spec.auto_close_allowed is False).
@@ -511,7 +539,7 @@ class DelegateWorkflow(AgentPool):
         profile = self._worker_profile(name)
         self.herdr.notification_show(
             "herdr-review: ошибка делегирования",
-            body=f"{self.run_id} ({profile}): {reason}",
+            body=f"{self._notification_tag()} ({profile}): {reason}",
             sound="done",
         )
         return {"name": name, "state": "failed", "phase": "failed", "reason": reason}

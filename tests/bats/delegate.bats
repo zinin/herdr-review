@@ -30,7 +30,7 @@ EOF
 
   # Clean interactive tab env: must NOT include HERDR_REVIEW_RUN, HERDR_REVIEW_AGENT, or GIT_OPTIONAL_LOCKS
   TAB_LINE="$(grep '^tab create ' "$FAKE_HERDR_LOG")"
-  [[ "$TAB_LINE" == *"--label dl-"* ]]
+  [[ "$TAB_LINE" == *"--label dl: feat"* ]]
   [[ "$TAB_LINE" == *"SECRET_TOKEN=s3cret-value"* ]]
   [[ "$TAB_LINE" != *"HERDR_REVIEW_RUN="* ]]
   [[ "$TAB_LINE" != *"HERDR_REVIEW_AGENT="* ]]
@@ -57,7 +57,7 @@ EOF
   # Request notification sets delegate waiting message and relabels worker tab
   run "$HR" run notify --title "herdr-review: нужен ответ" --body "Question" --sound request --run "$RUN"
   [ "$status" -eq 0 ]
-  grep -q 'tab rename w1:t2 dl-.*: claude-opus ❓' "$FAKE_HERDR_LOG"
+  grep -q 'tab rename w1:t2 dl: feat ❓' "$FAKE_HERDR_LOG"
   run "$HR" status --kind delegate
   [ "$status" -eq 0 ]
   [[ "$output" == *"ожидает ответа пользователя во вкладке делегата"* ]]
@@ -70,8 +70,8 @@ EOF
   run "$HR" run finish --run "$RUN"
   [ "$status" -eq 0 ]
   json_has "$output" "d['phase']=='finished' and len(d['commits'])==1 and '$HEAD_FULL'.startswith(d['commits'][0]) and d['closed']==[]"
-  grep -q 'tab rename w1:t2 dl-.*: claude-opus ✓' "$FAKE_HERDR_LOG"
-  grep -q 'notification show herdr-review: план выполнен --body dl.*готово, коммитов 1 --sound done' "$FAKE_HERDR_LOG"
+  grep -q 'tab rename w1:t2 dl: feat ✓' "$FAKE_HERDR_LOG"
+  grep -q 'notification show herdr-review: план выполнен --body feat (claude-opus): готово, коммитов 1 --sound done' "$FAKE_HERDR_LOG"
   [ "$(grep -c '^tab close ' "$FAKE_HERDR_LOG")" -eq 0 ]
 
   # Implicit close with HERDR_REVIEW_RUN pointing at delegate run MUST refuse with zero tab closes
@@ -99,7 +99,7 @@ EOF
   run "$HR" run fail "$AGENT" --reason "superpowers unavailable: superpowers:executing-plans" --run "$RUN"
   [ "$status" -eq 0 ]
   json_has "$output" 'd["state"]=="failed" and d["phase"]=="failed"'
-  grep -q 'tab rename w1:t2 dl-.*: codex ✗' "$FAKE_HERDR_LOG"
+  grep -q 'tab rename w1:t2 dl: feat ✗' "$FAKE_HERDR_LOG"
   grep -q 'notification show herdr-review: ошибка делегирования' "$FAKE_HERDR_LOG"
 
   run "$HR" status --kind delegate
@@ -112,4 +112,35 @@ EOF
   run "$HR" close "$RUN" --json
   [ "$status" -eq 0 ]
   json_has "$output" 'd["closed"]==["w1:t2"] and d["failed"]=={}'
+}
+
+@test "delegate: close leaves tab open when label matches but pane has another run's terminal_id" {
+  mkdir -p "$REPO/docs"
+  printf '# Plan\n\nTask 1.\n' > "$REPO/docs/plan.md"
+
+  run "$HR" delegate --json --profile codex --mode native --plan docs/plan.md --title same-topic
+  [ "$status" -eq 0 ]
+  json_has "$output" 'd["tab"]=="w1:t2" and d["pane"]=="w1:p2"'
+  RUN1="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["run_dir"])' "$output")"
+
+  run "$HR" delegate --json --profile codex --mode native --plan docs/plan.md --title same-topic
+  [ "$status" -eq 0 ]
+  json_has "$output" 'd["tab"]=="w1:t3" and d["pane"]=="w1:p3"'
+  RUN2="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["run_dir"])' "$output")"
+
+  run "$HR" run finish --run "$RUN1"
+  [ "$status" -eq 0 ]
+  run "$HR" run finish --run "$RUN2"
+  [ "$status" -eq 0 ]
+
+  echo '{"terminals": {"w1:p2": "term_fake_3"}}' > "$FAKE_HERDR_SCENARIO"
+  run "$HR" close --run "$RUN1" --json
+  [ "$status" -eq 0 ]
+  json_has "$output" 'd["left_open"]==["w1:t2"] and d["closed"]==[] and d["failed"]=={}'
+  [ "$(grep -c 'tab close w1:t2' "$FAKE_HERDR_LOG")" -eq 0 ]
+
+  echo '{"terminals": {"w1:p2": "term_after_restart"}}' > "$FAKE_HERDR_SCENARIO"
+  run "$HR" close --run "$RUN1" --json
+  [ "$status" -eq 0 ]
+  json_has "$output" 'd["closed"]==["w1:t2"] and d["left_open"]==[] and d["failed"]=={}'
 }
