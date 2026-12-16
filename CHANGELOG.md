@@ -2,6 +2,27 @@
 
 All notable changes to herdr-review will be documented here.
 
+## [0.12.0] - 2026-12-16
+
+### Added
+- **Semantic tab naming across `review`, `delegate`, and `design-review`** (`herdr_review/session.py`, `herdr_review/herdr.py`, `herdr_review/launch.py`, `herdr_review/delegate.py`, `herdr_review/design_review.py`, `herdr_review/pool.py`):
+  - Compact tab labels show the model/profile name only when >1 model runs simultaneously: `dl: <title>` for `delegate` (no ` ⏳` while working), `rv <title>: orch` / `rv <title>: <profile>` / `rv <title>: fixer` for `review`, and `dr: <title>` (1 reviewer) vs `dr <title>: <profile>` (2+ reviewers) for `design-review`.
+  - Explicit `--title` flag on `launch`, `delegate`, and `design-review`, plus automatic fallback derivation (from plan/design/draft filename, git branch, description, or workspace basename) and collision disambiguation (`<title>/<repo>`, then `<title> #2`, `#3`, …) against live herdr tabs (`herdr tab list`) and unclosed same-session runs.
+  - Semantic titles are surfaced in desktop notifications, unfinished-run warnings, `status` (`title: <tab_title>`), and build-queue lines (`прогон <id> · <title>`).
+- **Universal modular `/herdr-review:done` for both `review` and `delegate`** (`skills/done/SKILL.md`, `skills/done/references/review.md`, `skills/done/references/delegate.md`, `herdr_review/report.py`, `herdr_review/cli.py`, `prompts/delegate.md`):
+  - `herdr-review report --kind any` auto-selects the sole unclosed `review` or `delegate` run, returns `{"ambiguous": true, "candidates": [...]}` when both are unclosed (and exits 1 listing both in text mode), and selects the newest closed run when none are unclosed, while bare `report`, `status`, and `close` remain `review`-only.
+  - `report` exposes `caller_is_run_tab` (skipping `close` when invoked inside the run's own tab), `handoff`, and staged `docs/*` artifacts (`plan`, `design`, `context`, `instructions`) using `dir_fd` + `O_NOFOLLOW` hardening; `prompts/delegate.md` instructs workers to write `{RUN_DIR}/report.md` before `run finish`.
+  - `skills/done/SKILL.md` stays under Antigravity's 24,000-byte limit by keeping dispatch and the shared one-by-one walkthrough/apply steps in `SKILL.md` and delegating kind-specific audit protocols to `references/review.md` and `references/delegate.md`, with `delegated`-idle confirmation, resumed/replacement-agent close guards (including `idle` replacement agents), and `--literal-pathspecs` restore safety.
+
+### Changed
+- **Tab and pane ownership verification** (`herdr_review/pool.py`, `herdr_review/session.py`, `herdr_review/runner.py`):
+  - Records `tab_label` and `terminal_id` for tabs and panes, verifying both label and `herdr pane get` (`tab_id` and `terminal_id`) on `close` and every status relabel (`_rename_tab_if_ours` in `AgentPool`). Manually renamed tabs keep their user-given name even while a run is active, moved panes and multi-pane `grid` layouts are handled safely, and an unowned new `terminal_id` in a matching tab after a `herdr` restart is recognized as restored while a `terminal_id` recorded by another run stays protected (`left_open`). Legacy runs without `tab_label`/`terminal_id` fall back to `<prefix>-<run_id>:`.
+  - `cmd_status` overlays read-only live agent state on unclosed `delegate` runs in both `delegated` and `finished` phases; `live_agent_view` verifies tab/pane ownership read-only before probing a replacement agent in the pane after `agent_not_found`, and returns `unknown` on transient `herdr` errors.
+- Updated `README.md`, skill docs (`review`, `delegate`, `design-review`, `done`), and `tests/SMOKE.md` (items 21–22).
+
+### Upgrade notes
+- **Multi-host upgrade warning:** if `herdr-review` is installed in multiple hosts on the same machine (Claude Code, `agy`, Grok, Codex, OpenCode, or a shell checkout linked into `~/.local/bin/herdr-review`), update all installations together. An older `close` only recognizes `<prefix>-<run_id>:` labels and would treat new semantic tab labels as foreign, leaving tabs open while still recording `closed_at`.
+
 ## [0.11.0] - 2026-12-14
 
 ### Changed
