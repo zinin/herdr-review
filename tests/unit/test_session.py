@@ -355,7 +355,7 @@ class SessionTest(unittest.TestCase):
                         prompt_text="Read handoff.md",
                         role_label="delegate",
                         log=lambda _: None,
-                        status_record_cb=lambda t, p: recorded.append((t, p)),
+                        on_tab_created=lambda t, p, tid: recorded.append((t, p)),
                     )
 
                 msg = str(ctx.exception)
@@ -409,7 +409,7 @@ class SessionTest(unittest.TestCase):
                         prompt_text="Read handoff.md",
                         role_label="delegate",
                         log=logs.append,
-                        status_record_cb=lambda t, p: None,
+                        on_tab_created=lambda t, p, tid: None,
                     )
 
                 msg = str(ctx.exception)
@@ -446,7 +446,7 @@ class SessionTest(unittest.TestCase):
             prompt_text="Read handoff.md",
             role_label="delegate",
             log=clean_logs.append,
-            status_record_cb=lambda t, p: None,
+            on_tab_created=lambda t, p, tid: None,
         )
         self.assertEqual((tab_id, pane_id), ("w1:t2", "w1:p2"))
         self.assertEqual(len(herdr_clean.calls_named("agent_prompt")), 2)
@@ -486,7 +486,7 @@ class SessionTest(unittest.TestCase):
                         prompt_text="Read handoff.md",
                         role_label="delegate",
                         log=lambda _: None,
-                        status_record_cb=lambda t, p: None,
+                        on_tab_created=lambda t, p, tid: None,
                     )
 
                 msg = str(ctx.exception)
@@ -512,7 +512,7 @@ class SessionTest(unittest.TestCase):
             start_single_tab_agent(
                 herdr=herdr, status=status, run_dir=run_dir, workspace_id="w1", workdir=self.root,
                 spec=spec, tab_label="dl-dl0001: agy", env={}, prompt_text="Read handoff.md",
-                role_label="delegate", log=oauth_logs.append, status_record_cb=lambda t, p: None,
+                role_label="delegate", log=oauth_logs.append, on_tab_created=lambda t, p, tid: None,
             )
         self.assertIn(AGY_LOGIN_REFUSAL, str(ctx.exception))
         self.assertEqual(len(herdr.calls_named("agent_prompt")), 1)
@@ -533,7 +533,7 @@ class SessionTest(unittest.TestCase):
             start_single_tab_agent(
                 herdr=herdr_w, status=wizard_status, run_dir=wizard_dir, workspace_id="w1", workdir=self.root,
                 spec=spec_w, tab_label="dl-dl0002: agy", env={}, prompt_text="Read handoff.md",
-                role_label="delegate", log=wizard_logs.append, status_record_cb=lambda t, p: None,
+                role_label="delegate", log=wizard_logs.append, on_tab_created=lambda t, p, tid: None,
             )
         msg = str(ctx.exception)
         self.assertIn("screen changed unexpectedly", msg)
@@ -559,7 +559,7 @@ class SessionTest(unittest.TestCase):
         tab_id, pane_id = start_single_tab_agent(
             herdr=herdr_ok, status=ok_status, run_dir=ok_dir, workspace_id="w1", workdir=self.root,
             spec=spec_ok, tab_label="dl-dl0003: agy", env={}, prompt_text="Read handoff.md",
-            role_label="delegate", log=ok_logs.append, status_record_cb=lambda t, p: None,
+            role_label="delegate", log=ok_logs.append, on_tab_created=lambda t, p, tid: None,
         )
         self.assertEqual((tab_id, pane_id), ("w1:t2", "w1:p2"))
         self.assertEqual(len(herdr_ok.calls_named("agent_prompt")), 2)
@@ -579,7 +579,7 @@ class SessionTest(unittest.TestCase):
                 tab_id, pane_id = start_single_tab_agent(
                     herdr=herdr, status=status, run_dir=run_dir, workspace_id="w1", workdir=self.root,
                     spec=spec, tab_label=f"dl: {kind}", env={}, prompt_text="Read handoff.md",
-                    role_label="delegate", log=lambda _: None, status_record_cb=lambda t, p: None,
+                    role_label="delegate", log=lambda _: None, on_tab_created=lambda t, p, tid: None,
                 )
                 self.assertEqual((tab_id, pane_id), ("w1:t2", "w1:p2"))
                 self.assertEqual(len(herdr.calls_named("agent_prompt")), 1)
@@ -1283,6 +1283,31 @@ class SessionTest(unittest.TestCase):
         )
         self.assertEqual((tab_id, pane_id), ("w1:t2", "w1:p2"))
         self.assertEqual(created, [("w1:t2", "w1:p2", "term_fake_2")])
+
+    def test_collect_active_tab_labels_handles_permission_error_on_is_file(self):
+        runs_dir = self.root / "runs-perm"
+        valid_run = runs_dir / "repo-a-111111" / "20261216-000001-dr0001"
+        valid_run.mkdir(parents=True)
+        (valid_run / "run.json").write_text(
+            json.dumps({
+                "run_kind": "design-review",
+                "run_id": "dr0001",
+                "tab_title": "perm-dr",
+                "herdr_session": "sess-1",
+                "reviewers": [{"profile": "codex"}],
+            }),
+            encoding="utf-8",
+        )
+        (valid_run / "status.json").write_text(
+            json.dumps({"phase": "starting", "closed_at": None, "agents": {}}),
+            encoding="utf-8",
+        )
+        environ = {"HERDR_SESSION": "sess-1"}
+        herdr_ok = FakeHerdr()
+        herdr_ok.tab_labels["w1:t2"] = "dl: live-tab"
+        with mock.patch.object(Path, "is_file", side_effect=PermissionError("permission denied")):
+            labels = collect_active_tab_labels(herdr_ok, runs_dir, environ)
+        self.assertEqual(labels, {"dl: live-tab", "dr: perm-dr"})
 
 
 if __name__ == "__main__":

@@ -18,7 +18,7 @@ from typing import Callable, Iterable, Mapping, Sequence
 from . import agy, gitutil
 from .config import Config, is_secretish
 from .dialogs import MCP_UNCHECKED, mcp_check, resolve_startup_dialog, screen_changed_materially
-from .herdr import Herdr, HerdrResult
+from .herdr import Herdr, HerdrResult, response_id
 from .kinds import OPENCODE_CONFIG_NAME, opencode_config, startup_args
 from .status import RunStatus
 
@@ -207,7 +207,7 @@ def _stem_title(path: str | Path | None) -> str | None:
     return stem
 
 
-def _file_backed_plan_path(plan_path: str | Path | None, workdir: Path) -> Path | None:
+def file_backed_plan_path(plan_path: str | Path | None, workdir: Path) -> Path | None:
     if not plan_path:
         return None
     text = str(plan_path).strip()
@@ -288,7 +288,7 @@ def derive_tab_title(
         candidates = [
             explicit_title,
             _branch_title(branch),
-            _stem_title(_file_backed_plan_path(plan_path, workdir)),
+            _stem_title(file_backed_plan_path(plan_path, workdir)),
             _description_title(description),
             workdir_name,
         ]
@@ -404,8 +404,6 @@ def collect_active_tab_labels(herdr: Herdr, runs_dir: Path, environ: Mapping[str
             if run_dir.is_symlink() or not run_dir.is_dir():
                 continue
             status_path = run_dir / "status.json"
-            if not status_path.is_file():
-                continue
             try:
                 status_data = json.loads(status_path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
@@ -415,6 +413,9 @@ def collect_active_tab_labels(herdr: Herdr, runs_dir: Path, environ: Mapping[str
             run_data = _read_run_json(run_dir)
             if not matches_herdr_session(run_data, environ):
                 continue
+            # herdr listed its tabs, so a stored label adds nothing: its tab is in that list, was closed by hand, or
+            # was renamed. Only a run that may still open tabs reserves its planned names. Without the list, every
+            # unclosed run reserves its labels.
             if tab_list_ok:
                 try:
                     spec = spec_for(run_data)
@@ -861,7 +862,6 @@ def start_single_tab_agent(
     prompt_text: str,
     role_label: str,
     log: Callable[[str], None],
-    status_record_cb: Callable[[str, str], None] | None = None,
     on_tab_created: Callable[[str, str, str | None], None] | None = None,
     timeout_ms: int = 60000,
 ) -> tuple[str, str]:
@@ -880,12 +880,9 @@ def start_single_tab_agent(
             pane_id = r.result["root_pane"]["pane_id"]
         except (KeyError, TypeError) as e:
             raise SessionError(f"unexpected `tab create` response: {r.text[:300]}\nRun directory: {run_dir}") from e
-        raw_tid = r.result["root_pane"].get("terminal_id") if isinstance(r.result["root_pane"], Mapping) else None
-        terminal_id = raw_tid if isinstance(raw_tid, str) and raw_tid else None
+        terminal_id = response_id(r.result, "root_pane", "terminal_id")
         if on_tab_created is not None:
             on_tab_created(tab_id, pane_id, terminal_id)
-        elif status_record_cb is not None:
-            status_record_cb(tab_id, pane_id)
 
         r = herdr.agent_start(spec["name"], spec["kind"], pane_id, spec["args"])
         refusal = None

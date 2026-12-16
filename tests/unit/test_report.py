@@ -1459,6 +1459,22 @@ class ReportEngineTest(unittest.TestCase):
             self.assertEqual(selected, rv_dir.resolve())
             self.assertEqual(cands, [])
 
+    def test_build_report_index_falls_back_to_status_run_kind_when_run_json_missing(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            dl_dir = base / "dl"
+            dl_dir.mkdir()
+            st_dl = _make_status(dl_dir, run_id="dl0001", run_kind="delegate", phase="finished")
+            idx_dl = build_report_index(dl_dir, st_dl, None)
+            self.assertEqual(idx_dl["run_kind"], "delegate")
+
+            # A run whose files name no run_kind stays a review.
+            rv_dir = base / "rv"
+            rv_dir.mkdir()
+            st_rv = RunStatus.create(rv_dir, run_id="hr0001", repo="/tmp/repo", phase="finished")
+            idx_rv = build_report_index(rv_dir, st_rv, None)
+            self.assertEqual(idx_rv["run_kind"], "review")
+
 
 if __name__ == "__main__":
     unittest.main()

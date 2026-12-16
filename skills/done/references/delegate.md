@@ -25,7 +25,7 @@ git -C "<repo>" log --oneline --first-parent --no-color --no-show-signature <hea
 ```
 
       - Ask the user in plain Russian text and end your turn: explain that `run finish` was not called while the agent is `<state>`, and ask whether to mark the delegation finished (`run finish`), audit the result, and close the tab (or leave the tab open if `no-close` / `keep-open` was requested or `caller_is_run_tab` is `true`).
-      - Only after an explicit **yes** from the user → run:
+      - Only after an explicit **yes** from the user → run the `<runner> status` command above once more, since the user may have resumed the agent while the question was open. If `phase` is no longer `delegated`, start this gate again with a fresh `<runner> report --run "<run_dir>" --json`. If the worker's live `state` is now `working`, `starting`, `prompt_stalled`, `blocked`, `blocked-start` or `unknown`, or `waiting_for_user` is `true` on a live agent, do NOT run `run finish`: report that state and stop, leaving the run unchanged. Otherwise run:
 
 ```bash
 <runner> run finish --run "<run_dir>"
@@ -55,10 +55,10 @@ Read all run artifacts strictly through `<runner> report --run "<run_dir>"` — 
     - For an in-repo plan when `is_git` is `true` and `head` is non-null (and `HEAD` exists), **first** check whether the delegate modified the plan file itself (such as deleting or rewriting tasks):
 
 ```bash
-git -C "<repo>" diff <head>..HEAD -- <plan>
+git -C "<repo>" --literal-pathspecs diff <head> -- "<plan>"
 ```
 
-      Surface any edits to the plan explicitly in the audit; then read the plan and any in-repo `design` / `context` / `instructions` files from `<repo>`.
+      It compares the launch commit with the working tree, so uncommitted edits to the plan show as well as committed ones. When `uncommitted_paths` covers `<plan>` (modified or untracked at launch), its text at launch was not recorded: the diff then mixes in the user's own earlier edits, or shows nothing for an untracked file; state that limit in step D4. Surface any edits to the plan explicitly in the audit; then read the plan and any in-repo `design` / `context` / `instructions` files from `<repo>`.
   - **External or staged documents** (`artifacts.plan`, `artifacts.design`, `artifacts.context`, `artifacts.instructions` present in `artifacts`): read strictly via `<runner> report` — never read `<run_dir>/docs/...` directly (fetch only the roles present):
 
 ```bash
@@ -136,7 +136,7 @@ git -C "<repo>" -c core.quotePath=false status --short --untracked-files=normal
 <runner> status --run "<run_dir>" --json
 ```
 
-  - If live `state` is `working`, `starting`, `prompt_stalled`, `blocked`, `blocked-start`, or `unknown` (the user resumed working in the delegated tab after `run finish`): **do NOT call `close`**; deliver the full audit and note clearly in Part 1 that the tab was left open because the agent is currently `<state>`.
+  - If live `state` is `working`, `starting`, `prompt_stalled`, `blocked`, `blocked-start`, or `unknown` (the user resumed working in the delegated tab after `run finish`, another agent runs in its pane, or herdr did not answer; `reason` names the last two): **do NOT call `close`**; deliver the full audit and note clearly in Part 1 that the tab was left open because the agent is currently `<state>`.
   - Only when live `state` is `idle`, `done`, or `gone` (or when live overlay is unavailable while `phase == "finished"`): run:
 
 ```bash
@@ -164,7 +164,7 @@ Leave out of parts 1 and 2 everything that needs the user's decision, and never 
 - A missed, incomplete, or skipped plan task (including a task deleted or altered inside an in-repo plan);
 - Divergence from design, architecture, contract, or settled session rulings;
 - Deferred Minor findings, missing tests, or questionable shortcuts worth fixing now;
-- A **committed** completion-boundary violation that `SKILL.md` step 6 can safely fix (e.g., `docs/superpowers/` deleted in a delegate commit → restore byte-for-byte via `git -C "<repo>" restore --worktree --source=<commit>^ -- <path>` + safe `add`/`commit` when absent from disk and live `git status`).
+- A **committed** completion-boundary violation that `SKILL.md` step 6 can safely fix (e.g., `docs/superpowers/` deleted in a delegate commit → restore byte-for-byte via `git -C "<repo>" --literal-pathspecs restore --worktree --source=<commit>^ -- "<path>"` + safe `add`/`commit` when absent from disk and live `git status`).
 - **Not open questions by themselves (report as warnings in Part 2 instead):** unexplained uncommitted edits/untracked files left behind in live `git status`, or uncommitted deletions of `docs/superpowers/` — because `SKILL.md` step 6 strictly protects every live `git status` path and never commits or discards them. Ask about an uncommitted file only if you doubt specific code lines in it (and step 6 will edit only those lines and leave the file uncommitted).
 
 When there is at least one open question, continue directly with `SKILL.md` steps 5 and 6.

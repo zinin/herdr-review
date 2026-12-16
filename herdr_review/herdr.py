@@ -20,6 +20,15 @@ class HerdrResult:
     text: str = ""
 
 
+def response_id(result: object, *keys: str) -> str | None:
+    """An identifier inside a herdr response, by its path of keys; None when it is not there."""
+    for key in keys:
+        if not isinstance(result, dict):
+            return None
+        result = result.get(key)
+    return result if isinstance(result, str) and result else None
+
+
 class Herdr:
     def __init__(self, binary: str | None = None, log: Callable[[str], None] | None = None, mask_values: Iterable[str] = ()):
         self.binary = binary or os.environ.get("HERDR_BIN") or "herdr"

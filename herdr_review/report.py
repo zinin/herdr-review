@@ -13,7 +13,7 @@ from typing import Iterator, Mapping, Sequence
 from .gitutil import status_paths
 from .pool import RunnerError
 from .session import SessionError, spec_for
-from .status import RunStatus, _parse_iso
+from .status import RunStatus, parse_iso
 
 MAX_ARTIFACT_BYTES: int = 1_048_576
 TRUNCATION_MARKER: str = f"[truncated at {MAX_ARTIFACT_BYTES} bytes]"
@@ -359,7 +359,7 @@ def _parse_iso_timestamp(value: object) -> float | None:
     if not text:
         return None
     try:
-        dt = _parse_iso(text)
+        dt = parse_iso(text)
         if dt.tzinfo is None or dt.utcoffset() is None:
             return None
         return dt.timestamp()
@@ -375,7 +375,7 @@ def _status_mtime(run_dir: Path) -> float:
 
 
 def _activity_sort_key(run_dir: Path, status: RunStatus) -> tuple[float, float, float]:
-    """Sort key for candidate activity: (finished_at or started_at, started_at, status.json mtime)."""
+    """Sort key for candidate activity: (finished_at, or started_at when finished_at is missing or unreadable; started_at; status.json mtime). The mtime stands in for a started_at that is missing or unreadable."""
     mtime = _status_mtime(run_dir)
     data = status.data if isinstance(status.data, Mapping) else {}
     finished_ts = _parse_iso_timestamp(data.get("finished_at"))
@@ -457,7 +457,7 @@ def build_report_index(
 ) -> dict:
     """Build compact run metadata and artifact index without exposing run.json internals."""
     run_root = Path(run_dir).resolve()
-    run_kind = _run_kind_of(run_json)
+    run_kind = _run_kind_of(run_json if run_json is not None else status.data)
     out = copy.deepcopy(status.data)
     agents = out.get("agents")
     if isinstance(agents, dict):

@@ -239,6 +239,14 @@ def _read_run_json(run_dir: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def _read_status_json(run_dir: Path) -> dict | None:
+    try:
+        data = json.loads((Path(run_dir) / "status.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def _run_kind_from_data(data: Mapping | None) -> str:
     if data is None:
         return "review"
@@ -256,17 +264,11 @@ def _run_kind_of(run_dir: Path) -> str:
 def _env_run_kind(run_dir: Path) -> str | None:
     """Inspect a HERDR_REVIEW_RUN directory's run_kind when --kind is passed explicitly."""
     data = _read_run_json(run_dir)
-    if data is not None:
-        raw = data.get("run_kind")
-        candidate = "review" if raw is None else raw
-        return candidate if isinstance(candidate, str) and candidate in RUN_KINDS else None
-    try:
-        st_data = json.loads((Path(run_dir) / "status.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    if data is None:
+        data = _read_status_json(run_dir)
+    if data is None:
         return None
-    if not isinstance(st_data, dict):
-        return None
-    raw = st_data.get("run_kind")
+    raw = data.get("run_kind")
     candidate = "review" if raw is None else raw
     return candidate if isinstance(candidate, str) and candidate in RUN_KINDS else None
 
@@ -378,7 +380,8 @@ def resolve_any_report_run(
 ) -> tuple[Path | None, list[dict]]:
     if arg and arg != "latest":
         path = Path(arg).expanduser()
-        actual = _run_kind_of(path)
+        data = _read_run_json(path)
+        actual = _run_kind_from_data(data if data is not None else _read_status_json(path))
         if actual not in _ANY_REPORT_KINDS:
             raise RunnerError(f"{path} is a {actual} run, not review or delegate")
         return path, []
@@ -611,10 +614,10 @@ def cmd_status(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
     except StatusError as e:
         raise RunnerError(str(e)) from e
     run_json = _read_run_json(run_dir)
-    run_kind = _run_kind_from_data(run_json)
+    run_kind = _run_kind_from_data(run_json if run_json is not None else st.data)
     data = copy.deepcopy(st.data)
     live_changed: set[str] = set()
-    if run_kind == "delegate" and data.get("closed_at") is None and data.get("phase") in ("delegated", "finished"):
+    if run_json is not None and run_kind == "delegate" and data.get("closed_at") is None and data.get("phase") in ("delegated", "finished"):
         wf = DelegateWorkflow(run_dir, read_only=True, environ=environ)
         for name, agent in data.get("agents", {}).items():
             if agent.get("role") == "delegate":
@@ -686,7 +689,7 @@ def cmd_report(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
     except StatusError as e:
         raise RunnerError(str(e)) from e
     run_json = _read_run_json(run_dir)
-    _run_kind_from_data(run_json)
+    _run_kind_from_data(run_json if run_json is not None else st.data)
     if args.artifact is not None:
         payload = read_artifact(run_dir, st, run_json, args.artifact)
         if args.json:
@@ -730,7 +733,7 @@ def cmd_close(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
         if result["already_closed"]:
             print(f"уже закрыты: {', '.join(result['already_closed'])}")
         if result["left_open"]:
-            print(f"оставлены открытыми (ID теперь у чужой вкладки): {', '.join(result['left_open'])}")
+            print(f"оставлены открытыми (переименованы вами или уже не принадлежат прогону): {', '.join(result['left_open'])}")
         if result.get("exclusive_stopped"):
             print(queue_stop_line(result["exclusive_stopped"]))
         if result.get("exclusive_stopped_while_closing"):

@@ -338,22 +338,74 @@ class AgentPoolTest(unittest.TestCase):
                 {"state": "working", "reason": None, "background": "running its command: env TOKEN=*** pytest"},
             )
 
-            # agent_not_found -> gone without retries, without writing status.json, without stopping holder
+            # agent_not_found -> checks pane once, then gone without writing status.json or stopping holder
             self.herdr.calls.clear()
             self.herdr.agent_status["dltest-claude"] = ["gone"]
             self.assertEqual(
                 pool.live_agent_view("dltest-claude", good_env),
                 {"state": "gone", "reason": "agent exited", "background": None},
             )
-            self.assertEqual(self.herdr.calls_named("agent_get"), [("agent_get", "dltest-claude")])
+            self.assertEqual(
+                self.herdr.calls_named("agent_get"),
+                [("agent_get", "dltest-claude"), ("agent_get", "w1:p4")],
+            )
 
-            # transient herdr error -> None, single call (no retries)
+            # another agent started in the same pane -> reports its state, skips old-name checks
+            self.herdr.calls.clear()
+            self.herdr.agent_status["w1:p4"] = ["working"]
+            self.assertEqual(
+                pool.live_agent_view("dltest-claude", good_env),
+                {"state": "working", "reason": "another agent runs in its pane", "background": None},
+            )
+            self.assertEqual(
+                self.herdr.calls_named("agent_get"),
+                [("agent_get", "dltest-claude"), ("agent_get", "w1:p4")],
+            )
+
+            # pane hosts an idle agent: old-name live wrapper must be skipped (reports idle, not working)
+            self.herdr.calls.clear()
+            self.herdr.agent_status["w1:p4"] = ["idle"]
+            self.assertEqual(
+                pool.live_agent_view("dltest-claude", good_env),
+                {"state": "idle", "reason": "another agent runs in its pane", "background": None},
+            )
+
+            # pane hosts an agent with unrecognized status -> unknown with pane reason
+            self.herdr.agent_status["w1:p4"] = ["weird"]
+            self.assertEqual(
+                pool.live_agent_view("dltest-claude", good_env),
+                {"state": "unknown", "reason": "another agent runs in its pane", "background": None},
+            )
+            self.herdr.agent_status.pop("w1:p4", None)
+
+            # transient herdr error on pane fallback -> unknown
             self.herdr.calls.clear()
             orig_get = self.herdr.agent_get
+            def fail_on_pane(target):
+                if target == "w1:p4":
+                    self.herdr.calls.append(("agent_get", target))
+                    return HerdrResult(False, 124, error_code="timeout", message="pane probe timed out")
+                return orig_get(target)
+            self.herdr.agent_get = fail_on_pane
+            self.assertEqual(
+                pool.live_agent_view("dltest-claude", good_env),
+                {"state": "unknown", "reason": "timeout: pane probe timed out", "background": None},
+            )
+            self.assertEqual(
+                self.herdr.calls_named("agent_get"),
+                [("agent_get", "dltest-claude"), ("agent_get", "w1:p4")],
+            )
+            self.herdr.agent_get = orig_get
+
+            # transient herdr error -> unknown view, single call (no retries)
+            self.herdr.calls.clear()
             self.herdr.agent_get = lambda name: (
                 self.herdr.calls.append(("agent_get", name)) or HerdrResult(False, 124, error_code="timeout", message="timed out")
             )
-            self.assertIsNone(pool.live_agent_view("dltest-agy", good_env))
+            self.assertEqual(
+                pool.live_agent_view("dltest-agy", good_env),
+                {"state": "unknown", "reason": "timeout: timed out", "background": None},
+            )
             self.assertEqual(self.herdr.calls_named("agent_get"), [("agent_get", "dltest-agy")])
             self.herdr.agent_get = orig_get
 

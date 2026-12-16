@@ -10,6 +10,7 @@ from unittest import mock
 
 from herdr_review import __version__, exclusive, gitutil
 from herdr_review.cli import build_parser, main, resolve_any_report_run, resolve_status_run_dir, scope_lines, status_run_spec
+from herdr_review.herdr import HerdrResult
 from herdr_review.launch import basename_slug, project_slug
 from herdr_review.runner import RunnerError
 from herdr_review.status import RunStatus
@@ -1096,6 +1097,37 @@ class MultiKindCliTest(unittest.TestCase):
         self.assertEqual(payload2["agents"]["dl0001-codex"]["state"], "done")
         self.assertIsInstance(payload2["agents"]["dl0001-codex"]["since_sec"], int)
 
+    def test_status_json_shows_unknown_not_done_when_live_probe_times_out(self):
+        repo = self._make_git_repo("fin-timeout")
+        slug = project_slug(repo)
+        dl_dir = self._make_run(
+            slug,
+            "20261215-100002-dl0002",
+            run_kind="delegate",
+            repo=repo,
+            phase="finished",
+            symlink_name="latest-delegate",
+            extra_run={
+                "is_git": True, "branch": "feat", "mode": "subagent", "tab_title": "tab-names",
+                "worker": {"name": "dl0002-codex", "profile": "codex", "kind": "codex"},
+            },
+            extra_status={"is_git": True, "branch": "feat", "mode": "subagent", "tab_title": "tab-names"},
+        )
+        st = RunStatus.load(dl_dir)
+        st.add_agent("dl0002-codex", role="delegate", profile="codex", kind="codex", state="done", tab="w1:t2", pane="w1:p2")
+
+        out = io.StringIO()
+        timeout_res = HerdrResult(False, 124, error_code="timeout", message="herdr call timed out")
+        with mock.patch.dict(os.environ, self.base_env, clear=False), \
+                mock.patch("herdr_review.herdr.Herdr.agent_get", return_value=timeout_res) as mock_get, \
+                redirect_stdout(out):
+            self.assertEqual(main(["status", "--run", str(dl_dir), "--json"]), 0)
+        mock_get.assert_called_once_with("dl0002-codex")
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["agents"]["dl0002-codex"]["state"], "unknown")
+        self.assertEqual(payload["agents"]["dl0002-codex"]["reason"], "timeout: herdr call timed out")
+        self.assertIsNone(payload["agents"]["dl0002-codex"]["since_sec"])
+
     def test_queue_line_shows_tab_title_when_present(self):
         from herdr_review.cli import queue_line
         base = {"held": True, "pid": 42, "agent": "hr1234-codex", "run_id": "hr1234", "command": "pytest", "since_sec": 12}
@@ -2054,6 +2086,66 @@ class ReportCliTest(unittest.TestCase):
                 redirect_stderr(err):
             self.assertEqual(main(["report"]), 1)
         self.assertIn("no runs", err.getvalue())
+
+    def test_missing_run_json_falls_back_to_status_run_kind(self):
+        repo = self._make_git_repo("no-run-json")
+        slug = project_slug(repo)
+        dl_dir = self._make_run(
+            slug,
+            "20261215-140000-dl0001",
+            run_kind="delegate",
+            repo=repo,
+            phase="finished",
+            symlink_name="latest-delegate",
+            extra_status={"mode": "subagent", "closed_at": None},
+        )
+        st = RunStatus.load(dl_dir)
+        st.add_agent("dl0001-codex", role="delegate", profile="codex", kind="codex", state="done", tab="w1:t2", pane="w1:p2")
+        (dl_dir / "run.json").unlink()
+
+        dr_dir = self._make_run(
+            slug,
+            "20261215-140100-dr0001",
+            run_kind="design-review",
+            repo=repo,
+            phase="finished",
+            symlink_name="latest-design-review",
+        )
+        (dr_dir / "run.json").unlink()
+
+        # 1) report --kind any --json discovers delegate without run.json and reports run_kind == "delegate"
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.config_env, clear=True), \
+                mock.patch("herdr_review.cli.Path.cwd", return_value=repo), \
+                redirect_stdout(out):
+            self.assertEqual(main(["report", "--kind", "any", "--json"]), 0)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["run_kind"], "delegate")
+        self.assertEqual(payload["run_dir"], str(dl_dir))
+
+        # 2) status --run <dl_dir> --json reports run_kind == "delegate" and does not crash trying to build DelegateWorkflow
+        out_st = io.StringIO()
+        with mock.patch.dict(os.environ, self.config_env, clear=True), redirect_stdout(out_st):
+            self.assertEqual(main(["status", "--run", str(dl_dir), "--json"]), 0)
+        st_payload = json.loads(out_st.getvalue())
+        self.assertEqual(st_payload["run_kind"], "delegate")
+        self.assertEqual(st_payload["agents"]["dl0001-codex"]["state"], "done")
+
+        # 3) report --run <dr_dir> --kind any is refused as a design-review run even without run.json
+        out_dr, err_dr = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), redirect_stdout(out_dr), redirect_stderr(err_dr):
+            self.assertEqual(main(["report", "--run", str(dr_dir), "--kind", "any"]), 1)
+        self.assertEqual(out_dr.getvalue(), "")
+        self.assertIn(f"{dr_dir} is a design-review run, not review or delegate", err_dr.getvalue())
+
+        # 4) A run whose files name no run_kind stays a review
+        legacy_dir = self.runs / slug / "20261215-140200-hr0009"
+        legacy_dir.mkdir(parents=True)
+        RunStatus.create(legacy_dir, run_id="hr0009", repo=str(repo), phase="finished")
+        out_leg = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), redirect_stdout(out_leg):
+            self.assertEqual(main(["report", "--run", str(legacy_dir), "--kind", "any", "--json"]), 0)
+        self.assertEqual(json.loads(out_leg.getvalue())["run_kind"], "review")
 
 
 if __name__ == "__main__":

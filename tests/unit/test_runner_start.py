@@ -634,6 +634,7 @@ class PromptFailFixerTest(RunnerBase):
         herdr = FakeHerdr()
         herdr.tab_labels["w1:t1"] = "rv auth-retry: orch"
         herdr.pane_terminals["w1:p1"] = "term_orch"
+        herdr.pane_tabs["w1:p1"] = "w1:t1"
         r = Runner(run_dir, herdr=herdr, poll_sec=0, sleep=lambda s: None)
 
         r.start_reviewers()

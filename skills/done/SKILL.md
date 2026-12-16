@@ -172,18 +172,18 @@ git -C "<repo>" -c core.quotePath=false status --short --untracked-files=normal
      - Every path that `status` lists, and every one in `uncommitted_paths`, holds the user's work (an entry ending in `/` covers every path under it, and `old -> new` both paths).
 
 2. Apply only what was decided, by editing files, and only under `<repo>` (not always the current directory). Undoing a fixer or delegate change undoes that change, not the whole commit that holds other changes. The only git writes of this step are item 4's `add` and `commit`: no `revert`, `checkout`, `restore`, `stash`, `reset`, `clean`, `switch` or `commit -a`, which can commit before the checks or destroy the user's work — **with one tightly-scoped exception** for restoring a file (e.g. under `docs/superpowers/`) deleted by a **commit** of a `delegate` run:
-   - First verify the deleting `<commit>` belongs to the run's `commits` via:
+   - First verify the deleting `<commit>` belongs to the run's `commits` (match by hash prefix: `commits` stores abbreviated hashes, `%H` prints the full one) via:
 
 ```bash
-git -C "<repo>" log -1 --diff-filter=D --format=%H <head>..HEAD -- <path>
+git -C "<repo>" --literal-pathspecs log -1 --diff-filter=D --format=%H <head>..HEAD -- "<path>"
 ```
 
      (or `HEAD` instead of `<head>..HEAD` when `head` is `null` and `HEAD` exists).
    - Verify `<path>` does **not** currently exist on disk and does **not** appear in live `git status` (never touch a path present in live `git status` or `uncommitted_paths`).
-   - Restore byte-for-byte into the working tree only:
+   - Restore byte-for-byte into the working tree only. Keep `--literal-pathspecs` and the quotes: without them `[`, `*` or `?` in `<path>` also matches other files, and `restore` overwrites the user's uncommitted work there:
 
 ```bash
-git -C "<repo>" restore --worktree --source=<commit>^ -- <path>
+git -C "<repo>" --literal-pathspecs restore --worktree --source=<commit>^ -- "<path>"
 ```
 
      then stage and commit it through item 4's normal `add` + `<runner> exclusive -- commit` flow.

@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Mapping
 
 from .config import load_config
+from .herdr import response_id
 from .layout import fixer_split
 from .pool import (
     BUSY_GRACE_SEC,
@@ -13,7 +14,6 @@ from .pool import (
     AgentPool,
     RunnerError,
     check_review_file,
-    response_id,
     retry_text,
     same_commits,
     template_filler_lines,
@@ -74,8 +74,7 @@ class Runner(AgentPool):
                 if ident:
                     self.herdr.tab_close(ident)
                 raise RunnerError(f"unexpected `tab create` response: {(r.text or '')[:300]}") from e
-            raw_tid = r.result["root_pane"].get("terminal_id") if isinstance(r.result["root_pane"], Mapping) else None
-            terminal_id = raw_tid if isinstance(raw_tid, str) and raw_tid else None
+            terminal_id = response_id(r.result, "root_pane", "terminal_id")
         else:
             tab, orch_pane = self._orch_pane()
             step = fixer_split()
@@ -89,8 +88,7 @@ class Runner(AgentPool):
                 if ident:
                     self.herdr.pane_close(ident)
                 raise RunnerError(f"unexpected `pane split` response: {(r.text or '')[:300]}") from e
-            raw_tid = r.result["pane"].get("terminal_id") if isinstance(r.result["pane"], Mapping) else None
-            terminal_id = raw_tid if isinstance(raw_tid, str) and raw_tid else None
+            terminal_id = response_id(r.result, "pane", "terminal_id")
         self.status.add_agent(
             name, role="fixer", profile=fx["profile"], kind=fx["kind"], state="starting",
             tab=tab, pane=pane, tab_label=base_label, terminal_id=terminal_id, result_file=None,

@@ -24,7 +24,7 @@ from .dialogs import (
     mcp_check,
     resolve_startup_dialog,
 )
-from .herdr import Herdr, HerdrResult
+from .herdr import Herdr, HerdrResult, response_id
 from .kinds import startup_env
 from .layout import plan_grid
 from .render import render_file
@@ -134,15 +134,6 @@ def appended_pane_output(baseline: str | None, screen: str | None) -> str | None
             or screen.rfind(overlap) != 0):
         return None
     return screen[len(overlap):]
-
-
-def response_id(result: object, *keys: str) -> str | None:
-    """Dig an identifier out of a herdr response that failed to parse. None when it is not there."""
-    for key in keys:
-        if not isinstance(result, dict):
-            return None
-        result = result.get(key)
-    return result if isinstance(result, str) and result else None
 
 
 def template_filler_lines(template_name: str = "reviewer.md") -> set[str]:
@@ -466,8 +457,7 @@ class AgentPool:
                     tab, pane = r.result["tab"]["tab_id"], r.result["root_pane"]["pane_id"]
                 except (KeyError, TypeError) as e:
                     raise RunnerError(f"unexpected `tab create` response: {(r.text or '')[:300]}") from e
-                raw_tid = r.result["root_pane"].get("terminal_id") if isinstance(r.result["root_pane"], Mapping) else None
-                terminal_id = raw_tid if isinstance(raw_tid, str) and raw_tid else None
+                terminal_id = response_id(r.result, "root_pane", "terminal_id")
                 out[s["name"]] = (tab, pane)
                 self.status.add_agent(
                     s["name"], role="reviewer", profile=s["profile"], kind=s["kind"], state="starting",
@@ -499,8 +489,7 @@ class AgentPool:
                     pane_id = r.result["pane"]["pane_id"]
                 except (KeyError, TypeError) as e:
                     raise RunnerError(f"unexpected `pane split` response: {(r.text or '')[:300]}") from e
-                raw_tid = r.result["pane"].get("terminal_id") if isinstance(r.result["pane"], Mapping) else None
-                tids[step.result] = raw_tid if isinstance(raw_tid, str) and raw_tid else None
+                tids[step.result] = response_id(r.result, "pane", "terminal_id")
                 ids[step.result] = pane_id
                 created_panes.append(pane_id)
         except RunnerError:
@@ -1054,9 +1043,11 @@ class AgentPool:
     def live_agent_view(self, name: str, environ: Mapping[str, str]) -> dict | None:
         """Strictly read-only live state overlay for <name> in the same herdr session.
 
-        Returns None without calling herdr if run.json recorded neither herdr_socket_path nor
-        herdr_session or if <environ> does not match. Never writes status.json, never writes
-        runner.log, never renames tabs/panes, and never stops queue holders.
+        Returns None only when the caller is outside the run's herdr session (or run.json
+        recorded neither herdr_socket_path nor herdr_session) or when the run has no agent
+        named <name>. On any other herdr error, returns an `unknown` view. Never writes
+        status.json, never writes runner.log, never renames tabs/panes, and never stops
+        queue holders.
         """
         if not self._matches_session(environ):
             return None
@@ -1068,9 +1059,19 @@ class AgentPool:
         try:
             r = self.herdr.agent_get(name)
             if not r.ok:
-                if r.error_code == "agent_not_found":
-                    return {"state": "gone", "reason": "agent exited", "background": None}
-                return None
+                if r.error_code != "agent_not_found":
+                    return {"state": "unknown", "reason": f"{r.error_code}: {r.message}", "background": None}
+                pane = a.get("pane")
+                if isinstance(pane, str) and pane:
+                    pr = self.herdr.agent_get(pane)
+                    if pr.ok:
+                        pinfo = (pr.result or {}).get("agent")
+                        plive = pinfo.get("agent_status") if isinstance(pinfo, Mapping) else None
+                        pstate = plive if plive in LIVE_STATUSES else "unknown"
+                        return {"state": pstate, "reason": "another agent runs in its pane", "background": None}
+                    if pr.error_code != "agent_not_found":
+                        return {"state": "unknown", "reason": f"{pr.error_code}: {pr.message}", "background": None}
+                return {"state": "gone", "reason": "agent exited", "background": None}
             info = (r.result or {}).get("agent") or {}
             live = info.get("agent_status")
             if live not in LIVE_STATUSES:
@@ -1565,6 +1566,12 @@ class AgentPool:
                     f"{who}: {tab} ({expected_pane}) now has terminal_id {live_tid!r} "
                     f"(expected {expected_tid!r}), not a tab of this run; {what}"
                 )
+                return "foreign"
+            pane_tab = pane_info.get("tab_id")
+            if not isinstance(pane_tab, str) or not pane_tab:
+                return f"unexpected `pane get` response: {(pr.text or '')[:300]}"
+            if pane_tab != tab:
+                self.log(f"{who}: {expected_pane} is now in {pane_tab}, not in {tab}; {what}")
                 return "foreign"
         return "ours"
 

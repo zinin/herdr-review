@@ -348,7 +348,7 @@ EOF
   [ "$(grep -c 'tab close w1:t3' "$FAKE_HERDR_LOG")" -eq 0 ]
   run "$HR" close                                     # again, in text: the run's own tabs are closed by now
   [ "$status" -eq 0 ]
-  [[ "$output" == *"оставлены открытыми (ID теперь у чужой вкладки): w1:t3"* ]]
+  [[ "$output" == *"оставлены открытыми (переименованы вами или уже не принадлежат прогону): w1:t3"* ]]
   [[ "$output" == *"уже закрыты: w1:t2, w1:t4"* ]]
   [ "$(grep 'уже закрыты' <<< "$output" | grep -c 'w1:t3')" -eq 0 ]
 }

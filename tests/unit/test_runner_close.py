@@ -361,6 +361,50 @@ class CloseTest(RunnerBase):
         self.assertEqual(out_err["closed"], [])
         self.assertEqual(self.herdr.calls_named("tab_close"), [])
 
+    def test_close_leaves_tab_open_when_pane_moved_to_another_tab(self):
+        from herdr_review.delegate import DelegateWorkflow
+        run_dir = self._make_delegate_run("dl-moved-pane", tab_label="dl: auth-retry", terminal_id="term_old")
+        self.herdr.tab_labels["w1:t2"] = "dl: auth-retry ✓"
+        self.herdr.pane_terminals["w1:p2"] = "term_old"
+        self.herdr.pane_tabs["w1:p2"] = "w1:t9"
+
+        wf = DelegateWorkflow(run_dir, herdr=self.herdr, poll_sec=0, sleep=lambda s: None)
+        out = wf.close()
+        self.assertEqual(out["left_open"], ["w1:t2"])
+        self.assertEqual(out["closed"], [])
+        self.assertEqual(out["failed"], {})
+        self.assertEqual(self.herdr.calls_named("tab_close"), [])
+        self.assertIn(
+            "close: w1:p2 is now in w1:t9, not in w1:t2; left open",
+            (run_dir / "runner.log").read_text(encoding="utf-8"),
+        )
+
+    def test_close_fails_safely_when_pane_get_omits_or_empties_tab_id(self):
+        from herdr_review.delegate import DelegateWorkflow
+        for idx, pane_payload in enumerate((
+            {"pane_id": "w1:p2", "terminal_id": "term_old"},
+            {"pane_id": "w1:p2", "tab_id": None, "terminal_id": "term_old"},
+            {"pane_id": "w1:p2", "tab_id": "", "terminal_id": "term_old"},
+        )):
+            with self.subTest(case=idx, pane_payload=pane_payload):
+                self.herdr.calls.clear()
+                run_dir = self._make_delegate_run(f"dl-notabid-{idx}", tab_label="dl: auth-retry", terminal_id="term_old")
+                self.herdr.tab_labels["w1:t2"] = "dl: auth-retry ✓"
+                orig_pane_get = self.herdr.pane_get
+                self.herdr.pane_get = lambda pane, _p=pane_payload: HerdrResult(
+                    True, 0, result={"type": "pane_info", "pane": dict(_p)}, text='{"result":{"pane":{}}}'
+                )
+                try:
+                    wf = DelegateWorkflow(run_dir, herdr=self.herdr, poll_sec=0, sleep=lambda s: None)
+                    out = wf.close()
+                finally:
+                    self.herdr.pane_get = orig_pane_get
+                self.assertIn("w1:t2", out["failed"])
+                self.assertIn("unexpected `pane get` response:", out["failed"]["w1:t2"])
+                self.assertEqual(out["closed"], [])
+                self.assertEqual(out["left_open"], [])
+                self.assertEqual(self.herdr.calls_named("tab_close"), [])
+
 
 if __name__ == "__main__":
     unittest.main()

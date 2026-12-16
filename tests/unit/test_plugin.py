@@ -402,8 +402,8 @@ class SkillAgyContractTest(unittest.TestCase):
             'git -C "<repo>" --literal-pathspecs commit -m "<message>" -- <paths>',
             'git -C "<repo>" rev-parse --verify HEAD',
             'git -C "<repo>" symbolic-ref --short HEAD',
-            'git -C "<repo>" log -1 --diff-filter=D --format=%H <head>..HEAD -- <path>',
-            'git -C "<repo>" restore --worktree --source=<commit>^ -- <path>',
+            'git -C "<repo>" --literal-pathspecs log -1 --diff-filter=D --format=%H <head>..HEAD -- "<path>"',
+            'git -C "<repo>" --literal-pathspecs restore --worktree --source=<commit>^ -- "<path>"',
             "`branch`", "uncommitted_paths", "is_git",
         ):
             self.assertIn(copy, apply_)
@@ -446,7 +446,11 @@ class SkillAgyContractTest(unittest.TestCase):
             ),
             "scoped restore exception requires committed deletion and clean disk/status": (
                 apply_,
-                r"log -1 --diff-filter=D --format=%H <head>\.\.HEAD -- <path>.*does\s+\*\*?not\*\*?\s+.*exist\s+on\s+disk.*live\s+`?git status`?.*restore --worktree --source=<commit>\^ -- <path>",
+                r'--literal-pathspecs log -1 --diff-filter=D --format=%H <head>\.\.HEAD -- "<path>".*does\s+\*\*?not\*\*?\s+.*exist\s+on\s+disk.*live\s+`?git status`?.*--literal-pathspecs restore --worktree --source=<commit>\^ -- "<path>"',
+            ),
+            "deleting commit is matched by hash prefix": (
+                apply_,
+                r"match by hash prefix:\s*`commits`\s+stores abbreviated hashes,\s*`%H`\s+prints the full one",
             ),
             "git delegate scope null takes commits branch": (
                 apply_,
@@ -515,6 +519,10 @@ class SkillAgyContractTest(unittest.TestCase):
         self.assertIn('<runner> status --run "<run_dir>" --json', d1)
         self.assertRegex(d1, r"(?is)check\s+`?gone`?\s+first.*waiting_for_user")
         self.assertRegex(d1, r"(?is)plain\s+Russian\s+text.*end\s+your\s+turn.*run\s+finish")
+        self.assertRegex(
+            d1,
+            r'(?is)explicit\s+\*\*yes\*\*.*<runner>\s+status.*no\s+longer\s+`?delegated`?.*<runner>\s+report\s+--run\s+"<run_dir>"\s+--json.*do\s+not\s+run\s+`?run\s+finish`?.*<runner>\s+run\s+finish\s+--run\s+"<run_dir>"',
+        )
         self.assertIn('<runner> run finish --run "<run_dir>"', d1)
         self.assertRegex(d1, r'(?is)run finish.*non-zero.*<runner> report --run "<run_dir>" --json.*finished')
         for active_state in ("working", "starting", "prompt_stalled", "blocked", "blocked-start", "unknown"):
@@ -525,7 +533,11 @@ class SkillAgyContractTest(unittest.TestCase):
         for artifact in ("plan", "design", "context", "instructions", "handoff"):
             self.assertIn(f'<runner> report --run "<run_dir>" --artifact {artifact}', d2)
         self.assertRegex(d2, r"(?is)never\s+read\s+`?<run_dir>/docs/")
-        self.assertIn('git -C "<repo>" diff <head>..HEAD -- <plan>', d2)
+        self.assertIn('git -C "<repo>" --literal-pathspecs diff <head> -- "<plan>"', d2)
+        self.assertRegex(
+            d2,
+            r"(?is)uncommitted_paths.*<plan>.*text at launch was not recorded.*state that limit in step D4",
+        )
         self.assertRegex(d2, r"(?is)cross-check.*«Коммиты».*report\.md")
         self.assertIn("другие коммиты за время делегирования", d2)
         self.assertIn("после делегирования", d2)
@@ -553,7 +565,7 @@ class SkillAgyContractTest(unittest.TestCase):
         self.assertRegex(d4, r"(?i)needs the user's decision")
         self.assertRegex(d4, r"(?i)never list the questions")
         self.assertIn("docs/superpowers/", d4)
-        self.assertIn('git -C "<repo>" restore --worktree --source=<commit>^ -- <path>', d4)
+        self.assertIn('git -C "<repo>" --literal-pathspecs restore --worktree --source=<commit>^ -- "<path>"', d4)
         self.assertRegex(d4, r"(?is)not\s+open\s+questions\s+by\s+themselves.*warnings\s+in\s+Part\s+2")
 
     def test_runner_discovery_preserves_symlink_resolution_and_sandbox_coverage(self):

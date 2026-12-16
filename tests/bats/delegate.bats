@@ -113,3 +113,29 @@ EOF
   [ "$status" -eq 0 ]
   json_has "$output" 'd["closed"]==["w1:t2"] and d["failed"]=={}'
 }
+
+@test "delegate: close leaves tab open when label matches but pane has another run's terminal_id" {
+  mkdir -p "$REPO/docs"
+  printf '# Plan\n\nTask 1.\n' > "$REPO/docs/plan.md"
+
+  run "$HR" delegate --json --profile codex --mode native --plan docs/plan.md --title same-topic
+  [ "$status" -eq 0 ]
+  json_has "$output" 'd["tab"]=="w1:t2" and d["pane"]=="w1:p2"'
+  RUN1="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["run_dir"])' "$output")"
+
+  run "$HR" delegate --json --profile codex --mode native --plan docs/plan.md --title same-topic
+  [ "$status" -eq 0 ]
+  json_has "$output" 'd["tab"]=="w1:t3" and d["pane"]=="w1:p3"'
+  RUN2="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["run_dir"])' "$output")"
+
+  run "$HR" run finish --run "$RUN1"
+  [ "$status" -eq 0 ]
+  run "$HR" run finish --run "$RUN2"
+  [ "$status" -eq 0 ]
+
+  echo '{"terminals": {"w1:p2": "term_fake_3"}}' > "$FAKE_HERDR_SCENARIO"
+  run "$HR" close --run "$RUN1" --json
+  [ "$status" -eq 0 ]
+  json_has "$output" 'd["left_open"]==["w1:t2"] and d["closed"]==[] and d["failed"]=={}'
+  [ "$(grep -c 'tab close w1:t2' "$FAKE_HERDR_LOG")" -eq 0 ]
+}

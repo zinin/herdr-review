@@ -24,7 +24,7 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _parse_iso(s: str) -> datetime:
+def parse_iso(s: str) -> datetime:
     return datetime.fromisoformat(s)
 
 
@@ -424,4 +424,4 @@ class RunStatus:
     def since_sec(self, name: str, now: datetime | None = None) -> int:
         a = self.agent(name)
         now = now or datetime.now(timezone.utc)
-        return max(0, int((now - _parse_iso(a["state_since"])).total_seconds()))
+        return max(0, int((now - parse_iso(a["state_since"])).total_seconds()))

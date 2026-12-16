@@ -35,6 +35,7 @@ from .session import (
     collect_secrets,
     derive_tab_title,
     disambiguate_tab_title,
+    file_backed_plan_path,
     format_tab_label,
     make_logger,
     new_run_id,
@@ -184,16 +185,7 @@ def launch(
     # ----- run directory
     run_id = run_id or new_run_id(kind_spec.id_prefix)
     description = (opts.description or "").strip() or "(not provided)"
-    plan_for_title: str | Path | None = opts.plan
-    if isinstance(opts.plan, str) and opts.plan.strip() and "\n" not in opts.plan and "\r" not in opts.plan:
-        try:
-            cand = Path(opts.plan.strip()).expanduser()
-            if not cand.is_absolute():
-                cand = Path(cwd) / cand
-            if cand.is_file():
-                plan_for_title = cand
-        except (OSError, RuntimeError, ValueError):
-            pass
+    plan_for_title = file_backed_plan_path(opts.plan, cwd) or opts.plan
     raw_tab_title = derive_tab_title(
         "review",
         explicit_title=opts.title,
