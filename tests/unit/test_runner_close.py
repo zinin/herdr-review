@@ -340,16 +340,21 @@ class CloseTest(RunnerBase):
         self.assertEqual(out["failed"], {})
         self.assertEqual(self.herdr.calls_named("pane_get"), [])
 
-    def test_close_treats_missing_pane_as_gone_and_pane_get_error_as_failed(self):
+    def test_close_leaves_tab_open_when_pane_is_missing_and_fails_on_pane_get_error(self):
         from herdr_review.delegate import DelegateWorkflow
         run_dir = self._make_delegate_run("dl-gone-pane", tab_label="dl: auth-retry", terminal_id="term_old")
         self.herdr.tab_labels["w1:t2"] = "dl: auth-retry ✓"
-        # w1:p2 not in pane_terminals -> pane_not_found -> gone
+        # w1:p2 not in pane_terminals -> pane_not_found -> tab still open, no pane of run -> left_open
         wf = DelegateWorkflow(run_dir, herdr=self.herdr, poll_sec=0, sleep=lambda s: None)
-        out_gone = wf.close()
-        self.assertEqual(out_gone["already_closed"], ["w1:t2"])
-        self.assertEqual(out_gone["closed"], [])
+        out_missing = wf.close()
+        self.assertEqual(out_missing["left_open"], ["w1:t2"])
+        self.assertEqual(out_missing["already_closed"], [])
+        self.assertEqual(out_missing["closed"], [])
+        self.assertEqual(out_missing["failed"], {})
         self.assertEqual(self.herdr.calls_named("tab_close"), [])
+        log = (run_dir / "runner.log").read_text(encoding="utf-8")
+        self.assertIn("close: w1:p2 is no longer in w1:t2", log)
+        self.assertIn("close: w1:t2 holds no pane of this run; left open", log)
 
         # pane_get returns server error -> fail-safe, reported in failed, tab not closed
         run_dir2 = self._make_delegate_run("dl-err-pane", tab_label="dl: auth-retry", terminal_id="term_old")
@@ -404,6 +409,92 @@ class CloseTest(RunnerBase):
                 self.assertEqual(out["closed"], [])
                 self.assertEqual(out["left_open"], [])
                 self.assertEqual(self.herdr.calls_named("tab_close"), [])
+
+    def _make_grid_run_with_terminals(self, name: str, *, finish: bool) -> Path:
+        run_dir = make_run(self.root / name, self.repo, layout="grid", reviewers=("codex", "gemini"))
+        run_data = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+        run_data["tab_title"] = "auth-retry"
+        (run_dir / "run.json").write_text(json.dumps(run_data), encoding="utf-8")
+        st = RunStatus.load(run_dir)
+        st.set("orchestrator", {
+            "name": "hrtest-orch", "profile": "claude-opus", "kind": "claude",
+            "tab": "w1:t1", "pane": "w1:p1", "tab_label": "rv auth-retry: orch", "terminal_id": "term_orch",
+        })
+        st.save()
+        self.herdr.tab_labels["w1:t1"] = "rv auth-retry: orch"
+        self.herdr.pane_terminals["w1:p1"] = "term_orch"
+        self.herdr.pane_tabs["w1:p1"] = "w1:t1"
+        r = self.runner(run_dir)
+        r.start_reviewers()
+        if finish:
+            r.finish([])
+        self.herdr.calls.clear()
+        return run_dir
+
+    def test_grid_close_closes_tab_when_orchestrator_pane_closed_and_reviewer_panes_alive(self):
+        run_dir = self._make_grid_run_with_terminals("grid-fin-orch-gone", finish=True)
+        self.herdr.pane_terminals.pop("w1:p1")
+        self.herdr.pane_tabs.pop("w1:p1")
+
+        out = self.runner(run_dir).close()
+        self.assertEqual(out, {"closed": ["w1:t1"], "already_closed": [], "left_open": [], "failed": {}})
+        self.assertEqual(self.herdr.calls_named("tab_close"), [("tab_close", "w1:t1")])
+        # Short-circuits on first alive reviewer pane (w1:p2) without probing the second reviewer pane.
+        agents = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))["agents"]
+        first_reviewer_pane = next(iter(agents.values()))["pane"]
+        self.assertEqual(
+            self.herdr.calls_named("pane_get"),
+            [("pane_get", "w1:p1"), ("pane_get", first_reviewer_pane)],
+        )
+
+    def test_grid_forced_close_closes_tab_and_aborts_when_orchestrator_pane_closed_and_reviewers_alive(self):
+        run_dir = self._make_grid_run_with_terminals("grid-force-orch-gone", finish=False)
+        self.herdr.pane_terminals.pop("w1:p1")
+        self.herdr.pane_tabs.pop("w1:p1")
+
+        out = self.runner(run_dir).close(force=True)
+        self.assertEqual(out, {"closed": ["w1:t1"], "already_closed": [], "left_open": [], "failed": {}})
+        self.assertEqual(self.herdr.calls_named("tab_close"), [("tab_close", "w1:t1")])
+        status = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(status["phase"], "aborted")
+
+    def test_grid_close_closes_tab_when_orchestrator_pane_moved_and_reviewer_pane_remains(self):
+        run_dir = self._make_grid_run_with_terminals("grid-orch-moved", finish=True)
+        self.herdr.pane_tabs["w1:p1"] = "w1:t9"
+
+        out = self.runner(run_dir).close()
+        self.assertEqual(out, {"closed": ["w1:t1"], "already_closed": [], "left_open": [], "failed": {}})
+        self.assertEqual(self.herdr.calls_named("tab_close"), [("tab_close", "w1:t1")])
+
+    def test_grid_close_leaves_tab_open_when_no_recorded_pane_remains(self):
+        run_dir = self._make_grid_run_with_terminals("grid-no-panes", finish=True)
+        agents = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))["agents"]
+        for pane in ["w1:p1", *(a["pane"] for a in agents.values())]:
+            self.herdr.pane_terminals.pop(pane, None)
+            self.herdr.pane_tabs.pop(pane, None)
+
+        out = self.runner(run_dir).close()
+        self.assertEqual(out, {"closed": [], "already_closed": [], "left_open": ["w1:t1"], "failed": {}})
+        self.assertEqual(self.herdr.calls_named("tab_close"), [])
+        self.assertIn(
+            "close: w1:t1 holds no pane of this run; left open",
+            (run_dir / "runner.log").read_text(encoding="utf-8"),
+        )
+
+    def test_grid_close_fails_when_orchestrator_pane_closed_and_other_pane_gets_time_out(self):
+        run_dir = self._make_grid_run_with_terminals("grid-timeout", finish=True)
+        self.herdr.pane_terminals.pop("w1:p1")
+        self.herdr.pane_tabs.pop("w1:p1")
+        agents = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))["agents"]
+        for a in agents.values():
+            self.herdr.pane_get_errors[a["pane"]] = ("timeout", "pane get timed out")
+
+        out = self.runner(run_dir).close()
+        self.assertEqual(out["failed"], {"w1:t1": "timeout: pane get timed out"})
+        self.assertEqual(out["closed"], [])
+        self.assertEqual(out["left_open"], [])
+        self.assertEqual(out["already_closed"], [])
+        self.assertEqual(self.herdr.calls_named("tab_close"), [])
 
 
 if __name__ == "__main__":

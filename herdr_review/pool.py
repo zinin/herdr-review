@@ -1515,22 +1515,52 @@ class AgentPool:
                 targets.append((a["pane"], False))
         return targets
 
-    def _tab_entry(self, tab: str) -> dict | None:
+    def _tab_entries(self, tab: str) -> list[dict]:
+        entries: list[dict] = []
         orch = self.status.data.get("orchestrator")
         if isinstance(orch, dict) and orch.get("tab") == tab:
-            return orch
+            entries.append(orch)
         agents = self.status.data.get("agents")
         if isinstance(agents, dict):
             for a in agents.values():
                 if isinstance(a, dict) and a.get("tab") == tab:
-                    return a
-        return None
+                    entries.append(a)
+        return entries
+
+    def _check_pane(self, tab: str, pane: str, expected_tid: str, who: str, what: str) -> str:
+        """Judge one recorded <pane> of <tab>: "ours", "foreign" (not ours), or an error text."""
+        pr = self.herdr.pane_get(pane)
+        if not pr.ok:
+            if not_found(pr):
+                self.log(f"{who}: {pane} is no longer in {tab}")
+                return "foreign"
+            return f"{pr.error_code}: {pr.message}"
+        pane_info = (pr.result or {}).get("pane")
+        if not isinstance(pane_info, dict):
+            return f"unexpected `pane get` response: {(pr.text or '')[:300]}"
+        live_tid = pane_info.get("terminal_id")
+        if live_tid != expected_tid:
+            self.log(
+                f"{who}: {tab} ({pane}) now has terminal_id {live_tid!r} "
+                f"(expected {expected_tid!r}), not a tab of this run; {what}"
+            )
+            return "foreign"
+        pane_tab = pane_info.get("tab_id")
+        if not isinstance(pane_tab, str) or not pane_tab:
+            return f"unexpected `pane get` response: {(pr.text or '')[:300]}"
+        if pane_tab != tab:
+            self.log(f"{who}: {pane} is now in {pane_tab}, not in {tab}; {what}")
+            return "foreign"
+        return "ours"
 
     def _check_tab(self, tab: str, who: str, *, what: str = "left open") -> str:
-        """What herdr says of <tab>: "ours" while it still shows this run's label (and recorded terminal_id);
-        "gone" when it no longer has it; "foreign" when the ID was renamed or now names someone else's tab
-        (e.g. a restarted server reissued IDs), which stays open; otherwise why herdr could not tell."""
-        entry = self._tab_entry(tab) or {}
+        """What herdr says of <tab>: "ours" while it still shows this run's label and holds at least one recorded
+        pane of this run with its recorded terminal_id (or by label alone for legacy runs without pane/terminal_id);
+        "gone" only when herdr no longer has the tab; "foreign" when the tab was renamed, holds no pane of this run,
+        or now names someone else's tab (e.g. a restarted server reissued IDs), which stays open; otherwise why herdr
+        could not tell."""
+        entries = self._tab_entries(tab)
+        entry = entries[0] if entries else {}
         raw_base = entry.get("tab_label")
         expected_base = raw_base if isinstance(raw_base, str) and raw_base else None
         raw_pane = entry.get("pane")
@@ -1553,27 +1583,26 @@ class AgentPool:
             self.log(f"{who}: {tab} is now labelled {label!r}, not a tab of this run; {what}")
             return "foreign"
 
-        if expected_tid and expected_pane:
-            pr = self.herdr.pane_get(expected_pane)
-            if not pr.ok:
-                return "gone" if not_found(pr) else f"{pr.error_code}: {pr.message}"
-            pane_info = (pr.result or {}).get("pane")
-            if not isinstance(pane_info, dict):
-                return f"unexpected `pane get` response: {(pr.text or '')[:300]}"
-            live_tid = pane_info.get("terminal_id")
-            if live_tid != expected_tid:
-                self.log(
-                    f"{who}: {tab} ({expected_pane}) now has terminal_id {live_tid!r} "
-                    f"(expected {expected_tid!r}), not a tab of this run; {what}"
-                )
-                return "foreign"
-            pane_tab = pane_info.get("tab_id")
-            if not isinstance(pane_tab, str) or not pane_tab:
-                return f"unexpected `pane get` response: {(pr.text or '')[:300]}"
-            if pane_tab != tab:
-                self.log(f"{who}: {expected_pane} is now in {pane_tab}, not in {tab}; {what}")
-                return "foreign"
-        return "ours"
+        if not (expected_tid and expected_pane):
+            return "ours"
+
+        first_error: str | None = None
+        for item in entries:
+            item_pane = item.get("pane")
+            pane = item_pane if isinstance(item_pane, str) and item_pane else None
+            item_tid = item.get("terminal_id")
+            tid = item_tid if isinstance(item_tid, str) and item_tid else None
+            if not (pane and tid):
+                continue
+            verdict = self._check_pane(tab, pane, tid, who, what)
+            if verdict == "ours":
+                return "ours"
+            if verdict != "foreign" and first_error is None:
+                first_error = verdict
+        if first_error is not None:
+            return first_error
+        self.log(f"{who}: {tab} holds no pane of this run; {what}")
+        return "foreign"
 
     def _close_all(self, targets: list[tuple[str, bool]], who: str) -> tuple[list[str], list[str], list[str], dict[str, str]]:
         """Close each target: (closed, already closed, left open, failed with the reason). A tab is closed only
