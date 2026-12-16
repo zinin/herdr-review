@@ -369,11 +369,19 @@ class AgentPool:
             suffix = " ✓"
         return self._base_label(name) + suffix
 
+    def _rename_tab_if_ours(self, tab: str, label: str) -> None:
+        """Rename <tab> while it is still this run's: a name the user gave it, or someone else's tab, stays as it is."""
+        verdict = self._check_tab(tab, "relabel", what="not renamed")
+        if verdict == "ours":
+            self.herdr.tab_rename(tab, label)
+        elif verdict not in ("gone", "foreign"):
+            self.log(f"relabel: cannot check {tab}: {verdict}; not renamed")
+
     def _relabel(self, name: str, state: str) -> None:
         a = self.status.agent(name)
         label = self._label(name, state)
         if self.layout == "tabs" and a.get("tab"):
-            self.herdr.tab_rename(a["tab"], label)
+            self._rename_tab_if_ours(a["tab"], label)
         elif a.get("pane"):
             self.herdr.pane_rename(a["pane"], label)
 
@@ -389,7 +397,7 @@ class AgentPool:
                 role="orchestrator",
                 multi_model=True,
             )
-            self.herdr.tab_rename(o["tab"], f"{base}{suffix}")
+            self._rename_tab_if_ours(o["tab"], f"{base}{suffix}")
 
     def _set_state(self, name: str, state: str, reason: str | None = None, last_screen: str | None = None, *, generation: int | None = None) -> bool:
         a = self.status.agent(name)

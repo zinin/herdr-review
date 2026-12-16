@@ -445,21 +445,6 @@ class DelegateWorkflow(AgentPool):
             return f"{self._base_label(name)} ✓"
         return super()._label(name, state)
 
-    def _rename_tab_if_ours(self, tab: str, label: str) -> None:
-        verdict = self._check_tab(tab, "relabel", what="not renamed")
-        if verdict == "ours":
-            self.herdr.tab_rename(tab, label)
-        elif verdict not in ("gone", "foreign"):
-            self.log(f"relabel: cannot check {tab}: {verdict}; not renamed")
-
-    def _relabel(self, name: str, state: str) -> None:
-        a = self.status.agent(name)
-        label = self._label(name, state)
-        if self.layout == "tabs" and a.get("tab"):
-            self._rename_tab_if_ours(a["tab"], label)
-        elif a.get("pane"):
-            self.herdr.pane_rename(a["pane"], label)
-
     def _relabel_worker(self, suffix: str, name: str | None = None) -> None:
         worker_name = name or self._worker_name()
         if not worker_name:

@@ -678,6 +678,63 @@ class PromptFailFixerTest(RunnerBase):
         self.assertEqual(grid_disk["agents"]["hrtest-codex"]["tab_label"], "rv auth-retry: codex")
         self.assertEqual(grid_disk["agents"]["hrtest-fixer"]["tab_label"], "rv auth-retry: fixer")
 
+    def test_orchestrator_tab_renamed_by_hand_keeps_name_and_stays_open(self):
+        self.herdr.tab_labels["w1:t1"] = "my review"
+        self.herdr.calls.clear()
+
+        out_notify = self.r.notify("herdr-review: нужен ответ", body="1/2: x", sound="request")
+        self.assertEqual(out_notify, {"shown": True, "reason": "shown"})
+        self.assertTrue(self.r.status.data["waiting_for_user"])
+        self.assertIn(("notification_show", "herdr-review: нужен ответ", "1/2: x", "request"), self.herdr.calls)
+        self.assertEqual(self.herdr.tab_labels["w1:t1"], "my review")
+
+        self.r.phase("disputed")
+        self.assertEqual(self.herdr.tab_labels["w1:t1"], "my review")
+
+        self.r.autodecide()
+        self.assertEqual(self.herdr.tab_labels["w1:t1"], "my review")
+
+        self.r.finish([])
+        self.assertEqual(self.herdr.tab_labels["w1:t1"], "my review")
+        self.assertEqual([c for c in self.herdr.calls_named("tab_rename") if c[1] == "w1:t1"], [])
+
+        closed = self.r.close()
+        self.assertEqual(closed["left_open"], ["w1:t1"])
+        self.assertEqual(closed["closed"], ["w1:t2"])
+        self.assertEqual(closed["failed"], {})
+
+    def test_reviewer_tab_renamed_by_hand_keeps_name_and_stays_open(self):
+        self.herdr.tab_labels["w1:t2"] = "my reviewer"
+        self.herdr.calls.clear()
+
+        out = self.r.fail("hrtest-codex", "stopped")
+        self.assertEqual(out, {"name": "hrtest-codex", "state": "failed"})
+        disk = json.loads((self.run_dir / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(disk["agents"]["hrtest-codex"]["state"], "failed")
+        self.assertEqual(self.herdr.tab_labels["w1:t2"], "my reviewer")
+        self.assertEqual(self.herdr.calls_named("tab_rename"), [])
+
+        self.r.finish([])
+        closed = self.r.close()
+        self.assertEqual(closed["left_open"], ["w1:t2"])
+        self.assertEqual(closed["closed"], ["w1:t1"])
+        self.assertEqual(closed["failed"], {})
+
+    def test_relabel_skips_rename_when_tab_get_times_out(self):
+        self.herdr.calls.clear()
+        orig_tab_get = self.herdr.tab_get
+        self.herdr.tab_get = lambda tab: HerdrResult(False, 124, error_code="timeout", message="herdr call timed out")
+        try:
+            out = self.r.fail("hrtest-codex", "stopped")
+        finally:
+            self.herdr.tab_get = orig_tab_get
+
+        self.assertEqual(out, {"name": "hrtest-codex", "state": "failed"})
+        disk = json.loads((self.run_dir / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(disk["agents"]["hrtest-codex"]["state"], "failed")
+        self.assertEqual(self.herdr.calls_named("tab_rename"), [])
+        self.assertIn("not renamed", (self.run_dir / "runner.log").read_text(encoding="utf-8"))
+
 
 class CheckReviewFileTest(unittest.TestCase):
     def test_check_review_file(self):
