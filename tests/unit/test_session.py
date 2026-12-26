@@ -1561,7 +1561,7 @@ class SessionTest(unittest.TestCase):
             self.assertEqual(clock.t, 30.0)
             self.assertEqual(json.loads((run_dir / "status.json").read_text(encoding="utf-8"))["phase"], "aborted")
 
-        # (b) Retry opens confirm: True while stalling -> _refuse_into_dialog(..., retry=True)
+        # (b) Retry opens confirm: True while stalling -> _refuse_into_dialog(..., after_retry=True)
         with self.subTest(case="retry_opens_confirm"):
             run_dir = self.root / "agy-retry-confirm"
             run_dir.mkdir(mode=0o700)
@@ -1596,10 +1596,66 @@ class SessionTest(unittest.TestCase):
                 )
 
             msg = str(ctx.exception)
-            self.assertIn("waits for a confirmation", msg)
+            self.assertIn("the retry prompt stalled and agy now waits for a confirmation", msg)
+            self.assertNotIn("no second prompt was sent", msg)
             self.assertNotIn("herdr agent prompt", msg)
             self.assertEqual(len(herdr.calls_named("agent_prompt")), 2)
             self.assertEqual(json.loads((run_dir / "status.json").read_text(encoding="utf-8"))["phase"], "aborted")
+
+    def test_start_single_tab_agent_post_retry_confirm_uses_observed_state_without_toctou(self):
+        run_dir = self.root / "agy-post-retry-confirm-toctou"
+        run_dir.mkdir(mode=0o700)
+        status = RunStatus.create(run_dir, run_id="dl0119", repo=str(self.root))
+        herdr = FakeHerdr()
+        name = "dl0119-agy"
+        herdr.screens[name] = "Antigravity CLI 1.6.0\nuser@example.com · Pro\n/repo\n>\n"
+        write_agy_state(run_dir, name, {"agent_state": "idle", "context_window": 1000000, "seq": 1})
+        orig_prompt = herdr.agent_prompt
+        attempts = {"n": 0}
+
+        def prompt_stalls_then_confirm(agent, text, until=None, timeout_ms=None):
+            attempts["n"] += 1
+            herdr.prompt_errors[agent] = ("agent_prompt_stalled", "no activity")
+            if attempts["n"] == 2:
+                write_agy_state(
+                    run_dir, name,
+                    {"agent_state": "tool_use", "confirm": True, "context_window": 1000000, "seq": 2},
+                )
+            return orig_prompt(agent, text, until=until, timeout_ms=timeout_ms)
+
+        herdr.agent_prompt = prompt_stalls_then_confirm
+        real_read_state = agy.read_state
+        post_confirm_reads = {"after_confirm": 0, "saw_confirm": False}
+
+        def mutating_read_state(rdir, agent):
+            st = real_read_state(rdir, agent)
+            if post_confirm_reads["saw_confirm"]:
+                post_confirm_reads["after_confirm"] += 1
+            if isinstance(st, dict) and st.get("confirm") is True:
+                post_confirm_reads["saw_confirm"] = True
+                # Simulate confirm clearing on disk immediately after confirm_prompt reads it.
+                write_agy_state(run_dir, name, {"agent_state": "idle", "context_window": 1000000, "seq": 3})
+            return st
+
+        spec = {"name": name, "profile": "agy", "kind": "agy", "args": [], "env_keys": []}
+        clock = FakeClock()
+
+        with mock.patch("herdr_review.session.agy.read_state", side_effect=mutating_read_state):
+            with self.assertRaises(SessionError) as ctx:
+                start_single_tab_agent(
+                    herdr=herdr, status=status, run_dir=run_dir, workspace_id="w1", workdir=self.root,
+                    spec=spec, tab_label="dl: agy", env={}, prompt_text="Read handoff.md",
+                    role_label="delegate", log=lambda _: None, on_tab_created=lambda t, p, tid: None,
+                    clock=clock, sleep=clock.sleep,
+                )
+
+        msg = str(ctx.exception)
+        self.assertIn("the retry prompt stalled and agy now waits for a confirmation", msg)
+        self.assertNotIn("no second prompt was sent", msg)
+        self.assertEqual(len(herdr.calls_named("agent_prompt")), 2)
+        self.assertTrue(post_confirm_reads["saw_confirm"])
+        self.assertEqual(post_confirm_reads["after_confirm"], 0)
+        self.assertEqual(json.loads((run_dir / "status.json").read_text(encoding="utf-8"))["phase"], "aborted")
 
     def test_start_single_tab_agent_suppresses_double_prompt_when_sensor_turns_working_after_stall(self):
         run_dir = self.root / "agy-dlw8h1"

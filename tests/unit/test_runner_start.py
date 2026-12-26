@@ -8,13 +8,13 @@ from unittest import mock
 
 from herdr_review import PROMPTS_DIR, agy
 from herdr_review.config import parse_config
-from herdr_review.dialogs import ADD_DIR_REFUSAL, AGY_LOGIN_REFUSAL, MCP_REFUSAL, MCP_UNCHECKED
+from herdr_review.dialogs import ADD_DIR_REFUSAL, AGY_LOGIN_REFUSAL, AGY_TRUST_REFUSAL, MCP_REFUSAL, MCP_UNCHECKED
 from herdr_review.herdr import HerdrResult
 from herdr_review.runner import Runner, RunnerError, check_review_file
 from herdr_review.status import RunStatus
 from tests.unit.fakeherdr import FakeHerdr
 from tests.unit.test_agy import FakeClock
-from tests.unit.test_dialogs import AGY_LOGIN_METHOD, AGY_LOGIN_OAUTH, CLAUDE_ADD_DIR, CLAUDE_IDLE, MCP_MANY, MCP_MANY_NARROW, MCP_ONE
+from tests.unit.test_dialogs import AGY_LOGIN_METHOD, AGY_LOGIN_OAUTH, AGY_TRUST_SCREEN, CLAUDE_ADD_DIR, CLAUDE_IDLE, MCP_MANY, MCP_MANY_NARROW, MCP_ONE
 
 MIMO_CONFIG = '{"model": "xiaomi-token-plan-sgp/mimo-v2.6-pro"}'
 RAW = {
@@ -413,6 +413,67 @@ class StartReviewersTest(RunnerBase):
         self.assertTrue(disk["prompted"])
         self.assertEqual(disk["last_screen"], "Error: quota exceeded\n")
         self.assertEqual(len(self.herdr.calls_named("agent_prompt")), 1)
+
+    def test_agy_stalled_prompt_refuses_login_or_trust_dialog_without_retry(self):
+        tui = "Antigravity CLI 1.6.0\nuser@example.com · Pro\n/repo\n>\n"
+        for label, dialog_screen, expected_refusal in (
+            ("login_oauth", AGY_LOGIN_OAUTH, AGY_LOGIN_REFUSAL),
+            ("trust", AGY_TRUST_SCREEN, AGY_TRUST_REFUSAL),
+        ):
+            with self.subTest(dialog=label):
+                run_dir = make_run(self.root / f"agy-stall-{label}", self.repo, reviewers=("agy",))
+                herdr = FakeHerdr()
+                herdr.tab_labels["w1:t1"] = "rv-hrtest: orch"
+                write_agy_state(run_dir, "hrtest-agy", agent_state="idle", context_window=1000000, seq=1)
+                # 1st read: _start_agent mcp_check; 2nd read: before_screen; 3rd read: pre-retry mcp_check
+                herdr.reads["hrtest-agy"] = [tui, tui, dialog_screen]
+                herdr.pane_screens["w1:p2"] = dialog_screen
+                herdr.prompt_errors["hrtest-agy"] = ("agent_prompt_stalled", "no activity")
+                clock = FakeClock()
+                r = Runner(run_dir, herdr=herdr, poll_sec=0, clock=clock, sleep=clock.sleep)
+
+                out = r.start_reviewers()
+                a = out["agents"]["hrtest-agy"]
+                self.assertEqual((a["state"], a["reason"]), ("failed", expected_refusal))
+                self.assertNotIn("agy_refusal:", a["reason"])
+                disk = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))["agents"]["hrtest-agy"]
+                self.assertTrue(disk["prompted"])
+                self.assertEqual(disk["last_screen"], dialog_screen)
+                self.assertEqual(len(herdr.calls_named("agent_prompt")), 1)
+                self.assertEqual(herdr.calls_named("agent_send_keys"), [])
+                log_text = (run_dir / "runner.log").read_text(encoding="utf-8")
+                self.assertIn(f"hrtest-agy: startup dialog refused after stalled prompt: {expected_refusal}", log_text)
+
+                collected = r.collect()
+                self.assertEqual(collected["failed"], {"hrtest-agy": expected_refusal})
+                self.assertEqual(collected["pending"], [])
+                self.assertEqual(len(herdr.calls_named("agent_prompt")), 1)
+
+    def test_agy_stalled_prompt_sensor_working_beats_refusal_text_on_screen(self):
+        tui = "Antigravity CLI 1.6.0\nuser@example.com · Pro\n/repo\n>\n"
+        run_dir = make_run(self.root / "agy-stall-working-beats-refusal", self.repo, reviewers=("agy",))
+        herdr = FakeHerdr()
+        herdr.tab_labels["w1:t1"] = "rv-hrtest: orch"
+        write_agy_state(run_dir, "hrtest-agy", agent_state="idle", context_window=1000000, seq=1)
+        herdr.screens["hrtest-agy"] = tui
+        herdr.prompt_errors["hrtest-agy"] = ("agent_prompt_stalled", "no activity")
+        orig_read = herdr.agent_read
+        reads = {"n": 0}
+
+        def read_hook(agent, source="visible", lines=60):
+            reads["n"] += 1
+            # 1st read: _start_agent mcp_check; 2nd read: before_screen; 3rd read: pre-retry mcp_check
+            if reads["n"] == 3:
+                write_agy_state(run_dir, "hrtest-agy", agent_state="working", context_window=1000000, seq=2)
+                herdr.screens["hrtest-agy"] = AGY_LOGIN_OAUTH
+            return orig_read(agent, source=source, lines=lines)
+
+        herdr.agent_read = read_hook
+        clock = FakeClock()
+        r = Runner(run_dir, herdr=herdr, poll_sec=0, clock=clock, sleep=clock.sleep)
+        out = r.start_reviewers()
+        self.assertEqual(out["agents"]["hrtest-agy"]["state"], "working")
+        self.assertEqual(len(herdr.calls_named("agent_prompt")), 1)
 
     def test_agy_recovery_prompt_clears_stale_reason_and_last_screen(self):
         for case, initial_state, reason, screen in (

@@ -58,7 +58,7 @@ Never ask the user about untracked or uncommitted files, and never hide them (no
 
 Compose the flags from the answers: `--preset <name>`, or `--reviewers a,b,c --orchestrator x --fixer y`; `--base` only when `BASE_BRANCH=` was given; `--scope` only when `scope=` was given or the user asked to review uncommitted work; `--autodecide` only when chosen, `--no-autodecide` when the user said no; `--layout` when given; `--plan` when a plan is known; `--title "<title>"` using `title=<text>` if given or otherwise a concise 1–3 word plain semantic title derived from the plan, description, or session context (short plain text free of quotes, backticks, `$`, `:`, and shell metacharacters, e.g. `tab-names`, `auth-retry`, or a short Russian phrase matching the session — omit only if no clear topic is known so the runner falls back automatically).
 
-`launch` typically takes 15–60 s: if the shell tool moves it to the background (e.g., after 10 s in Antigravity), wait for its completion notification without polling, timers, or reporting early, then handle the exit code below.
+`launch` typically takes 15–60 s (an `agy` orchestrator can take longer if it is slow to finish startup or needs a single retry): if the shell tool moves it to the background (e.g., after 10 s in Antigravity), wait for its completion notification without polling, timers, or reporting early, then handle the exit code below.
 
 Exit 0 → show the summary as printed (run dir, orchestrator agent, scope, `herdr agent focus <name>`, `herdr-review status latest`) and end your turn.
 

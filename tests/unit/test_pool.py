@@ -731,6 +731,24 @@ class AgentPoolTest(unittest.TestCase):
         self.assertEqual(out["agents"]["hrtest-agy"]["state"], "prompt_stalled")
         self.assertEqual(out["agents"]["hrtest-agy"]["reason"], "herdr reported working, but agy sensor stayed idle")
         self.assertEqual(len(self.herdr.calls_named("agent_prompt")), 1)
+        log_text = (rv_dir / "runner.log").read_text(encoding="utf-8")
+        self.assertIn("hrtest-agy: screen changed unexpectedly after stalled prompt; not retrying", log_text)
+
+    def test_send_agent_prompt_skips_retry_and_logs_when_screen_unreadable_after_stall(self):
+        rv_dir = make_pool_run(self.root / "agy_unreadable_screen", self.repo, run_kind="review", reviewers=("agy",))
+        self.herdr.tab_labels["w1:t1"] = "rv-hrtest: orch"
+        tui = "Antigravity CLI 1.6.0\nuser@example.com · Pro\n/repo\n>\n"
+        write_agy_state(rv_dir, "hrtest-agy", agent_state="idle", context_window=1000000, seq=1)
+        # 1st: _start_agent mcp_check; 2nd: before_screen; 3rd & 4th: pre-retry mcp_check both fail
+        self.herdr.reads["hrtest-agy"] = [tui, tui, None, None]
+        clock = FakeClock()
+        pool = self.make_pool(rv_dir, clock=clock, sleep=clock.sleep)
+        out = pool.start_reviewers_pool(record_tree_hash=False)
+        self.assertEqual(out["agents"]["hrtest-agy"]["state"], "prompt_stalled")
+        self.assertEqual(out["agents"]["hrtest-agy"]["reason"], "herdr reported working, but agy sensor stayed idle")
+        self.assertEqual(len(self.herdr.calls_named("agent_prompt")), 1)
+        log_text = (rv_dir / "runner.log").read_text(encoding="utf-8")
+        self.assertIn("hrtest-agy: screen could not be read after stalled prompt; not retrying", log_text)
 
 
 if __name__ == "__main__":

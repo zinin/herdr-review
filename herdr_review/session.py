@@ -872,6 +872,8 @@ def _refuse_into_dialog(
     tab_id: str,
     run_dir: Path,
     retry: bool = False,
+    *,
+    after_retry: bool = False,
     state: dict | None = None,
 ) -> None:
     """herdr does not recognise agy's file dialog and would type the prompt into it: the sensor's state tells.
@@ -881,7 +883,10 @@ def _refuse_into_dialog(
     current = agy.read_state(run_dir, spec["name"]) if state is None else state
     if not agy.confirms(current):
         return
-    if retry:
+    if after_retry:
+        what = (f"the retry prompt stalled and agy now waits for a confirmation in tab {tab_id}. "
+                f"Check the tab, close it with `herdr-review close {run_dir}`, then launch again.")
+    elif retry:
         what = (f"the first prompt stalled and agy now waits for a confirmation in tab {tab_id}; no second prompt was "
                 f"sent. Check the tab, close it with `herdr-review close {run_dir}`, then launch again.")
     else:
@@ -909,8 +914,9 @@ def _prompt_once_single_tab(
     clock: Callable[[], float],
     sleep: Callable[[float], None],
     agy_poll_sec: float | None,
-) -> tuple[HerdrResult, dict | None]:
+) -> tuple[HerdrResult, dict | None, dict | None]:
     before_state = agy.read_state(run_dir, spec["name"]) if spec["kind"] == "agy" else None
+    confirm_state: dict | None = None
     r = herdr.agent_prompt(spec["name"], prompt_text, until="working", timeout_ms=timeout_ms)
     if spec["kind"] == "agy" and (r.ok or r.error_code in ("agent_prompt_stalled", "timeout")):
         if before_state is not None or agy.read_state(run_dir, spec["name"]) is not None:
@@ -947,10 +953,12 @@ def _prompt_once_single_tab(
                 if check.outcome == "working":
                     log(f"{spec['name']}: herdr reported {r.error_code}, but agy sensor reports new work; not retrying")
                     r = HerdrResult(True, 0)
+                elif check.outcome == "confirm":
+                    confirm_state = check.state
                 elif check.outcome == "error":
                     log(f"{spec['name']}: agy entered error state after prompt")
                     r = HerdrResult(False, 1, error_code="agy_error", message="agy entered error state after prompt")
-    return r, before_state
+    return r, before_state, confirm_state
 
 
 def start_single_tab_agent(
@@ -1051,7 +1059,7 @@ def start_single_tab_agent(
 
         before_screen = outcome.screen if outcome is not None else None
         _refuse_into_dialog(spec, role_label, tab_id, run_dir)
-        r, before_state = _prompt_once_single_tab(
+        r, before_state, confirm_state = _prompt_once_single_tab(
             herdr=herdr,
             run_dir=run_dir,
             spec=spec,
@@ -1066,7 +1074,7 @@ def start_single_tab_agent(
         )
         if not r.ok and r.error_code in ("agent_prompt_stalled", "timeout"):
             log(f"{role_label} prompt stalled; checking screen before retry")
-            _refuse_into_dialog(spec, role_label, tab_id, run_dir, retry=True)
+            _refuse_into_dialog(spec, role_label, tab_id, run_dir, retry=True, state=confirm_state)
             again = mcp_check(herdr, spec["name"], kind=spec["kind"])
             if again.refusal:
                 raise SessionError(
@@ -1121,7 +1129,7 @@ def start_single_tab_agent(
                         f"Run directory: {run_dir}"
                     )
                 log(f"{role_label} prompt stalled, retrying once")
-                r, _ = _prompt_once_single_tab(
+                r, _, retry_confirm_state = _prompt_once_single_tab(
                     herdr=herdr,
                     run_dir=run_dir,
                     spec=spec,
@@ -1135,7 +1143,14 @@ def start_single_tab_agent(
                     agy_poll_sec=agy_poll_sec,
                 )
                 if not r.ok and spec["kind"] == "agy":
-                    _refuse_into_dialog(spec, role_label, tab_id, run_dir, retry=True)
+                    _refuse_into_dialog(
+                        spec,
+                        role_label,
+                        tab_id,
+                        run_dir,
+                        after_retry=True,
+                        state=retry_confirm_state,
+                    )
         if not r.ok and spec["kind"] == "agy":
             # agy may be at work on the prompt, or wait on a dialog herdr does not see, which a prompt sent by command
             # could approve: the message prints no such command.

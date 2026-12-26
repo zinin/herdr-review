@@ -874,17 +874,23 @@ class AgentPool:
             if resolved is not None:
                 return resolved
             again = mcp_check(self.herdr, name, kind="agy")
-            if not again.refusal:
-                resolved = recheck_before_retry()
-                if resolved is not None:
-                    return resolved
-                if again.resolved and (
-                    before_screen is None
-                    or again.screen is None
-                    or not screen_changed_materially(before_screen, again.screen)
-                ):
-                    self.log(f"{name}: agy prompt stalled while sensor stayed idle; retrying once")
-                    return self._send_agent_prompt(name, text, timeout_ms=timeout_ms, allow_agy_retry=False)
+            resolved = recheck_before_retry()
+            if resolved is not None:
+                return resolved
+            if again.refusal:
+                self.log(f"{name}: startup dialog refused after stalled prompt: {again.refusal}")
+                return HerdrResult(False, 1, error_code="agy_refusal", message=again.refusal)
+            if not again.resolved:
+                self.log(f"{name}: screen could not be read after stalled prompt; not retrying")
+            elif (
+                before_screen is not None
+                and again.screen is not None
+                and screen_changed_materially(before_screen, again.screen)
+            ):
+                self.log(f"{name}: screen changed unexpectedly after stalled prompt; not retrying")
+            else:
+                self.log(f"{name}: agy prompt stalled while sensor stayed idle; retrying once")
+                return self._send_agent_prompt(name, text, timeout_ms=timeout_ms, allow_agy_retry=False)
         return r
 
     def _apply_prompt_result(self, name: str, r: HerdrResult, *, generation: int | None = None, revive_terminal: bool = False) -> None:
@@ -917,7 +923,7 @@ class AgentPool:
         elif code == "agy_confirm":
             a["prompted"] = True
             self._set_state(name, "blocked", reason=AGY_CONFIRM_REASON, generation=generation)
-        elif code == "agy_error":
+        elif code in ("agy_error", "agy_refusal"):
             a["prompted"] = True
             if self._set_state(name, "failed", reason=r.message, last_screen=self._last_screen(name), generation=generation):
                 self._stop_queue_holder(agent=name)
