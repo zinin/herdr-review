@@ -866,10 +866,20 @@ def update_latest_link(project_dir: Path, run_dir: Path, run_kind: str) -> str |
     return None
 
 
-def _refuse_into_dialog(spec: dict, role_label: str, tab_id: str, run_dir: Path, retry: bool = False) -> None:
+def _refuse_into_dialog(
+    spec: dict,
+    role_label: str,
+    tab_id: str,
+    run_dir: Path,
+    retry: bool = False,
+    state: dict | None = None,
+) -> None:
     """herdr does not recognise agy's file dialog and would type the prompt into it: the sensor's state tells.
     Before the <retry> of a stalled prompt, the first one reached agy, which may be at work on it."""
-    if spec["kind"] != "agy" or not agy.confirms(agy.read_state(run_dir, spec["name"])):
+    if spec["kind"] != "agy":
+        return
+    current = agy.read_state(run_dir, spec["name"]) if state is None else state
+    if not agy.confirms(current):
         return
     if retry:
         what = (f"the first prompt stalled and agy now waits for a confirmation in tab {tab_id}; no second prompt was "
@@ -1095,7 +1105,7 @@ def start_single_tab_agent(
                     r = HerdrResult(True, 0)
                     retry_needed = False
                 elif st == "confirm":
-                    _refuse_into_dialog(spec, role_label, tab_id, run_dir, retry=True)
+                    _refuse_into_dialog(spec, role_label, tab_id, run_dir, retry=True, state=state)
                 elif st == "error" and not prior_error:
                     log(f"{spec['name']}: agy entered error state before retry; not sending a second prompt")
                     r = HerdrResult(False, 1, error_code="agy_error", message="agy entered error state after prompt")

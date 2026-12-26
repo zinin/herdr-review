@@ -9,7 +9,7 @@ from unittest import mock
 
 from herdr_review import agy
 from herdr_review.config import parse_config
-from herdr_review.dialogs import AGY_LOGIN_REFUSAL
+from herdr_review.dialogs import AGY_LOGIN_REFUSAL, screen_changed_materially
 from herdr_review.gitutil import GitError
 from herdr_review.herdr import HerdrResult
 from herdr_review.kinds import OPENCODE_CONFIG_NAME, opencode_config
@@ -1637,6 +1637,15 @@ class SessionTest(unittest.TestCase):
             status = RunStatus.create(run_dir, run_id="dl0109", repo=str(self.root))
             herdr = FakeHerdr()
             name = "dl0109-agy"
+            streaming = (
+                "Antigravity CLI 1.6.0\n"
+                "• Reading handoff.md\n"
+                "• Checking repository status\n"
+                "• Inspecting test suite\n"
+                "• Planning implementation steps\n"
+                "• Running initial verification\n"
+            )
+            self.assertTrue(screen_changed_materially(tui, streaming))
             herdr.screens[name] = tui
             herdr.prompt_errors[name] = ("agent_prompt_stalled", "no activity")
             write_agy_state(run_dir, name, {"agent_state": "idle", "context_window": 1000000, "seq": 1})
@@ -1647,6 +1656,7 @@ class SessionTest(unittest.TestCase):
                 reads["n"] += 1
                 if reads["n"] == 2:
                     write_agy_state(run_dir, name, {"agent_state": "working", "context_window": 1000000, "seq": 2})
+                    herdr.screens[name] = streaming
                 return orig_read(agent, source=source, lines=lines)
 
             herdr.agent_read = read_hook
@@ -1916,6 +1926,84 @@ class SessionTest(unittest.TestCase):
         self.assertEqual((tab_id, pane_id), ("w1:t2", "w1:p2"))
         self.assertEqual(get_calls["n"], 1)
         self.assertEqual(clock.t, 3.0)
+        self.assertEqual(len(herdr.calls_named("agent_prompt")), 1)
+
+    def test_start_single_tab_agent_pre_retry_confirm_uses_already_read_state_without_toctou(self):
+        run_dir = self.root / "agy-recheck-confirm-toctou"
+        run_dir.mkdir(mode=0o700)
+        status = RunStatus.create(run_dir, run_id="dl0117", repo=str(self.root))
+        herdr = FakeHerdr()
+        name = "dl0117-agy"
+        herdr.screens[name] = "Antigravity CLI 1.6.0\nuser@example.com · Pro\n/repo\n>\n"
+        herdr.prompt_errors[name] = ("agent_prompt_stalled", "no activity")
+        write_agy_state(run_dir, name, {"agent_state": "idle", "context_window": 1000000, "seq": 1})
+        orig_read = herdr.agent_read
+        reads = {"n": 0}
+
+        def read_opens_confirm(agent, source="visible", lines=60):
+            reads["n"] += 1
+            if reads["n"] == 2:
+                write_agy_state(
+                    run_dir, name,
+                    {"agent_state": "tool_use", "confirm": True, "context_window": 1000000, "seq": 2},
+                )
+            return orig_read(agent, source=source, lines=lines)
+
+        herdr.agent_read = read_opens_confirm
+        real_read_state = agy.read_state
+        post_confirm_reads = {"after_confirm": 0, "saw_confirm": False}
+
+        def mutating_read_state(rdir, agent):
+            st = real_read_state(rdir, agent)
+            if post_confirm_reads["saw_confirm"]:
+                post_confirm_reads["after_confirm"] += 1
+            if isinstance(st, dict) and st.get("confirm") is True:
+                post_confirm_reads["saw_confirm"] = True
+                # Simulate confirm clearing on disk immediately after the first read.
+                write_agy_state(run_dir, name, {"agent_state": "idle", "context_window": 1000000, "seq": 3})
+            return st
+
+        spec = {"name": name, "profile": "agy", "kind": "agy", "args": [], "env_keys": []}
+        clock = FakeClock()
+
+        with mock.patch("herdr_review.session.agy.read_state", side_effect=mutating_read_state):
+            with self.assertRaises(SessionError) as ctx:
+                start_single_tab_agent(
+                    herdr=herdr, status=status, run_dir=run_dir, workspace_id="w1", workdir=self.root,
+                    spec=spec, tab_label="dl: agy", env={}, prompt_text="Read handoff.md",
+                    role_label="delegate", log=lambda _: None, on_tab_created=lambda t, p, tid: None,
+                    clock=clock, sleep=clock.sleep,
+                )
+
+        self.assertIn("waits for a confirmation", str(ctx.exception))
+        self.assertEqual(len(herdr.calls_named("agent_prompt")), 1)
+        self.assertEqual(post_confirm_reads["after_confirm"], 0)
+
+    def test_start_single_tab_agent_forwards_agy_poll_sec_to_confirm_prompt(self):
+        run_dir = self.root / "agy-confirm-poll-sec"
+        run_dir.mkdir(mode=0o700)
+        status = RunStatus.create(run_dir, run_id="dl0118", repo=str(self.root))
+        herdr = FakeHerdr()
+        name = "dl0118-agy"
+        herdr.screens[name] = "Antigravity CLI 1.6.0\nuser@example.com · Pro\n/repo\n>\n"
+        write_agy_state(run_dir, name, {"agent_state": "idle", "context_window": 1000000, "seq": 1})
+        clock = FakeClock(
+            on_sleep=lambda t: write_agy_state(
+                run_dir, name, {"agent_state": "working", "context_window": 1000000, "seq": 2}
+            ) if t == 0.05 else None
+        )
+        spec = {"name": name, "profile": "agy", "kind": "agy", "args": [], "env_keys": []}
+
+        tab_id, pane_id = start_single_tab_agent(
+            herdr=herdr, status=status, run_dir=run_dir, workspace_id="w1", workdir=self.root,
+            spec=spec, tab_label="dl: agy", env={}, prompt_text="Read handoff.md",
+            role_label="delegate", log=lambda _: None, on_tab_created=lambda t, p, tid: None,
+            clock=clock, sleep=clock.sleep, agy_poll_sec=0.05,
+        )
+
+        self.assertEqual((tab_id, pane_id), ("w1:t2", "w1:p2"))
+        self.assertEqual(clock.sleeps, [0.05])
+        self.assertEqual(clock.t, 0.05)
         self.assertEqual(len(herdr.calls_named("agent_prompt")), 1)
 
 
