@@ -8,11 +8,36 @@ from __future__ import annotations
 import json
 import os
 import shlex
-from collections.abc import Sequence
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 AGY_DIR = "agy"
 USER_SETTINGS = Path(".gemini") / "antigravity-cli" / "settings.json"      # under the home directory
+
+READY_TIMEOUT_SEC = 30.0
+READY_SUBSEQUENT_TIMEOUT_SEC = 10.0
+READY_SETTLE_SEC = 10.0
+READY_POLL_SEC = 0.25
+READY_LIVENESS_SEC = 2.0
+PROMPT_CONFIRM_SEC = 15.0
+PROMPT_STALL_GRACE_SEC = 10.0
+PROMPT_POLL_SEC = 0.25
+STARTUP_STATES = frozenset({"authenticating", "initializing"})
+
+
+@dataclass(frozen=True)
+class ReadyResult:
+    status: Literal["ready", "timeout", "exited"]
+    state: dict | None = None
+
+
+@dataclass(frozen=True)
+class PromptCheck:
+    outcome: Literal["working", "confirm", "error", "stalled", "fallback"]
+    state: dict | None = None
 
 
 class AgyError(ValueError):
@@ -238,3 +263,147 @@ def busy_line(state: dict) -> str | None:
     if isinstance(agent_state, str) and agent_state not in ("", "idle", "error"):
         return f"agy: {agent_state}"
     return None
+
+
+def _is_settled_ready(state: dict) -> bool:
+    """Whether <state> indicates agy finished initial startup and is ready for dialog inspection / prompting."""
+    if confirms(state):
+        return True
+    if state.get("agent_state") in STARTUP_STATES:
+        return False
+    cw = state.get("context_window")
+    if isinstance(cw, int) and not isinstance(cw, bool) and cw == 0:
+        return False
+    return True
+
+
+def _seq(state: dict | None) -> int | None:
+    if not isinstance(state, dict):
+        return None
+    val = state.get("seq")
+    return val if isinstance(val, int) and not isinstance(val, bool) else None
+
+
+def _count_field(state: dict | None, key: str) -> int:
+    if not isinstance(state, dict):
+        return 0
+    val = state.get(key)
+    return val if isinstance(val, int) and not isinstance(val, bool) and val > 0 else 0
+
+
+def wait_for_state(
+    run_dir: Path,
+    agent: str,
+    *,
+    check_alive: Callable[[], bool] | None = None,
+    timeout_sec: float = READY_TIMEOUT_SEC,
+    settle_sec: float = READY_SETTLE_SEC,
+    poll_sec: float = READY_POLL_SEC,
+    liveness_sec: float = READY_LIVENESS_SEC,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> ReadyResult:
+    """Wait until agy's sensor writes a settled state file, the agent exits, or the readiness deadline expires."""
+    start = clock()
+    deadline = start + max(0.0, timeout_sec)
+    next_liveness = start + liveness_sec
+    settle_deadline: float | None = None
+
+    state = read_state(run_dir, agent)
+    if state is not None:
+        if _is_settled_ready(state):
+            return ReadyResult("ready", state)
+        settle_deadline = min(deadline, clock() + max(0.0, settle_sec))
+
+    while True:
+        active_deadline = settle_deadline if settle_deadline is not None else deadline
+        if clock() >= active_deadline:
+            return ReadyResult("ready", state) if state is not None else ReadyResult("timeout", None)
+
+        if check_alive is not None and clock() >= next_liveness:
+            alive = check_alive()
+            state = read_state(run_dir, agent)
+            if not alive and state is None:
+                return ReadyResult("exited", None)
+            next_liveness = clock() + liveness_sec
+            if state is not None:
+                if _is_settled_ready(state):
+                    return ReadyResult("ready", state)
+                if settle_deadline is None:
+                    settle_deadline = min(deadline, clock() + max(0.0, settle_sec))
+
+        active_deadline = settle_deadline if settle_deadline is not None else deadline
+        remaining = active_deadline - clock()
+        if remaining <= 0:
+            return ReadyResult("ready", state) if state is not None else ReadyResult("timeout", None)
+
+        sleep(max(0.0, min(poll_sec, remaining)))
+        state = read_state(run_dir, agent)
+        if state is not None:
+            if _is_settled_ready(state):
+                return ReadyResult("ready", state)
+            if settle_deadline is None:
+                settle_deadline = min(deadline, clock() + max(0.0, settle_sec))
+
+
+def prompt_status(
+    state: dict | None,
+    *,
+    before_state: dict | None = None,
+) -> Literal["missing", "confirm", "working", "error", "idle"]:
+    """Classify <state> after submitting a prompt, filtering stale pre-prompt snapshots and startup-only states."""
+    if not isinstance(state, dict):
+        return "missing"
+    if isinstance(before_state, dict):
+        cur_seq, prev_seq = _seq(state), _seq(before_state)
+        if cur_seq is not None and prev_seq is not None:
+            if cur_seq == prev_seq:
+                return "idle"
+        elif state == before_state:
+            return "idle"
+    if confirms(state):
+        return "confirm"
+    agent_state = state.get("agent_state")
+    if (
+        (isinstance(agent_state, str) and agent_state not in ("", "idle", "error")
+         and agent_state not in STARTUP_STATES)
+        or _count_field(state, "pending_input") > _count_field(before_state, "pending_input")
+        or _count_field(state, "tasks") > _count_field(before_state, "tasks")
+        or _count_field(state, "subagents") > _count_field(before_state, "subagents")
+    ):
+        return "working"
+    if agent_state == "error":
+        return "error"
+    return "idle"
+
+
+def confirm_prompt(
+    run_dir: Path,
+    agent: str,
+    *,
+    herdr_ok: bool,
+    before_state: dict | None = None,
+    timeout_sec: float | None = None,
+    poll_sec: float = PROMPT_POLL_SEC,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> PromptCheck:
+    """Confirm prompt acceptance against new sensor transitions after `herdr agent prompt`."""
+    if timeout_sec is None:
+        timeout_sec = PROMPT_CONFIRM_SEC if herdr_ok else PROMPT_STALL_GRACE_SEC
+    deadline = clock() + max(0.0, timeout_sec)
+    prior_error = isinstance(before_state, dict) and before_state.get("agent_state") == "error"
+
+    while True:
+        state = read_state(run_dir, agent)
+        st = prompt_status(state, before_state=before_state)
+        if st in ("working", "confirm"):
+            return PromptCheck(st, state)
+        if st == "error" and not prior_error:
+            return PromptCheck("error", state)
+        remaining = deadline - clock()
+        if remaining <= 0:
+            if st == "missing" and herdr_ok:
+                return PromptCheck("fallback", None)
+            return PromptCheck("stalled", state)
+        sleep(max(0.0, min(poll_sec, remaining)))

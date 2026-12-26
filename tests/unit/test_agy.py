@@ -265,5 +265,399 @@ class StateTest(unittest.TestCase):
                 self.assertEqual(agy.busy_line(state), line)
 
 
+class FakeClock:
+    def __init__(self, on_sleep=None):
+        self.t = 0.0
+        self.sleeps: list[float] = []
+        self._on_sleep = on_sleep
+
+    def __call__(self) -> float:
+        return self.t
+
+    def sleep(self, seconds: float) -> None:
+        if seconds < 0:
+            raise ValueError(f"negative sleep duration: {seconds}")
+        self.sleeps.append(seconds)
+        self.t = round(self.t + seconds, 9)
+        if self._on_sleep is not None:
+            self._on_sleep(self.t)
+
+
+class WaitForStateTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.run_dir = Path(self.tmp.name)
+        self.agent = "hr-rv"
+
+    def write_state(self, state: dict) -> None:
+        path = agy.state_path(self.run_dir, self.agent)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(state), encoding="utf-8")
+
+    def test_wait_for_state_returns_immediately_when_settled(self):
+        expected = {"agent_state": "idle", "context_window": 1000000, "confirm": False, "seq": 1}
+        self.write_state(expected)
+        clock = FakeClock()
+        alive_calls = 0
+
+        def check_alive() -> bool:
+            nonlocal alive_calls
+            alive_calls += 1
+            return True
+
+        res = agy.wait_for_state(
+            self.run_dir, self.agent, check_alive=check_alive, clock=clock, sleep=clock.sleep,
+        )
+        self.assertEqual(res, agy.ReadyResult("ready", expected))
+        self.assertEqual(clock.t, 0.0)
+        self.assertEqual(clock.sleeps, [])
+        self.assertEqual(alive_calls, 0)
+
+    def test_wait_for_state_waits_for_file_then_settle_after_startup_states_and_zero_context(self):
+        timeline = {
+            1.0: {"agent_state": "authenticating", "context_window": 0, "seq": 1},
+            1.25: {"agent_state": "initializing", "context_window": 1000000, "seq": 2},
+            1.5: {"agent_state": "idle", "context_window": 0, "seq": 3},
+            2.25: {"agent_state": "idle", "context_window": 1000000, "seq": 4},
+        }
+        clock = FakeClock(on_sleep=lambda t: self.write_state(timeline[t]) if t in timeline else None)
+
+        res = agy.wait_for_state(self.run_dir, self.agent, clock=clock, sleep=clock.sleep)
+        self.assertEqual(res, agy.ReadyResult("ready", timeline[2.25]))
+        self.assertEqual(clock.t, 2.25)
+
+    def test_wait_for_state_accepts_legacy_fixture_without_context_window_key(self):
+        expected = {"agent_state": "idle", "confirm": False}
+        self.write_state(expected)
+        clock = FakeClock()
+
+        res = agy.wait_for_state(self.run_dir, self.agent, clock=clock, sleep=clock.sleep)
+        self.assertEqual(res, agy.ReadyResult("ready", expected))
+        self.assertEqual(clock.t, 0.0)
+
+    def test_wait_for_state_returns_ready_immediately_when_confirm_true_even_with_zero_context(self):
+        for state in (
+            {"agent_state": "idle", "confirm": True, "context_window": 0},
+            {"agent_state": "initializing", "confirm": True, "context_window": 0},
+        ):
+            with self.subTest(state=state):
+                self.write_state(state)
+                clock = FakeClock()
+                res = agy.wait_for_state(self.run_dir, self.agent, clock=clock, sleep=clock.sleep)
+                self.assertEqual(res, agy.ReadyResult("ready", state))
+                self.assertEqual(clock.t, 0.0)
+
+    def test_wait_for_state_caps_settle_wait_at_10s_and_returns_ready_not_timeout(self):
+        unsettled = {"agent_state": "idle", "context_window": 0}
+        with self.subTest(case="10s_settle_cap"):
+            clock = FakeClock(on_sleep=lambda t: self.write_state(unsettled) if t == 1.0 else None)
+            res = agy.wait_for_state(self.run_dir, self.agent, clock=clock, sleep=clock.sleep)
+            self.assertEqual(res, agy.ReadyResult("ready", unsettled))
+            self.assertEqual(clock.t, 11.0)
+
+        with self.subTest(case="overall_deadline_caps_settle_still_ready"):
+            agy.state_path(self.run_dir, self.agent).unlink(missing_ok=True)
+            clock = FakeClock(on_sleep=lambda t: self.write_state(unsettled) if t == 25.0 else None)
+            res = agy.wait_for_state(self.run_dir, self.agent, clock=clock, sleep=clock.sleep)
+            self.assertEqual(res, agy.ReadyResult("ready", unsettled))
+            self.assertEqual(clock.t, 30.0)
+
+    def test_wait_for_state_exits_early_via_check_alive_scheduled_after_liveness_sec(self):
+        with self.subTest(case="exits_on_first_liveness_check"):
+            clock = FakeClock()
+            call_times: list[float] = []
+
+            def check_alive() -> bool:
+                call_times.append(clock.t)
+                return False
+
+            res = agy.wait_for_state(
+                self.run_dir, self.agent, check_alive=check_alive, clock=clock, sleep=clock.sleep,
+            )
+            self.assertEqual(res, agy.ReadyResult("exited", None))
+            self.assertEqual(call_times, [2.0])
+            self.assertEqual(clock.t, 2.0)
+
+        with self.subTest(case="transient_true_then_false"):
+            clock = FakeClock()
+            call_times = []
+            answers = iter([True, False])
+
+            def check_alive_transient() -> bool:
+                call_times.append(clock.t)
+                return next(answers)
+
+            res = agy.wait_for_state(
+                self.run_dir, self.agent, check_alive=check_alive_transient, clock=clock, sleep=clock.sleep,
+            )
+            self.assertEqual(res, agy.ReadyResult("exited", None))
+            self.assertEqual(call_times, [2.0, 4.0])
+            self.assertEqual(clock.t, 4.0)
+
+    def test_wait_for_state_does_not_sleep_negative_when_check_alive_crosses_deadline(self):
+        with self.subTest(case="timeout_when_no_file"):
+            clock = FakeClock()
+
+            def slow_alive() -> bool:
+                clock.t += 35.0
+                return True
+
+            res = agy.wait_for_state(
+                self.run_dir, self.agent, check_alive=slow_alive, clock=clock, sleep=clock.sleep,
+            )
+            self.assertEqual(res, agy.ReadyResult("timeout", None))
+
+        with self.subTest(case="ready_when_file_written_during_check_alive"):
+            settled = {"agent_state": "idle", "context_window": 1000000, "seq": 1}
+            clock = FakeClock()
+
+            def slow_alive_writes() -> bool:
+                clock.t += 35.0
+                self.write_state(settled)
+                return True
+
+            res = agy.wait_for_state(
+                self.run_dir, self.agent, check_alive=slow_alive_writes, clock=clock, sleep=clock.sleep,
+            )
+            self.assertEqual(res, agy.ReadyResult("ready", settled))
+
+    def test_wait_for_state_returns_timeout_after_30s_when_file_never_appears(self):
+        clock = FakeClock()
+        calls = 0
+
+        def check_alive() -> bool:
+            nonlocal calls
+            calls += 1
+            return True
+
+        res = agy.wait_for_state(
+            self.run_dir, self.agent, check_alive=check_alive, clock=clock, sleep=clock.sleep,
+        )
+        self.assertEqual(res, agy.ReadyResult("timeout", None))
+        self.assertEqual(clock.t, 30.0)
+        self.assertGreater(calls, 0)
+
+
+class ConfirmPromptTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.run_dir = Path(self.tmp.name)
+        self.agent = "hr-rv"
+
+    def write_state(self, state: dict) -> None:
+        path = agy.state_path(self.run_dir, self.agent)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(state), encoding="utf-8")
+
+    def unlink_state(self) -> None:
+        agy.state_path(self.run_dir, self.agent).unlink(missing_ok=True)
+
+    def test_prompt_status_precedence_and_stale_snapshot_filtering(self):
+        self.assertEqual(agy.prompt_status(None), "missing")
+
+        # confirm takes precedence over tool_use
+        before = {"agent_state": "idle", "seq": 1}
+        self.assertEqual(
+            agy.prompt_status({"agent_state": "tool_use", "confirm": True, "seq": 2}, before_state=before),
+            "confirm",
+        )
+
+        # startup states count as idle for prompt_status while busy_line stays unchanged
+        for startup in ("authenticating", "initializing"):
+            st = {"agent_state": startup, "seq": 2}
+            self.assertEqual(agy.prompt_status(st, before_state=before), "idle")
+            self.assertEqual(agy.busy_line(st), f"agy: {startup}")
+
+        # same seq as before_state is stale -> idle even for error / working / tasks
+        for stale in (
+            {"agent_state": "error", "seq": 5},
+            {"agent_state": "working", "seq": 5},
+            {"agent_state": "idle", "tasks": 1, "seq": 5},
+        ):
+            with self.subTest(stale=stale):
+                self.assertEqual(agy.prompt_status(stale, before_state=dict(stale)), "idle")
+
+        # without seq, equal dict to before_state -> idle
+        no_seq = {"agent_state": "working", "tasks": 1}
+        self.assertEqual(agy.prompt_status(dict(no_seq), before_state=no_seq), "idle")
+
+        # unchanged pre-existing tasks/subagents/pending_input on new seq -> idle; increase -> working
+        prior_tasks = {"agent_state": "idle", "tasks": 1, "subagents": 1, "pending_input": 0, "seq": 1}
+        self.assertEqual(
+            agy.prompt_status(
+                {"agent_state": "idle", "tasks": 1, "subagents": 1, "pending_input": 0, "seq": 2},
+                before_state=prior_tasks,
+            ),
+            "idle",
+        )
+        self.assertEqual(
+            agy.prompt_status(
+                {"agent_state": "idle", "tasks": 2, "subagents": 1, "pending_input": 0, "seq": 2},
+                before_state=prior_tasks,
+            ),
+            "working",
+        )
+        self.assertEqual(
+            agy.prompt_status(
+                {"agent_state": "idle", "tasks": 1, "subagents": 2, "pending_input": 0, "seq": 2},
+                before_state=prior_tasks,
+            ),
+            "working",
+        )
+        self.assertEqual(
+            agy.prompt_status(
+                {"agent_state": "idle", "tasks": 1, "subagents": 1, "pending_input": 1, "seq": 2},
+                before_state=prior_tasks,
+            ),
+            "working",
+        )
+
+        # active work states on new seq -> working
+        for active in ("working", "reviewing", "tool_use"):
+            with self.subTest(agent_state=active):
+                self.assertEqual(
+                    agy.prompt_status({"agent_state": active, "seq": 2}, before_state=before),
+                    "working",
+                )
+
+        # fresh error on new seq -> error
+        self.assertEqual(
+            agy.prompt_status({"agent_state": "error", "seq": 2}, before_state=before),
+            "error",
+        )
+
+    def test_confirm_prompt_returns_immediately_on_fresh_working_confirm_or_error(self):
+        before = {"agent_state": "idle", "seq": 1}
+        cases = (
+            ({"agent_state": "working", "seq": 2}, "working"),
+            ({"agent_state": "tool_use", "confirm": True, "seq": 2}, "confirm"),
+            ({"agent_state": "error", "seq": 2}, "error"),
+        )
+        for state, expected in cases:
+            with self.subTest(expected=expected):
+                self.write_state(state)
+                clock = FakeClock()
+                res = agy.confirm_prompt(
+                    self.run_dir, self.agent, herdr_ok=True, before_state=before, clock=clock, sleep=clock.sleep,
+                )
+                self.assertEqual(res, agy.PromptCheck(expected, state))
+                self.assertEqual(clock.t, 0.0)
+                self.assertEqual(clock.sleeps, [])
+
+    def test_confirm_prompt_ignores_stale_error_and_waits_for_working_or_stalls(self):
+        before = {"agent_state": "error", "seq": 5}
+        working = {"agent_state": "working", "seq": 7}
+
+        with self.subTest(case="same_seq_then_working"):
+            self.write_state(before)
+            clock = FakeClock(on_sleep=lambda t: self.write_state(working) if t == 1.0 else None)
+            res = agy.confirm_prompt(
+                self.run_dir, self.agent, herdr_ok=True, before_state=before, clock=clock, sleep=clock.sleep,
+            )
+            self.assertEqual(res, agy.PromptCheck("working", working))
+            self.assertEqual(clock.t, 1.0)
+
+        with self.subTest(case="focus_bumps_seq_with_error_then_working"):
+            bumped_error = {"agent_state": "error", "seq": 6}
+            self.write_state(before)
+
+            def step(t: float) -> None:
+                if t == 0.5:
+                    self.write_state(bumped_error)
+                elif t == 1.0:
+                    self.write_state(working)
+
+            clock = FakeClock(on_sleep=step)
+            res = agy.confirm_prompt(
+                self.run_dir, self.agent, herdr_ok=True, before_state=before, clock=clock, sleep=clock.sleep,
+            )
+            self.assertEqual(res, agy.PromptCheck("working", working))
+            self.assertEqual(clock.t, 1.0)
+
+        with self.subTest(case="carried_over_error_persists_to_deadline"):
+            bumped_error = {"agent_state": "error", "seq": 6}
+            self.write_state(bumped_error)
+            clock = FakeClock()
+            res = agy.confirm_prompt(
+                self.run_dir, self.agent, herdr_ok=True, before_state=before, clock=clock, sleep=clock.sleep,
+            )
+            self.assertEqual(res, agy.PromptCheck("stalled", bumped_error))
+            self.assertEqual(clock.t, 15.0)
+
+    def test_confirm_prompt_stalls_after_15s_when_sensor_stays_idle_on_herdr_ok(self):
+        idle = {"agent_state": "idle", "seq": 1}
+        self.write_state(idle)
+        clock = FakeClock()
+        res = agy.confirm_prompt(
+            self.run_dir, self.agent, herdr_ok=True, before_state=idle, clock=clock, sleep=clock.sleep,
+        )
+        self.assertEqual(res, agy.PromptCheck("stalled", idle))
+        self.assertEqual(clock.t, 15.0)
+
+    def test_confirm_prompt_falls_back_when_state_file_disappears_on_herdr_ok(self):
+        before = {"agent_state": "idle", "seq": 1}
+        self.unlink_state()
+        clock = FakeClock()
+        res = agy.confirm_prompt(
+            self.run_dir, self.agent, herdr_ok=True, before_state=before, clock=clock, sleep=clock.sleep,
+        )
+        self.assertEqual(res, agy.PromptCheck("fallback", None))
+        self.assertEqual(clock.t, 15.0)
+
+        # When herdr_ok is False, missing file must stall (not fallback) at 10.0s
+        clock_stall = FakeClock()
+        res_stall = agy.confirm_prompt(
+            self.run_dir, self.agent, herdr_ok=False, before_state=before,
+            clock=clock_stall, sleep=clock_stall.sleep,
+        )
+        self.assertEqual(res_stall, agy.PromptCheck("stalled", None))
+        self.assertEqual(clock_stall.t, 10.0)
+
+    def test_confirm_prompt_upgrades_stall_on_delayed_working_at_6s(self):
+        idle = {"agent_state": "idle", "seq": 1}
+        working = {"agent_state": "working", "seq": 2}
+
+        with self.subTest(case="delayed_working_at_6s"):
+            self.write_state(idle)
+            clock = FakeClock(on_sleep=lambda t: self.write_state(working) if t == 6.0 else None)
+            res = agy.confirm_prompt(
+                self.run_dir, self.agent, herdr_ok=False, before_state=idle, clock=clock, sleep=clock.sleep,
+            )
+            self.assertEqual(res, agy.PromptCheck("working", working))
+            self.assertEqual(clock.t, 6.0)
+
+        with self.subTest(case="stays_idle_until_10s_grace"):
+            self.write_state(idle)
+            clock = FakeClock()
+            res = agy.confirm_prompt(
+                self.run_dir, self.agent, herdr_ok=False, before_state=idle, clock=clock, sleep=clock.sleep,
+            )
+            self.assertEqual(res, agy.PromptCheck("stalled", idle))
+            self.assertEqual(clock.t, 10.0)
+
+        with self.subTest(case="zero_timeout_returns_immediately"):
+            self.write_state(idle)
+            clock = FakeClock()
+            res = agy.confirm_prompt(
+                self.run_dir, self.agent, herdr_ok=False, before_state=idle, timeout_sec=0.0,
+                clock=clock, sleep=clock.sleep,
+            )
+            self.assertEqual(res, agy.PromptCheck("stalled", idle))
+            self.assertEqual(clock.t, 0.0)
+            self.assertEqual(clock.sleeps, [])
+
+            self.write_state(working)
+            clock_ok = FakeClock()
+            res_ok = agy.confirm_prompt(
+                self.run_dir, self.agent, herdr_ok=False, before_state=idle, timeout_sec=0.0,
+                clock=clock_ok, sleep=clock_ok.sleep,
+            )
+            self.assertEqual(res_ok, agy.PromptCheck("working", working))
+            self.assertEqual(clock_ok.t, 0.0)
+            self.assertEqual(clock_ok.sleeps, [])
+
+
 if __name__ == "__main__":
     unittest.main()

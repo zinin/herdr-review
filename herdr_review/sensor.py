@@ -33,6 +33,7 @@ def state_from_payload(text: str) -> dict | None:
         return None
     agent_state = data.get("agent_state")
     subagents = data.get("subagents")
+    cw = data.get("context_window")
     return {
         "agent_state": agent_state if isinstance(agent_state, str) else None,
         "confirm": data.get("tool_confirmation_pending") is True,
@@ -40,6 +41,7 @@ def state_from_payload(text: str) -> dict | None:
         "pending_input": _count(data.get("pending_input_count")),
         "subagents": sum(1 for s in subagents if isinstance(s, dict) and s.get("status") == "running")
         if isinstance(subagents, list) else 0,
+        "context_window": _count(cw.get("context_window_size")) if isinstance(cw, dict) else 0,
     }
 
 

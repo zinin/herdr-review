@@ -10,9 +10,10 @@ from pathlib import Path
 from herdr_review import RUNNER_PATH, sensor
 
 PAYLOAD = {"agent_state": "tool_use", "tool_confirmation_pending": True, "task_count": 2, "pending_input_count": 1,
-           "subagents": [{"status": "running"}, {"status": "done"}], "email": "someone@example.com",
-           "plan_tier": "Pro", "quota": {"gemini-5h": {"remaining_fraction": 0.1}}}
-IDLE = {"agent_state": "idle", "confirm": False, "tasks": 0, "pending_input": 0, "subagents": 0}
+           "subagents": [{"status": "running"}, {"status": "done"}],
+           "context_window": {"context_window_size": 1000000, "used_percentage": 5},
+           "email": "someone@example.com", "plan_tier": "Pro", "quota": {"gemini-5h": {"remaining_fraction": 0.1}}}
+IDLE = {"agent_state": "idle", "confirm": False, "tasks": 0, "pending_input": 0, "subagents": 0, "context_window": 0}
 
 
 class SensorTest(unittest.TestCase):
@@ -33,10 +34,18 @@ class SensorTest(unittest.TestCase):
     def test_only_the_state_fields_are_stored(self):
         self.assertEqual(self.run_sensor(PAYLOAD), (0, ""))
         data = self.stored()
-        self.assertEqual(set(data), {"agent_state", "confirm", "tasks", "pending_input", "subagents", "at", "seq"})
-        self.assertEqual({k: data[k] for k in IDLE},
-                         {"agent_state": "tool_use", "confirm": True, "tasks": 2, "pending_input": 1, "subagents": 1})
-        self.assertNotIn("someone@example.com", self.state.read_text())
+        self.assertEqual(
+            set(data),
+            {"agent_state", "confirm", "tasks", "pending_input", "subagents", "context_window", "at", "seq"},
+        )
+        self.assertEqual(
+            {k: data[k] for k in IDLE},
+            {"agent_state": "tool_use", "confirm": True, "tasks": 2, "pending_input": 1, "subagents": 1,
+             "context_window": 1000000},
+        )
+        raw = self.state.read_text()
+        for excluded in ("used_percentage", "someone@example.com", "plan_tier", "quota"):
+            self.assertNotIn(excluded, raw)
         self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(self.state.parent.stat().st_mode), 0o700)
 
@@ -44,7 +53,12 @@ class SensorTest(unittest.TestCase):
         self.run_sensor({"agent_state": 5, "tool_confirmation_pending": "yes", "task_count": "3",
                          "pending_input_count": -1, "subagents": {"status": "running"}})
         data = self.stored()
-        self.assertEqual([data[k] for k in IDLE], [None, False, 0, 0, 0])
+        self.assertEqual([data[k] for k in IDLE], [None, False, 0, 0, 0, 0])
+
+        for bad_cw in ({"context_window_size": -5}, {"context_window_size": True}, "bad"):
+            with self.subTest(context_window=bad_cw):
+                self.run_sensor({"agent_state": "idle", "context_window": bad_cw})
+                self.assertEqual(self.stored()["context_window"], 0)
 
     def test_input_that_is_not_a_json_object_changes_nothing(self):
         self.run_sensor(PAYLOAD)
