@@ -266,10 +266,11 @@ class StateTest(unittest.TestCase):
 
 
 class FakeClock:
-    def __init__(self, on_sleep=None):
+    def __init__(self, on_sleep=None, max_sleeps: int = 1000):
         self.t = 0.0
         self.sleeps: list[float] = []
         self._on_sleep = on_sleep
+        self._max_sleeps = max_sleeps
 
     def __call__(self) -> float:
         return self.t
@@ -277,6 +278,8 @@ class FakeClock:
     def sleep(self, seconds: float) -> None:
         if seconds < 0:
             raise ValueError(f"negative sleep duration: {seconds}")
+        if len(self.sleeps) >= self._max_sleeps:
+            raise AssertionError(f"busy-spin detected after {self._max_sleeps} sleeps (last={seconds})")
         self.sleeps.append(seconds)
         self.t = round(self.t + seconds, 9)
         if self._on_sleep is not None:
@@ -437,6 +440,38 @@ class WaitForStateTest(unittest.TestCase):
         self.assertEqual(res, agy.ReadyResult("timeout", None))
         self.assertEqual(clock.t, 30.0)
         self.assertGreater(calls, 0)
+
+    def test_wait_for_state_exits_immediately_when_check_alive_false_with_unsettled_state_file(self):
+        for unsettled in (
+            {"agent_state": "idle", "context_window": 0},
+            {"agent_state": "authenticating", "context_window": 0},
+        ):
+            with self.subTest(state=unsettled):
+                self.write_state(unsettled)
+                clock = FakeClock()
+                call_times: list[float] = []
+
+                def check_alive() -> bool:
+                    call_times.append(clock.t)
+                    return False
+
+                res = agy.wait_for_state(
+                    self.run_dir, self.agent, check_alive=check_alive, clock=clock, sleep=clock.sleep,
+                )
+                self.assertEqual(res, agy.ReadyResult("exited", None))
+                self.assertEqual(call_times, [2.0])
+                self.assertEqual(clock.t, 2.0)
+
+    def test_wait_for_state_guards_against_non_positive_poll_sec(self):
+        for bad_poll in (0.0, -0.5):
+            with self.subTest(poll_sec=bad_poll):
+                clock = FakeClock()
+                res = agy.wait_for_state(
+                    self.run_dir, self.agent, timeout_sec=1.0, poll_sec=bad_poll, clock=clock, sleep=clock.sleep,
+                )
+                self.assertEqual(res, agy.ReadyResult("timeout", None))
+                self.assertEqual(clock.t, 1.0)
+                self.assertTrue(all(s > 0 for s in clock.sleeps))
 
 
 class ConfirmPromptTest(unittest.TestCase):
@@ -657,6 +692,20 @@ class ConfirmPromptTest(unittest.TestCase):
             self.assertEqual(res_ok, agy.PromptCheck("working", working))
             self.assertEqual(clock_ok.t, 0.0)
             self.assertEqual(clock_ok.sleeps, [])
+
+    def test_confirm_prompt_guards_against_non_positive_poll_sec(self):
+        idle = {"agent_state": "idle", "seq": 1}
+        self.write_state(idle)
+        for bad_poll in (0.0, -0.5):
+            with self.subTest(poll_sec=bad_poll):
+                clock = FakeClock()
+                res = agy.confirm_prompt(
+                    self.run_dir, self.agent, herdr_ok=True, before_state=idle,
+                    timeout_sec=1.0, poll_sec=bad_poll, clock=clock, sleep=clock.sleep,
+                )
+                self.assertEqual(res, agy.PromptCheck("stalled", idle))
+                self.assertEqual(clock.t, 1.0)
+                self.assertTrue(all(s > 0 for s in clock.sleeps))
 
 
 if __name__ == "__main__":

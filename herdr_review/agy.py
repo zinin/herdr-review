@@ -304,6 +304,7 @@ def wait_for_state(
     sleep: Callable[[float], None] = time.sleep,
 ) -> ReadyResult:
     """Wait until agy's sensor writes a settled state file, the agent exits, or the readiness deadline expires."""
+    poll_sec = poll_sec if poll_sec > 0 else READY_POLL_SEC
     start = clock()
     deadline = start + max(0.0, timeout_sec)
     next_liveness = start + liveness_sec
@@ -321,11 +322,10 @@ def wait_for_state(
             return ReadyResult("ready", state) if state is not None else ReadyResult("timeout", None)
 
         if check_alive is not None and clock() >= next_liveness:
-            alive = check_alive()
-            state = read_state(run_dir, agent)
-            if not alive and state is None:
+            if not check_alive():
                 return ReadyResult("exited", None)
             next_liveness = clock() + liveness_sec
+            state = read_state(run_dir, agent)
             if state is not None:
                 if _is_settled_ready(state):
                     return ReadyResult("ready", state)
@@ -389,6 +389,7 @@ def confirm_prompt(
     sleep: Callable[[float], None] = time.sleep,
 ) -> PromptCheck:
     """Confirm prompt acceptance against new sensor transitions after `herdr agent prompt`."""
+    poll_sec = poll_sec if poll_sec > 0 else PROMPT_POLL_SEC
     if timeout_sec is None:
         timeout_sec = PROMPT_CONFIRM_SEC if herdr_ok else PROMPT_STALL_GRACE_SEC
     deadline = clock() + max(0.0, timeout_sec)

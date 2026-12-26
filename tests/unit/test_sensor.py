@@ -57,6 +57,7 @@ class SensorTest(unittest.TestCase):
 
         for bad_cw in ({"context_window_size": -5}, {"context_window_size": True}, "bad"):
             with self.subTest(context_window=bad_cw):
+                self.state.unlink(missing_ok=True)
                 self.run_sensor({"agent_state": "idle", "context_window": bad_cw})
                 self.assertEqual(self.stored()["context_window"], 0)
 
