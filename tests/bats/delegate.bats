@@ -144,3 +144,48 @@ EOF
   [ "$status" -eq 0 ]
   json_has "$output" 'd["closed"]==["w1:t2"] and d["left_open"]==[] and d["failed"]=={}'
 }
+
+@test "delegate: agy launch starts cleanly with sensor and run prompt keeps label without hourglass" {
+  printf '#!/bin/sh\nexit 0\n' > "$TMP/bin/agy"; chmod +x "$TMP/bin/agy"
+  cat > "$XDG_CONFIG_HOME/herdr-review/config.yaml" <<EOF
+profiles:
+  agy-dl: {kind: agy, args: [--mode, auto]}
+presets:
+  default: {reviewers: [agy-dl], orchestrator: agy-dl, fixer: agy-dl}
+settings: {runs_dir: $TMP/runs, checkin_sec: 1}
+EOF
+  chmod 600 "$XDG_CONFIG_HOME/herdr-review/config.yaml"
+  mkdir -p "$REPO/docs"
+  printf '# Plan\n\nTask 1.\n' > "$REPO/docs/plan.md"
+
+  run "$HR" delegate --json --profile agy-dl --mode subagent --plan docs/plan.md
+  [ "$status" -eq 0 ]
+  json_has "$output" 'd["phase"]=="delegated" and d["kind"]=="agy" and d["tab_label"]=="dl: feat"'
+  RUN="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["run_dir"])' "$output")"
+  AGENT="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["agent"])' "$output")"
+  TAB="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["tab"])' "$output")"
+  [ -f "$RUN/agy/$AGENT.state.json" ]
+
+  # Re-prompting the delegate succeeds via incremented fake sensor seq and keeps tab label without hourglass
+  run "$HR" run prompt "$AGENT" --run "$RUN"
+  [ "$status" -eq 0 ]
+  json_has "$output" 'd["state"]=="working" and "held" not in d'
+  grep -q "^tab rename $TAB dl: feat$" "$FAKE_HERDR_LOG"
+  ! grep -q '⏳' "$FAKE_HERDR_LOG"
+
+  # Real herdr-review sensor overwrites fake seq and blocks run prompt while confirmation is pending
+  cmd="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["statusLine"]["command"])' "$RUN/agy/$AGENT.settings.json")"
+  echo '{"agent_state": "tool_use", "tool_confirmation_pending": true, "context_window": {"context_window_size": 1000000}}' | sh -c "$cmd"
+  PROMPTS_BEFORE="$(grep -c "^agent prompt $AGENT " "$FAKE_HERDR_LOG")"
+  run "$HR" run prompt "$AGENT" --run "$RUN"
+  [ "$status" -eq 0 ]
+  json_has "$output" 'd["held"]=="agy waits for a confirmation" and d["state"]=="blocked"'
+  [ "$(grep -c "^agent prompt $AGENT " "$FAKE_HERDR_LOG")" -eq "$PROMPTS_BEFORE" ]
+  grep -q "^tab rename $TAB dl: feat ❓$" "$FAKE_HERDR_LOG"
+
+  # Closing the tab evicts the started agent so live status sees gone
+  "$HERDR_BIN" tab close "$TAB" >/dev/null
+  run "$HR" status --kind delegate --json
+  [ "$status" -eq 0 ]
+  json_has "$output" "d['agents']['$AGENT']['state']=='gone'"
+}
