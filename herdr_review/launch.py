@@ -135,6 +135,9 @@ def launch(
     which: Callable[[str], str | None] = shutil.which,
     run_id: str | None = None,
     now: Callable[[], float] = time.time,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+    agy_poll_sec: float | None = None,
 ) -> dict:
     warnings = list(cfg.warnings)
     kind_spec = spec_for("review")
@@ -387,6 +390,9 @@ def launch(
             log=log,
             on_tab_created=record_orchestrator,
             timeout_ms=ORCH_PROMPT_TIMEOUT_MS,
+            clock=clock,
+            sleep=sleep,
+            agy_poll_sec=agy_poll_sec,
         )
     except SessionError as e:
         raise LaunchError(str(e)) from e

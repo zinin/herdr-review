@@ -89,6 +89,9 @@ def launch_delegate(
     which: Callable[[str], str | None] = shutil.which,
     run_id: str | None = None,
     now: Callable[[], float] = time.time,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+    agy_poll_sec: float | None = None,
 ) -> dict:
     """Preflight, prepare handoff & interactive harness config, launch 1 delegated herdr tab, and return summary."""
     warnings = list(cfg.warnings)
@@ -368,6 +371,9 @@ def launch_delegate(
             log=log,
             on_tab_created=record_worker,
             timeout_ms=DELEGATE_PROMPT_TIMEOUT_MS,
+            clock=clock,
+            sleep=sleep,
+            agy_poll_sec=agy_poll_sec,
         )
     except SessionError as e:
         raise DelegateError(str(e)) from e

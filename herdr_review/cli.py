@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from typing import Callable, Mapping
 
-from . import RUNNER_PATH, __version__, exclusive, gitutil
+from . import RUNNER_PATH, __version__, agy, exclusive, gitutil
 from .config import SCOPES, ConfigError, load_config, public_json
 from .delegate import SKILL_FOR_MODE, DelegateError, DelegateOptions, DelegateWorkflow, launch_delegate
 from .design_review import DesignReviewError, DesignReviewOptions, DesignReviewWorkflow, prepare_design_review
@@ -452,6 +452,12 @@ def scope_lines(result: dict) -> list[str]:
     return [line, "  фиксы:        останутся незакоммиченными — закоммитите их сами"]
 
 
+def _agy_poll_sec_from(environ: Mapping[str, str]) -> float | None:
+    if "HERDR_REVIEW_POLL_SEC" not in environ:
+        return None
+    return min(poll_sec_from(environ, agy.READY_POLL_SEC), agy.READY_POLL_SEC)
+
+
 def cmd_launch(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
     cfg = load_config(environ=environ)
     reviewers = [x.strip() for x in args.reviewers.split(",") if x.strip()] if args.reviewers else None
@@ -460,7 +466,7 @@ def cmd_launch(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
         autodecide=args.autodecide, layout=args.layout, description=args.description, plan=args.plan, focus=args.focus,
         scope=args.scope, title=args.title,
     )
-    result = launch(opts, cfg, Herdr(), environ, Path.cwd(), RUNNER_PATH)
+    result = launch(opts, cfg, Herdr(), environ, Path.cwd(), RUNNER_PATH, agy_poll_sec=_agy_poll_sec_from(environ))
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
@@ -530,7 +536,9 @@ def cmd_delegate(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
         title=args.title,
         focus=args.focus,
     )
-    result = launch_delegate(opts, cfg, Herdr(), environ, Path.cwd(), RUNNER_PATH)
+    result = launch_delegate(
+        opts, cfg, Herdr(), environ, Path.cwd(), RUNNER_PATH, agy_poll_sec=_agy_poll_sec_from(environ),
+    )
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0

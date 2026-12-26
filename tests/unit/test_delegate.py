@@ -1,13 +1,16 @@
+import io
 import json
 import os
 import stat
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
 from herdr_review import agy, exclusive
+from herdr_review.cli import build_parser, cmd_delegate
 from herdr_review.config import LAUNCH_ENV_PREFIX, launch_environ, load_config, parse_config
 from herdr_review.delegate import (
     SKILL_FOR_MODE,
@@ -21,6 +24,7 @@ from herdr_review.kinds import OPENCODE_CONFIG_NAME, opencode_config
 from herdr_review.pool import RunnerError
 from herdr_review.session import project_slug
 from tests.unit.fakeherdr import FakeHerdr
+from tests.unit.test_agy import FakeClock
 
 RAW = {
     "profiles": {
@@ -288,9 +292,11 @@ class DelegateTest(unittest.TestCase):
 
         # 3) agy profile: delegate_rules merged into permissions.allow, agy-delegate.md rendered into handoff.md
         herdr_agy = FakeHerdr()
+        clock_agy = FakeClock()
         res_agy = launch_delegate(
             DelegateOptions(profile="agy-dl", mode="subagent", plan=str(self.plan)),
             self.cfg, herdr_agy, self.env, self.repo, self.runner, which=which_ok, run_id="dl0003",
+            clock=clock_agy, sleep=clock_agy.sleep,
         )
         agy_dir = Path(res_agy["run_dir"])
         agy_settings = json.loads(agy.settings_path(agy_dir, "dl0003-agy-dl").read_text(encoding="utf-8"))
@@ -1223,6 +1229,71 @@ class DelegateTest(unittest.TestCase):
         wf = self.make_workflow(Path(res["run_dir"]))
         wf.finish()
         self.assertEqual(self.herdr.tab_labels[res["tab"]], f"{res['tab_label']} ✓")
+
+    def test_launch_delegate_forwards_clock_sleep_and_agy_poll_sec_for_agy_worker(self):
+        herdr = FakeHerdr()
+        seen: dict = {}
+        orig_start = herdr.agent_start
+        orig_prompt = herdr.agent_prompt
+
+        def on_sleep(t: float) -> None:
+            if t == 0.1 and "dir" in seen:
+                (seen["dir"] / "dlpol1-agy-dl.state.json").write_text(
+                    json.dumps({"agent_state": "idle", "context_window": 1000000, "seq": 1}),
+                    encoding="utf-8",
+                )
+
+        clock = FakeClock(on_sleep=on_sleep)
+
+        def start_hook(name, kind, pane, args, timeout_ms=300000):
+            seen["dir"] = Path(args[args.index("--settings") + 1]).parent
+            return orig_start(name, kind, pane, args, timeout_ms)
+
+        def prompt_hook(name, text, until=None, timeout_ms=None):
+            (seen["dir"] / f"{name}.state.json").write_text(
+                json.dumps({"agent_state": "working", "context_window": 1000000, "seq": 2}),
+                encoding="utf-8",
+            )
+            return orig_prompt(name, text, until=until, timeout_ms=timeout_ms)
+
+        herdr.agent_start = start_hook
+        herdr.agent_prompt = prompt_hook
+
+        res = launch_delegate(
+            DelegateOptions(profile="agy-dl", mode="subagent", plan=str(self.plan)),
+            self.cfg, herdr, self.env, self.repo, self.runner, which=which_ok, run_id="dlpol1",
+            clock=clock, sleep=clock.sleep, agy_poll_sec=0.05,
+        )
+        self.assertEqual(res["agent"], "dlpol1-agy-dl")
+        self.assertEqual(res["phase"], "delegated")
+        self.assertEqual(clock.sleeps, [0.05, 0.05])
+        self.assertEqual(clock.t, 0.1)
+        self.assertEqual(len(herdr.calls_named("agent_prompt")), 1)
+
+    def test_cmd_delegate_wires_herdr_review_poll_sec_to_agy_poll_sec(self):
+        fake_res = {
+            "run_id": "dlpoll", "run_dir": "/r/dlpoll", "handoff_prompt": "/r/dlpoll/handoff.md",
+            "workdir": "/w", "is_git": True, "branch": "feat", "head": "abc", "agent": "dlpoll-agy-dl",
+            "profile": "agy-dl", "kind": "agy", "mode": "subagent",
+            "skill": "superpowers:subagent-driven-development", "phase": "delegated",
+            "tab": "w1:t2", "pane": "w1:p2", "tab_title": "demo", "tab_label": "dl: demo",
+            "docs": {}, "warnings": [], "hints": {"focus": "f", "status": "s", "close": "c"},
+        }
+        args = build_parser().parse_args([
+            "delegate", "--profile", "agy-dl", "--mode", "subagent", "--plan", str(self.plan), "--json",
+        ])
+        for env_extra, expected in (
+            ({}, None),
+            ({"HERDR_REVIEW_POLL_SEC": "0.01"}, 0.01),
+            ({"HERDR_REVIEW_POLL_SEC": "5.0"}, agy.READY_POLL_SEC),
+        ):
+            with self.subTest(env=env_extra):
+                with mock.patch("herdr_review.cli.load_config", return_value=self.cfg), \
+                        mock.patch("herdr_review.cli.launch_delegate", return_value=fake_res) as mock_dl, \
+                        redirect_stdout(io.StringIO()):
+                    rc = cmd_delegate(args, {**self.env, **env_extra})
+                self.assertEqual(rc, 0)
+                self.assertEqual(mock_dl.call_args.kwargs["agy_poll_sec"], expected)
 
 
 if __name__ == "__main__":

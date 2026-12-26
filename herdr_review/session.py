@@ -880,6 +880,69 @@ def _refuse_into_dialog(spec: dict, role_label: str, tab_id: str, run_dir: Path,
     raise SessionError(f"{role_label} '{spec['profile']}': {what}\nRun directory: {run_dir}")
 
 
+def _agy_agent_alive(herdr: Herdr, name: str) -> bool:
+    """Whether herdr still tracks <name>: only an explicit agent_not_found counts as exited."""
+    res = herdr.agent_get(name)
+    return not (not res.ok and res.error_code == "agent_not_found")
+
+
+def _prompt_once_single_tab(
+    *,
+    herdr: Herdr,
+    run_dir: Path,
+    spec: dict,
+    tab_id: str,
+    prompt_text: str,
+    role_label: str,
+    log: Callable[[str], None],
+    timeout_ms: int,
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
+    agy_poll_sec: float | None,
+) -> tuple[HerdrResult, dict | None]:
+    before_state = agy.read_state(run_dir, spec["name"]) if spec["kind"] == "agy" else None
+    r = herdr.agent_prompt(spec["name"], prompt_text, until="working", timeout_ms=timeout_ms)
+    if spec["kind"] == "agy" and (r.ok or r.error_code in ("agent_prompt_stalled", "timeout")):
+        if before_state is not None or agy.read_state(run_dir, spec["name"]) is not None:
+            check = agy.confirm_prompt(
+                run_dir,
+                spec["name"],
+                herdr_ok=r.ok,
+                before_state=before_state,
+                timeout_sec=0.0 if r.error_code == "timeout" else None,
+                poll_sec=agy.PROMPT_POLL_SEC if agy_poll_sec is None else agy_poll_sec,
+                clock=clock,
+                sleep=sleep,
+            )
+            if r.ok:
+                if check.outcome == "fallback":
+                    log(
+                        f"{spec['name']}: agy state file disappeared during prompt confirmation; "
+                        f"going by herdr's status alone"
+                    )
+                elif check.outcome == "confirm":
+                    log(f"{spec['name']}: {role_label} prompt accepted; agy waits for a confirmation in tab {tab_id}")
+                elif check.outcome == "error":
+                    log(f"{spec['name']}: agy entered error state after prompt")
+                    r = HerdrResult(False, 1, error_code="agy_error", message="agy entered error state after prompt")
+                elif check.outcome == "stalled":
+                    log(f"{spec['name']}: herdr reported working, but agy sensor stayed idle")
+                    r = HerdrResult(
+                        False,
+                        1,
+                        error_code="agent_prompt_stalled",
+                        message="herdr reported working, but agy sensor stayed idle",
+                    )
+            else:
+                if check.outcome == "working":
+                    log(f"{spec['name']}: herdr reported {r.error_code}, but agy sensor reports new work; not retrying")
+                    r = HerdrResult(True, 0)
+                elif check.outcome == "error":
+                    log(f"{spec['name']}: agy entered error state after prompt")
+                    r = HerdrResult(False, 1, error_code="agy_error", message="agy entered error state after prompt")
+    return r, before_state
+
+
 def start_single_tab_agent(
     *,
     herdr: Herdr,
@@ -895,6 +958,9 @@ def start_single_tab_agent(
     log: Callable[[str], None],
     on_tab_created: Callable[[str, str, str | None], None] | None = None,
     timeout_ms: int = 60000,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+    agy_poll_sec: float | None = None,
 ) -> tuple[str, str]:
     """Create one tab, start its agent with startup-dialog/Codex-update/agy guards, and send the initial prompt.
 
@@ -919,6 +985,27 @@ def start_single_tab_agent(
         refusal = None
         outcome = None
         if r.ok:
+            if spec["kind"] == "agy":
+                ready = agy.wait_for_state(
+                    run_dir,
+                    spec["name"],
+                    check_alive=lambda: _agy_agent_alive(herdr, spec["name"]),
+                    poll_sec=agy.READY_POLL_SEC if agy_poll_sec is None else agy_poll_sec,
+                    clock=clock,
+                    sleep=sleep,
+                )
+                if ready.status == "exited":
+                    screen = herdr.mask(herdr.pane_read(pane_id) or "")
+                    raise SessionError(
+                        f"{role_label} '{profile}' failed to start: agent exited before its interface was ready\n"
+                        f"Tab {tab_id} is left open for inspection. Last screen:\n{screen[-2000:]}\n"
+                        f"Run directory: {run_dir}"
+                    )
+                if ready.status == "timeout":
+                    log(
+                        f"{spec['name']}: no agy state file within {int(agy.READY_TIMEOUT_SEC)}s; "
+                        f"going by herdr's status alone"
+                    )
             # herdr 0.9.0 takes Claude Code's MCP dialog with several servers for an idle agent:
             # look before the prompt is typed into it. A screen herdr could not read stops the launch too.
             outcome = mcp_check(herdr, spec["name"], kind=spec["kind"])
@@ -945,7 +1032,7 @@ def start_single_tab_agent(
                 f"Run directory: {run_dir}"
             )
         if not r.ok:
-            screen = herdr.pane_read(pane_id) or ""
+            screen = herdr.mask(herdr.pane_read(pane_id) or "")
             raise SessionError(
                 f"{role_label} '{profile}' failed to start: {r.error_code}: {r.message}\n"
                 f"Tab {tab_id} is left open for inspection. Last screen:\n{screen[-2000:]}\n"
@@ -954,7 +1041,19 @@ def start_single_tab_agent(
 
         before_screen = outcome.screen if outcome is not None else None
         _refuse_into_dialog(spec, role_label, tab_id, run_dir)
-        r = herdr.agent_prompt(spec["name"], prompt_text, until="working", timeout_ms=timeout_ms)
+        r, before_state = _prompt_once_single_tab(
+            herdr=herdr,
+            run_dir=run_dir,
+            spec=spec,
+            tab_id=tab_id,
+            prompt_text=prompt_text,
+            role_label=role_label,
+            log=log,
+            timeout_ms=timeout_ms,
+            clock=clock,
+            sleep=sleep,
+            agy_poll_sec=agy_poll_sec,
+        )
         if not r.ok and r.error_code in ("agent_prompt_stalled", "timeout"):
             log(f"{role_label} prompt stalled; checking screen before retry")
             _refuse_into_dialog(spec, role_label, tab_id, run_dir, retry=True)
@@ -986,17 +1085,47 @@ def start_single_tab_agent(
                     f"Tab {tab_id} is left open for inspection.\n"
                     f"Run directory: {run_dir}"
                 )
-            if (before_screen is not None and again.screen is not None
-                    and screen_changed_materially(before_screen, again.screen)):
-                raise SessionError(
-                    f"{role_label} '{profile}': the first prompt stalled and the screen changed unexpectedly "
-                    f"(the agent may already be working on the prompt, or an unknown dialog or menu may be open); "
-                    f"no second prompt was sent.\n"
-                    f"Tab {tab_id} is left open for inspection — check it before relaunching.\n"
-                    f"Run directory: {run_dir}"
+            retry_needed = True
+            if spec["kind"] == "agy":
+                state = agy.read_state(run_dir, spec["name"])
+                st = agy.prompt_status(state, before_state=before_state)
+                prior_error = isinstance(before_state, dict) and before_state.get("agent_state") == "error"
+                if st == "working":
+                    log(f"{spec['name']}: agy sensor reports new work before retry; not sending a second prompt")
+                    r = HerdrResult(True, 0)
+                    retry_needed = False
+                elif st == "confirm":
+                    _refuse_into_dialog(spec, role_label, tab_id, run_dir, retry=True)
+                elif st == "error" and not prior_error:
+                    log(f"{spec['name']}: agy entered error state before retry; not sending a second prompt")
+                    r = HerdrResult(False, 1, error_code="agy_error", message="agy entered error state after prompt")
+                    retry_needed = False
+            if retry_needed:
+                if (before_screen is not None and again.screen is not None
+                        and screen_changed_materially(before_screen, again.screen)):
+                    raise SessionError(
+                        f"{role_label} '{profile}': the first prompt stalled and the screen changed unexpectedly "
+                        f"(the agent may already be working on the prompt, or an unknown dialog or menu may be open); "
+                        f"no second prompt was sent.\n"
+                        f"Tab {tab_id} is left open for inspection — check it before relaunching.\n"
+                        f"Run directory: {run_dir}"
+                    )
+                log(f"{role_label} prompt stalled, retrying once")
+                r, _ = _prompt_once_single_tab(
+                    herdr=herdr,
+                    run_dir=run_dir,
+                    spec=spec,
+                    tab_id=tab_id,
+                    prompt_text=prompt_text,
+                    role_label=role_label,
+                    log=log,
+                    timeout_ms=timeout_ms,
+                    clock=clock,
+                    sleep=sleep,
+                    agy_poll_sec=agy_poll_sec,
                 )
-            log(f"{role_label} prompt stalled, retrying once")
-            r = herdr.agent_prompt(spec["name"], prompt_text, until="working", timeout_ms=timeout_ms)
+                if not r.ok and spec["kind"] == "agy":
+                    _refuse_into_dialog(spec, role_label, tab_id, run_dir, retry=True)
         if not r.ok and spec["kind"] == "agy":
             # agy may be at work on the prompt, or wait on a dialog herdr does not see, which a prompt sent by command
             # could approve: the message prints no such command.
