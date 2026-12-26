@@ -475,10 +475,22 @@ class AgyWaitTest(RunnerBase):
         super().setUp()
         self.clock = FakeClock()
         self.run_dir = make_run(self.root, self.repo, reviewers=("claude-opus", "agy"), fixer="claude-opus")
+        self.n = "hrtest-agy"
         self.r = Runner(self.run_dir, herdr=self.herdr, poll_sec=5, clock=self.clock, sleep=self.clock.sleep,
                         wall_clock=lambda: 1000.0 + self.clock.t)
-        self.r.start_reviewers()
-        self.n = "hrtest-agy"
+        write_agy_state(self.run_dir, self.n, agent_state="idle", context_window=1000000, seq=1)
+        orig_prompt = self.herdr.agent_prompt
+
+        def prompt_working(name, text, until=None, timeout_ms=None):
+            if name == self.n:
+                write_agy_state(self.run_dir, self.n, agent_state="working", context_window=1000000, seq=2)
+            return orig_prompt(name, text, until=until, timeout_ms=timeout_ms)
+
+        self.herdr.agent_prompt = prompt_working
+        try:
+            self.r.start_reviewers()
+        finally:
+            self.herdr.agent_prompt = orig_prompt
 
     def agent(self, out) -> dict:
         return out["agents"][self.n]
@@ -540,6 +552,7 @@ class AgyWaitTest(RunnerBase):
                          ("state_change", "done", None))
 
     def test_without_a_state_file_herdr_judges_and_the_log_says_so_once(self):
+        agy.state_path(self.run_dir, self.n).unlink(missing_ok=True)
         self.herdr.agent_status[self.n] = ["done"]
         self.assertEqual(self.agent(self.r.wait(agent=self.n))["state"], "done")
         self.r.wait(agent=self.n)

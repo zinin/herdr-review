@@ -23,6 +23,7 @@ from .dialogs import (
     grok_background,
     mcp_check,
     resolve_startup_dialog,
+    screen_changed_materially,
 )
 from .herdr import Herdr, HerdrResult, response_id
 from .kinds import startup_env
@@ -689,7 +690,21 @@ class AgentPool:
                 # Nobody runs `run fail` on a gone agent: a command its CLI left would hold the queue up to its --timeout.
                 self._stop_queue_holder(agent=name)
 
-    def _start_agent(self, name: str, spec: dict, pane: str) -> bool:
+    def _agy_poll_sec(self, default: float = agy.READY_POLL_SEC) -> float:
+        return min(self.poll_sec, default) if self.poll_sec > 0 else default
+
+    def _agy_agent_alive(self, name: str) -> bool:
+        res = self.herdr.agent_get(name)
+        return not (not res.ok and res.error_code == "agent_not_found")
+
+    def _start_agent(
+        self,
+        name: str,
+        spec: dict,
+        pane: str,
+        *,
+        agy_ready_timeout_sec: float = agy.READY_TIMEOUT_SEC,
+    ) -> bool:
         a = self.status.agent(name)
         generation = self._codex_generation(name)
         codex_reviewer = spec["kind"] == "codex" and a.get("role") == "reviewer"
@@ -704,6 +719,36 @@ class AgentPool:
         if not self._start_current(name, generation):
             return False
         if r.ok:
+            if spec["kind"] == "agy":
+                ready = agy.wait_for_state(
+                    self.run_dir,
+                    name,
+                    check_alive=lambda: self._agy_agent_alive(name),
+                    timeout_sec=agy_ready_timeout_sec,
+                    poll_sec=self._agy_poll_sec(agy.READY_POLL_SEC),
+                    clock=self.clock,
+                    sleep=self.sleep,
+                )
+                self._reload()
+                a = self.status.agent(name)
+                if a["state"] in TERMINAL_STATES:
+                    return False
+                if ready.status == "exited":
+                    return self._set_state(
+                        name,
+                        "failed",
+                        reason="agent exited before its interface was ready",
+                        last_screen=self._pane_screen(pane),
+                        generation=generation,
+                    )
+                if ready.status == "timeout":
+                    self.log(
+                        f"{name}: no agy state file within {int(agy_ready_timeout_sec)}s; "
+                        f"going by herdr's status alone"
+                    )
+                    a["agy_state_missing"] = True
+                    self.status.mark_agent(name, generation=generation)
+                    self.status.save()
             # herdr 0.9.0 takes Claude Code's MCP dialog with several servers for an idle agent: look
             # before a prompt is typed into it. An agent whose screen herdr could not read is blocked-start,
             # for the orchestrator to look at.
@@ -754,6 +799,94 @@ class AgentPool:
             return self._set_state(name, "idle", generation=generation)
         return self._set_state(name, "blocked-start", reason=blocked, generation=generation)
 
+    def _send_agent_prompt(
+        self,
+        name: str,
+        text: str,
+        *,
+        timeout_ms: int = PROMPT_TIMEOUT_MS,
+        allow_agy_retry: bool = True,
+    ) -> HerdrResult:
+        if self.status.agent(name).get("kind") != "agy":
+            return self.herdr.agent_prompt(name, text, until="working", timeout_ms=timeout_ms)
+        before_state = self._agy_state(name)
+        can_retry = allow_agy_retry and before_state is not None and agy.prompt_status(before_state) == "idle"
+        before_screen = (
+            self.herdr.agent_read(name, source="visible", lines=SCREEN_LINES)
+            if can_retry
+            else None
+        )
+        r = self.herdr.agent_prompt(name, text, until="working", timeout_ms=timeout_ms)
+        if (r.ok or r.error_code in ("agent_prompt_stalled", "timeout")) and (
+            before_state is not None or self._agy_state(name) is not None
+        ):
+            check = agy.confirm_prompt(
+                self.run_dir,
+                name,
+                herdr_ok=r.ok,
+                before_state=before_state,
+                timeout_sec=0.0 if r.error_code == "timeout" else None,
+                poll_sec=self._agy_poll_sec(agy.PROMPT_POLL_SEC),
+                clock=self.clock,
+                sleep=self.sleep,
+            )
+            if check.outcome == "working":
+                if not r.ok:
+                    self.log(f"{name}: herdr reported {r.error_code}, but agy sensor reports new work; not retrying")
+                r = HerdrResult(True, 0)
+            elif check.outcome == "fallback":
+                self.log(
+                    f"{name}: agy state file disappeared during prompt confirmation; going by herdr's status alone"
+                )
+                r = HerdrResult(True, 0)
+            elif check.outcome == "confirm":
+                self.log(f"{name}: {AGY_CONFIRM_REASON} after prompt")
+                r = HerdrResult(False, 1, error_code="agy_confirm", message=AGY_CONFIRM_REASON)
+            elif check.outcome == "error":
+                self.log(f"{name}: agy entered error state after prompt")
+                r = HerdrResult(False, 1, error_code="agy_error", message="agy entered error state after prompt")
+            else:
+                if r.ok:
+                    self.log(f"{name}: herdr reported working, but agy sensor stayed idle")
+                    r = HerdrResult(
+                        False,
+                        1,
+                        error_code="agent_prompt_stalled",
+                        message="herdr reported working, but agy sensor stayed idle",
+                    )
+                else:
+                    r = HerdrResult(False, 1, error_code="agent_prompt_stalled", message=r.message)
+        if can_retry and r.error_code == "agent_prompt_stalled":
+            def recheck_before_retry() -> HerdrResult | None:
+                st = agy.prompt_status(self._agy_state(name), before_state=before_state)
+                if st == "working":
+                    self.log(f"{name}: agy sensor reports new work before retry; not sending a second prompt")
+                    return HerdrResult(True, 0)
+                if st == "confirm":
+                    self.log(f"{name}: {AGY_CONFIRM_REASON} before retry; not sending a second prompt")
+                    return HerdrResult(False, 1, error_code="agy_confirm", message=AGY_CONFIRM_REASON)
+                if st == "error":
+                    self.log(f"{name}: agy entered error state before retry; not sending a second prompt")
+                    return HerdrResult(False, 1, error_code="agy_error", message="agy entered error state after prompt")
+                return None
+
+            resolved = recheck_before_retry()
+            if resolved is not None:
+                return resolved
+            again = mcp_check(self.herdr, name, kind="agy")
+            if not again.refusal:
+                resolved = recheck_before_retry()
+                if resolved is not None:
+                    return resolved
+                if again.resolved and (
+                    before_screen is None
+                    or again.screen is None
+                    or not screen_changed_materially(before_screen, again.screen)
+                ):
+                    self.log(f"{name}: agy prompt stalled while sensor stayed idle; retrying once")
+                    return self._send_agent_prompt(name, text, timeout_ms=timeout_ms, allow_agy_retry=False)
+        return r
+
     def _apply_prompt_result(self, name: str, r: HerdrResult, *, generation: int | None = None, revive_terminal: bool = False) -> None:
         generation = self._codex_generation(name) if generation is None else generation
         if not self._generation_current(name, generation):
@@ -771,8 +904,8 @@ class AgentPool:
             return
         if r.ok:
             a["prompted"] = True
-            if a["state"] in TERMINAL_STATES and a.get("codex_startup_closed"):
-                a.update(reason=None, last_screen=None)
+            a["reason"] = None
+            a["last_screen"] = None
             if a.get("codex_startup_pending") and not a.get("codex_update_seen") and not a.get("codex_update_pending"):
                 self._close_codex_startup(name, generation=generation)
             self._set_state(name, "working", generation=generation)
@@ -781,6 +914,13 @@ class AgentPool:
         if code in ("agent_prompt_stalled", "timeout"):
             a["prompted"] = True
             self._set_state(name, "prompt_stalled", reason=r.message, generation=generation)
+        elif code == "agy_confirm":
+            a["prompted"] = True
+            self._set_state(name, "blocked", reason=AGY_CONFIRM_REASON, generation=generation)
+        elif code == "agy_error":
+            a["prompted"] = True
+            if self._set_state(name, "failed", reason=r.message, last_screen=self._last_screen(name), generation=generation):
+                self._stop_queue_holder(agent=name)
         elif code == "agent_blocked":
             self._set_state(name, "blocked", reason=r.message, generation=generation)
         elif code == "agent_not_found":
@@ -824,7 +964,7 @@ class AgentPool:
             if a.get("codex_update_pending"):
                 return
             text = self._terminal_text(self.run_dir / "prompts" / f"{a['profile']}.md")
-            self._apply_prompt_result(name, self.herdr.agent_prompt(name, text, until="working", timeout_ms=PROMPT_TIMEOUT_MS), generation=generation)
+            self._apply_prompt_result(name, self._send_agent_prompt(name, text, timeout_ms=PROMPT_TIMEOUT_MS), generation=generation)
 
     # ----- pool start
     def start_reviewers_pool(self, *, record_tree_hash: bool = True, abort_on_place_error: bool = False) -> dict:
@@ -873,8 +1013,12 @@ class AgentPool:
                 self.status.set_phase("aborted", allowed_phases=self.spec.phases)
                 raise RunnerError(msg) from e
             raise
+        agy_timed_out = False
         for s in specs:
-            started = self._start_agent(s["name"], s, placement[s["name"]][1])
+            timeout = agy.READY_SUBSEQUENT_TIMEOUT_SEC if (s["kind"] == "agy" and agy_timed_out) else agy.READY_TIMEOUT_SEC
+            started = self._start_agent(s["name"], s, placement[s["name"]][1], agy_ready_timeout_sec=timeout)
+            if s["kind"] == "agy" and self.status.agent(s["name"]).get("agy_state_missing"):
+                agy_timed_out = True
             if started and self.status.agent(s["name"])["state"] == "idle":
                 self._send_review_prompt(s["name"])
         try:
@@ -1269,8 +1413,12 @@ class AgentPool:
         if exited:
             self._agent_exited(name, generation=generation)
         else:
-            self._apply_prompt_result(name, self.herdr.agent_prompt(name, text, until="working", timeout_ms=PROMPT_TIMEOUT_MS),
-                                      generation=generation, revive_terminal=state in TERMINAL_STATES)
+            self._apply_prompt_result(
+                name,
+                self._send_agent_prompt(name, text, timeout_ms=PROMPT_TIMEOUT_MS),
+                generation=generation,
+                revive_terminal=state in TERMINAL_STATES,
+            )
         return {"name": name, **self._summary(name)}
 
     def fail(self, name: str, reason: str) -> dict:
@@ -1420,7 +1568,10 @@ class AgentPool:
                     continue
                 if not a.get("prompted"):
                     self._send_review_prompt(n, generation=generation)
-                    pending.append(n)
+                    if self.status.agent(n)["state"] in TERMINAL_STATES:
+                        failed[n] = self.status.agent(n).get("reason") or self.status.agent(n)["state"]
+                    else:
+                        pending.append(n)
                     continue
                 # collect's own quota: `prompt --retry` spends `retries`, not this one.
                 if int(a.get("collect_retries", 0)) == 0:
@@ -1439,7 +1590,7 @@ class AgentPool:
                         a["collect_retries"] = 1
                         self.status.mark_agent(n, generation=generation)
                         prompt = str(self.run_dir / "prompts" / f"{a['profile']}.md")
-                        r = self.herdr.agent_prompt(n, retry_text(a["result_file"], why, prompt), until="working", timeout_ms=PROMPT_TIMEOUT_MS)
+                        r = self._send_agent_prompt(n, retry_text(a["result_file"], why, prompt), timeout_ms=PROMPT_TIMEOUT_MS)
                         self._apply_prompt_result(n, r, generation=generation)
                     if self.status.agent(n)["state"] in TERMINAL_STATES:
                         failed[n] = self.status.agent(n).get("reason") or self.status.agent(n)["state"]

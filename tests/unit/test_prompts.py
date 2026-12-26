@@ -206,6 +206,23 @@ class PromptTemplatesTest(unittest.TestCase):
         self.assertIn("«авто»", text)                 # the answer that flips the mode
         self.assertIn("initial autodecide", text)     # the run facts no longer claim to be current
 
+    def test_orchestrator_guides_reading_fixer_screen_on_prompt_stalled(self):
+        text = render_orchestrator(RUNNER="/opt/hr/bin/herdr-review", RUN_DIR="/run", FIXER_NAME="hr-fixer")
+        phase4 = text[text.index("## Phase 4"):text.index("## Phase 5")]
+        phase5 = text[text.index("## Phase 5"):text.index("## Phase 6")]
+        for name, section in (("Phase 4", phase4), ("Phase 5", phase5)):
+            with self.subTest(section=name):
+                self.assertIn('state: "prompt_stalled"', section)
+                self.assertIn("herdr agent read hr-fixer --source visible --lines 80", section)
+                self.assertLess(
+                    section.index("run prompt hr-fixer --file"),
+                    section.index("herdr agent read hr-fixer --source visible --lines 80"),
+                )
+                self.assertLess(
+                    section.index("herdr agent read hr-fixer --source visible --lines 80"),
+                    section.index("run wait --agent hr-fixer"),
+                )
+
     def test_orchestrator_persists_phase_5_decisions_to_decisions_md(self):
         text = render_orchestrator(RUN_DIR="/run")
         phase4 = text[text.index("## Phase 4"):text.index("## Phase 5")]

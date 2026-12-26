@@ -447,8 +447,11 @@ class DelegateWorkflow(AgentPool):
 
     def _label(self, name: str, state: str) -> str:
         a = self.status.agent(name)
-        if a.get("role") == "delegate" and state == "done":
-            return f"{self._base_label(name)} ✓"
+        if a.get("role") == "delegate":
+            if state in ("starting", "working", "prompt_stalled"):
+                return self._base_label(name)
+            if state == "done":
+                return f"{self._base_label(name)} ✓"
         return super()._label(name, state)
 
     def _relabel_worker(self, suffix: str, name: str | None = None) -> None:
@@ -578,6 +581,17 @@ class DelegateWorkflow(AgentPool):
             raise RunnerError("use run fail, not run phase failed")
         out = super().phase(name)
         self._relabel_worker("")
+        return out
+
+    def prompt(self, name: str, file: str | None = None, retry: bool = False) -> dict:
+        out = super().prompt(name, file=file, retry=retry)
+        if not out.get("held") and out.get("state") == "working" and self.status.data.get("phase") == "aborted":
+            self.status.transition_phase(
+                ("aborted",),
+                "delegated",
+                allowed_phases=self.spec.phases,
+                fields={"abort_reason": None},
+            )
         return out
 
     def start_reviewers(self) -> dict:

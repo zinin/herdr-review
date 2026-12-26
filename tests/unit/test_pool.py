@@ -661,6 +661,77 @@ class AgentPoolTest(unittest.TestCase):
         self.assertEqual(self.herdr.calls_named("tab_rename"), [])
         self.assertTrue(json.loads((rv_dir / "status.json").read_text(encoding="utf-8"))["waiting_for_user"])
 
+    def test_send_agent_prompt_rechecks_sensor_before_screen_changed_materially(self):
+        rv_dir = make_pool_run(self.root / "agy_recheck", self.repo, run_kind="review", reviewers=("agy",))
+        self.herdr.tab_labels["w1:t1"] = "rv-hrtest: orch"
+        tui = "Antigravity CLI 1.6.0\nuser@example.com · Pro\n/repo\n>\n"
+        streaming = (
+            "Antigravity CLI 1.6.0\n"
+            "• Reading prompt\n"
+            "• Scanning repository\n"
+            "• Inspecting diff\n"
+            "• Checking tests\n"
+            "• Drafting findings\n"
+        )
+        write_agy_state(rv_dir, "hrtest-agy", agent_state="idle", context_window=1000000, seq=1)
+        self.herdr.screens["hrtest-agy"] = tui
+        self.herdr.prompt_errors["hrtest-agy"] = ("agent_prompt_stalled", "no activity")
+        orig_read = self.herdr.agent_read
+        reads = {"n": 0}
+
+        def read_hook(agent, source="visible", lines=60):
+            reads["n"] += 1
+            # 1st read: mcp_check in _start_agent; 2nd read: before_screen; 3rd read: pre-retry mcp_check
+            if reads["n"] == 3:
+                write_agy_state(rv_dir, "hrtest-agy", agent_state="working", context_window=1000000, seq=2)
+                self.herdr.screens["hrtest-agy"] = streaming
+            return orig_read(agent, source=source, lines=lines)
+
+        self.herdr.agent_read = read_hook
+        clock = FakeClock()
+        pool = self.make_pool(rv_dir, clock=clock, sleep=clock.sleep)
+        out = pool.start_reviewers_pool(record_tree_hash=False)
+        self.assertEqual(out["agents"]["hrtest-agy"]["state"], "working")
+        self.assertEqual(len(self.herdr.calls_named("agent_prompt")), 1)
+
+    def test_send_agent_prompt_handles_none_before_screen_safely_on_retry(self):
+        rv_dir = make_pool_run(self.root / "agy_none_screen", self.repo, run_kind="review", reviewers=("agy",))
+        self.herdr.tab_labels["w1:t1"] = "rv-hrtest: orch"
+        tui = "Antigravity CLI 1.6.0\nuser@example.com · Pro\n/repo\n>\n"
+        write_agy_state(rv_dir, "hrtest-agy", agent_state="idle", context_window=1000000, seq=1)
+        # 1st read: mcp_check in _start_agent (tui); 2nd read: before_screen (None); 3rd read: pre-retry mcp_check (tui)
+        self.herdr.reads["hrtest-agy"] = [tui, None, tui]
+        orig_prompt = self.herdr.agent_prompt
+        attempts = {"n": 0}
+
+        def prompt_retry_works(agent, text, until=None, timeout_ms=None):
+            attempts["n"] += 1
+            if attempts["n"] == 2:
+                write_agy_state(rv_dir, "hrtest-agy", agent_state="working", context_window=1000000, seq=2)
+            return orig_prompt(agent, text, until=until, timeout_ms=timeout_ms)
+
+        self.herdr.agent_prompt = prompt_retry_works
+        clock = FakeClock()
+        pool = self.make_pool(rv_dir, clock=clock, sleep=clock.sleep)
+        out = pool.start_reviewers_pool(record_tree_hash=False)
+        self.assertEqual(out["agents"]["hrtest-agy"]["state"], "working")
+        self.assertEqual(len(self.herdr.calls_named("agent_prompt")), 2)
+
+    def test_send_agent_prompt_skips_retry_when_screen_changes_materially_while_idle(self):
+        rv_dir = make_pool_run(self.root / "agy_changed_screen", self.repo, run_kind="review", reviewers=("agy",))
+        self.herdr.tab_labels["w1:t1"] = "rv-hrtest: orch"
+        before = "Step 1\n> Option A\nOption B\n"
+        after = "Enter token:\ntoken...\n"
+        write_agy_state(rv_dir, "hrtest-agy", agent_state="idle", context_window=1000000, seq=1)
+        # 1st: _start_agent mcp_check; 2nd: before_screen; 3rd: pre-retry mcp_check
+        self.herdr.reads["hrtest-agy"] = [before, before, after]
+        clock = FakeClock()
+        pool = self.make_pool(rv_dir, clock=clock, sleep=clock.sleep)
+        out = pool.start_reviewers_pool(record_tree_hash=False)
+        self.assertEqual(out["agents"]["hrtest-agy"]["state"], "prompt_stalled")
+        self.assertEqual(out["agents"]["hrtest-agy"]["reason"], "herdr reported working, but agy sensor stayed idle")
+        self.assertEqual(len(self.herdr.calls_named("agent_prompt")), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

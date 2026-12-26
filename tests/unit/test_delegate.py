@@ -1295,6 +1295,72 @@ class DelegateTest(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self.assertEqual(mock_dl.call_args.kwargs["agy_poll_sec"], expected)
 
+    def test_delegate_workflow_label_never_adds_hourglass_on_run_prompt(self):
+        res = launch_delegate(
+            DelegateOptions(profile="codex", mode="subagent", plan=str(self.plan)),
+            self.cfg, self.herdr, self.env, self.repo, self.runner, which=which_ok, run_id="dllb01",
+        )
+        run_dir = Path(res["run_dir"])
+        agent = res["agent"]
+        tab = res["tab"]
+        wf = self.make_workflow(run_dir)
+
+        self.assertEqual(wf._label(agent, "starting"), "dl: demo")
+        self.assertEqual(wf._label(agent, "working"), "dl: demo")
+        self.assertEqual(wf._label(agent, "prompt_stalled"), "dl: demo")
+        self.assertEqual(wf._label(agent, "done"), "dl: demo ✓")
+        self.assertEqual(wf._label(agent, "failed"), "dl: demo ✗")
+        self.assertEqual(wf._label(agent, "blocked"), "dl: demo ❓")
+
+        out_ok = wf.prompt(agent)
+        self.assertEqual(out_ok["state"], "working")
+        self.assertEqual(self.herdr.tab_labels[tab], "dl: demo")
+        self.assertNotIn("⏳", self.herdr.tab_labels[tab])
+
+        self.herdr.prompt_errors[agent] = ("agent_prompt_stalled", "no activity")
+        out_stalled = wf.prompt(agent)
+        self.assertEqual(out_stalled["state"], "prompt_stalled")
+        self.assertEqual(self.herdr.tab_labels[tab], "dl: demo")
+        self.assertNotIn("⏳", self.herdr.tab_labels[tab])
+
+    def test_delegate_workflow_prompt_revives_aborted_run_to_delegated(self):
+        herdr = FakeHerdr()
+        orig_prompt = herdr.agent_prompt
+
+        def always_stall(name, text, until=None, timeout_ms=None):
+            herdr.calls.append(("agent_prompt", name, text, until, timeout_ms))
+            return HerdrResult(False, 1, error_code="agent_prompt_stalled", message="stalled")
+
+        herdr.agent_prompt = always_stall
+        with self.assertRaises(DelegateError):
+            launch_delegate(
+                DelegateOptions(profile="codex", mode="subagent", plan=str(self.plan)),
+                self.cfg, herdr, self.env, self.repo, self.runner, which=which_ok, run_id="dlrv01",
+            )
+        herdr.agent_prompt = orig_prompt
+        project_dir = self.runs_dir / project_slug(self.repo)
+        run_dir = [d for d in project_dir.iterdir() if not d.is_symlink() and d.name.endswith("-dlrv01")][0]
+        before = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(before["phase"], "aborted")
+        self.assertIsNotNone(before["abort_reason"])
+
+        wf = DelegateWorkflow(run_dir, herdr=herdr, poll_sec=0, clock=FakeClock(), sleep=lambda s: None)
+        # If prompt stalls again, phase remains aborted.
+        herdr.prompt_errors["dlrv01-codex"] = ("agent_prompt_stalled", "still stalled")
+        stalled = wf.prompt("dlrv01-codex")
+        self.assertEqual(stalled["state"], "prompt_stalled")
+        mid = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(mid["phase"], "aborted")
+        self.assertIsNotNone(mid["abort_reason"])
+
+        # Once prompt succeeds into working, phase transitions aborted -> delegated with abort_reason=None.
+        out = wf.prompt("dlrv01-codex")
+        self.assertEqual(out["state"], "working")
+        after = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(after["phase"], "delegated")
+        self.assertIsNone(after["abort_reason"])
+        self.assertEqual(herdr.tab_labels["w1:t2"], "dl: demo")
+
 
 if __name__ == "__main__":
     unittest.main()

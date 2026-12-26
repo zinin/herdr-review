@@ -9,6 +9,7 @@ from herdr_review import PACKAGE_ROOT, gitutil
 from herdr_review.herdr import HerdrResult
 from herdr_review.runner import DRIFT_NOTHING_NEW_OR_GONE, Runner, retry_text
 from tests.unit.fakeherdr import FakeHerdr
+from tests.unit.test_agy import FakeClock
 from tests.unit.test_runner_start import RunnerBase, git, make_run, write_agy_state
 from tests.unit.test_runner_wait import LiveWrappers, register_wrapper
 
@@ -644,9 +645,21 @@ class AgyPromptTest(RunnerBase):
     def setUp(self):
         super().setUp()
         self.run_dir = make_run(self.root, self.repo, reviewers=("agy",), fixer="agy")
-        self.r = self.runner(self.run_dir)
-        self.r.start_reviewers()
         self.n = "hrtest-agy"
+        self.r = self.runner(self.run_dir)
+        write_agy_state(self.run_dir, self.n, agent_state="idle", context_window=1000000, seq=1)
+        orig_prompt = self.herdr.agent_prompt
+
+        def prompt_working(name, text, until=None, timeout_ms=None):
+            if name == self.n:
+                write_agy_state(self.run_dir, self.n, agent_state="working", context_window=1000000, seq=2)
+            return orig_prompt(name, text, until=until, timeout_ms=timeout_ms)
+
+        self.herdr.agent_prompt = prompt_working
+        try:
+            self.r.start_reviewers()
+        finally:
+            self.herdr.agent_prompt = orig_prompt
 
     def prompts(self, name: str = "hrtest-agy") -> int:
         return len([c for c in self.herdr.calls_named("agent_prompt") if c[1] == name])
@@ -660,10 +673,21 @@ class AgyPromptTest(RunnerBase):
         self.assertEqual(int(self.r.status.agent(self.n).get("retries", 0)), 0)
 
     def test_an_answered_dialog_leaves_no_reason_after_a_prompt(self):
-        write_agy_state(self.run_dir, self.n, confirm=True)
+        write_agy_state(self.run_dir, self.n, confirm=True, context_window=1000000, seq=3)
         self.r.prompt(self.n)                                    # held: blocked, with the reason
-        write_agy_state(self.run_dir, self.n)                    # the orchestrator answered the dialog
-        out = self.r.prompt(self.n)
+        write_agy_state(self.run_dir, self.n, agent_state="idle", context_window=1000000, seq=4)  # dialog answered
+        orig_prompt = self.herdr.agent_prompt
+
+        def prompt_working(name, text, until=None, timeout_ms=None):
+            if name == self.n:
+                write_agy_state(self.run_dir, self.n, agent_state="working", context_window=1000000, seq=5)
+            return orig_prompt(name, text, until=until, timeout_ms=timeout_ms)
+
+        self.herdr.agent_prompt = prompt_working
+        try:
+            out = self.r.prompt(self.n)
+        finally:
+            self.herdr.agent_prompt = orig_prompt
         self.assertEqual((out["state"], out["reason"]), ("working", None))
 
     def test_a_held_revival_of_a_finished_agent_says_so(self):
@@ -675,12 +699,82 @@ class AgyPromptTest(RunnerBase):
                          ("failed", "agy waits for a confirmation", before))
 
     def test_the_fixers_task_waits_while_a_dialog_is_up(self):
+        write_agy_state(self.run_dir, "hrtest-fixer", agent_state="idle", context_window=1000000, seq=1)
         self.r.start_fixer()
         task = self.run_dir / "fix-auto.md"
         task.write_text("fix\n")
-        write_agy_state(self.run_dir, "hrtest-fixer", confirm=True)
+        write_agy_state(self.run_dir, "hrtest-fixer", confirm=True, context_window=1000000, seq=2)
         self.assertEqual(self.r.prompt("hrtest-fixer", file=str(task))["state"], "blocked")
         self.assertEqual(self.prompts("hrtest-fixer"), 0)
+
+    def test_collect_records_failed_when_initial_agy_prompt_hits_error(self):
+        a = self.r.status.agent(self.n)
+        a["prompted"] = False
+        self.r.status.set_agent_state(self.n, "idle")
+        self.herdr.agent_status[self.n] = ["idle"]
+        write_agy_state(self.run_dir, self.n, agent_state="idle", context_window=1000000, seq=3)
+        orig_prompt = self.herdr.agent_prompt
+
+        def prompt_error(name, text, until=None, timeout_ms=None):
+            if name == self.n:
+                write_agy_state(self.run_dir, self.n, agent_state="error", context_window=1000000, seq=4)
+            return orig_prompt(name, text, until=until, timeout_ms=timeout_ms)
+
+        self.herdr.agent_prompt = prompt_error
+        try:
+            out = self.r.collect()
+        finally:
+            self.herdr.agent_prompt = orig_prompt
+        self.assertEqual(out["failed"], {self.n: "agy entered error state after prompt"})
+        self.assertNotIn(self.n, out["pending"])
+        self.assertEqual(self.r.status.agent(self.n)["state"], "failed")
+        self.assertTrue(self.r.status.agent(self.n)["prompted"])
+
+    def test_collect_retry_ignores_stale_error_and_succeeds_when_sensor_turns_working(self):
+        self.r.status.set_agent_state(self.n, "idle")
+        self.herdr.agent_status[self.n] = ["idle"]
+        write_agy_state(self.run_dir, self.n, agent_state="error", context_window=1000000, seq=5)
+        clock = FakeClock(
+            on_sleep=lambda t: write_agy_state(
+                self.run_dir, self.n, agent_state="working", context_window=1000000, seq=6
+            ) if t == 1.0 else None
+        )
+        r = Runner(self.run_dir, herdr=self.herdr, poll_sec=0, clock=clock, sleep=clock.sleep)
+        before = self.prompts()
+        out = r.collect()
+        self.assertIn(self.n, out["pending"])
+        self.assertEqual(out["failed"], {})
+        self.assertEqual(r.status.agent(self.n)["state"], "working")
+        self.assertEqual(r.status.agent(self.n)["collect_retries"], 1)
+        self.assertEqual(self.prompts(), before + 1)
+        self.assertEqual(clock.t, 1.0)
+
+    def test_fixer_run_prompt_retries_in_place_on_false_working(self):
+        write_agy_state(self.run_dir, "hrtest-fixer", agent_state="idle", context_window=1000000, seq=1)
+        self.herdr.screens["hrtest-fixer"] = "Antigravity CLI 1.6.0\nuser@example.com · Pro\n/repo\n>\n"
+        self.r.start_fixer()
+        task = self.run_dir / "fix-auto.md"
+        task.write_text("fix\n", encoding="utf-8")
+        orig_prompt = self.herdr.agent_prompt
+        attempts = {"n": 0}
+
+        def prompt_false_then_working(name, text, until=None, timeout_ms=None):
+            if name == "hrtest-fixer":
+                attempts["n"] += 1
+                if attempts["n"] == 2:
+                    write_agy_state(self.run_dir, "hrtest-fixer", agent_state="working", context_window=1000000, seq=2)
+            return orig_prompt(name, text, until=until, timeout_ms=timeout_ms)
+
+        self.herdr.agent_prompt = prompt_false_then_working
+        try:
+            out = self.r.prompt("hrtest-fixer", file=str(task))
+        finally:
+            self.herdr.agent_prompt = orig_prompt
+        self.assertEqual((out["state"], out["reason"]), ("working", None))
+        self.assertEqual(self.prompts("hrtest-fixer"), 2)
+        self.assertEqual(self.clock.t, 15.0)
+        tab = self.r.status.agent("hrtest-fixer")["tab"]
+        self.assertEqual(self.herdr.tab_labels[tab], "rv-hrtest: fixer ⏳")
 
     def test_a_dialog_that_appears_after_collects_look_gets_no_reprompt(self):
         self.r.status.set_agent_state(self.n, "done")

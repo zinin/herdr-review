@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 from herdr_review.exclusive import is_wrapper, queue_state, stop_holder
+from herdr_review.runner import Runner
 from tests.unit.test_exclusive import Held, clean_env, exclusive_cmd, iso_ago, stop_quietly, wait_until
 from tests.unit.test_runner_collect import GOOD_REVIEW
 from tests.unit.test_runner_start import RunnerBase, make_run
@@ -16,6 +17,10 @@ class RunnerStopsItsQueueHolderTest(RunnerBase):
     def setUp(self):
         super().setUp()
         self.runs = self.root / "runs"          # make_run puts a run in <root>/runs/repo/<run>
+
+    def runner(self, run_dir: Path) -> Runner:
+        # Real subprocesses need wall-clock time in stop_holder() to handle SIGTERM and release the flock.
+        return Runner(run_dir, herdr=self.herdr, poll_sec=0, sleep=lambda s: None)
 
     def holding(self, run_dir: Path, agent: str) -> subprocess.Popen:
         """A real wrapper of <agent> in the run of <run_dir>, holding the queue with `sleep 30`."""
