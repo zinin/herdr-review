@@ -173,6 +173,18 @@ EOF
   grep -q "^tab rename $TAB dl: feat$" "$FAKE_HERDR_LOG"
   ! grep -q '⏳' "$FAKE_HERDR_LOG"
 
+  # Mid-test agy_sensor.prompt list starts at index 0 after default {} prompts
+  cat > "$FAKE_HERDR_SCENARIO" <<EOF
+{"agy_sensor": {"$AGENT": {"prompt": [{"agent_state": "error"}, "working"]}}}
+EOF
+  run "$HR" run prompt "$AGENT" --run "$RUN"
+  [ "$status" -eq 0 ]
+  json_has "$output" 'd["state"]=="failed" and d["reason"]=="agy entered error state after prompt"'
+  run "$HR" run prompt "$AGENT" --run "$RUN"
+  [ "$status" -eq 0 ]
+  json_has "$output" 'd["state"]=="working" and d["reason"] is None'
+  echo '{}' > "$FAKE_HERDR_SCENARIO"
+
   # Real herdr-review sensor overwrites fake seq and blocks run prompt while confirmation is pending
   cmd="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["statusLine"]["command"])' "$RUN/agy/$AGENT.settings.json")"
   echo '{"agent_state": "tool_use", "tool_confirmation_pending": true, "context_window": {"context_window_size": 1000000}}' | sh -c "$cmd"

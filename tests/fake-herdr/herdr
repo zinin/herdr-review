@@ -207,11 +207,11 @@ def main():
         if info and info.get("state_file"):
             cfg = lookup(scenario.get("agy_sensor"), name)
             if cfg is not False:
-                idx = prompt_calls.get(name, 0)
-                prompt_calls[name] = idx + 1
                 has_prompt_cfg = isinstance(cfg, dict) and "prompt" in cfg
                 if has_prompt_cfg or not e:
                     if has_prompt_cfg:
+                        idx = prompt_calls.get(name, 0)
+                        prompt_calls[name] = idx + 1
                         spec = cfg["prompt"]
                         if isinstance(spec, list):
                             patch = spec[min(idx, len(spec) - 1)] if spec else False
@@ -235,7 +235,7 @@ def main():
                             if isinstance(doc.get("seq"), int) and not isinstance(doc.get("seq"), bool):
                                 info["seq"] = doc["seq"]
                             write_sensor_state(info["state_file"], doc)
-                save()
+                    save()
         if e:
             return err(e["code"], e.get("message", e["code"]))
         return ok({"type": "agent_prompted", "agent": {"name": name, "agent_status": option(argv, "--until", "done")}})
