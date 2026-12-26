@@ -260,7 +260,8 @@ class StartReviewersTest(RunnerBase):
 
         def on_sleep(t: float) -> None:
             if t == 1.0:
-                other = Runner(run_dir, herdr=self.herdr, poll_sec=0, clock=FakeClock(), sleep=lambda s: None)
+                other_clock = FakeClock()
+                other = Runner(run_dir, herdr=self.herdr, poll_sec=0, clock=other_clock, sleep=other_clock.sleep)
                 other.fail("hrtest-agy", "stopped by orchestrator")
             elif t == 1.5:
                 write_agy_state(run_dir, "hrtest-agy", agent_state="idle", context_window=1000000, seq=1)

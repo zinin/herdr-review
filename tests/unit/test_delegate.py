@@ -1344,7 +1344,8 @@ class DelegateTest(unittest.TestCase):
         self.assertEqual(before["phase"], "aborted")
         self.assertIsNotNone(before["abort_reason"])
 
-        wf = DelegateWorkflow(run_dir, herdr=herdr, poll_sec=0, clock=FakeClock(), sleep=lambda s: None)
+        wf_clock = FakeClock()
+        wf = DelegateWorkflow(run_dir, herdr=herdr, poll_sec=0, clock=wf_clock, sleep=wf_clock.sleep)
         # If prompt stalls again, phase remains aborted.
         herdr.prompt_errors["dlrv01-codex"] = ("agent_prompt_stalled", "still stalled")
         stalled = wf.prompt("dlrv01-codex")
