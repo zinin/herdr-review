@@ -1053,6 +1053,24 @@ class AgentPoolTest(unittest.TestCase):
                 log_text,
             )
 
+    def test_send_agent_prompt_stall_with_active_before_state_and_seq_tick_stays_stalled_without_retry(self):
+        rv_dir = make_pool_run(self.root / "agy_active_seq_tick", self.repo, run_kind="review", reviewers=("agy",))
+        self.herdr.tab_labels["w1:t1"] = "rv-hrtest: orch"
+        st = RunStatus.load(rv_dir)
+        st.add_agent("hrtest-agy", role="reviewer", profile="agy", kind="agy", state="idle", tab="w1:t2", pane="w1:p2")
+        write_agy_state(rv_dir, "hrtest-agy", agent_state="working", context_window=1000000, seq=4, pending_input=0)
+        self.herdr.prompt_errors["hrtest-agy"] = ("agent_prompt_stalled", "no activity")
+        clock = AgyFakeClock(
+            on_sleep=lambda t: write_agy_state(
+                rv_dir, "hrtest-agy", agent_state="working", context_window=1000000, seq=5, pending_input=0
+            ) if t == 0.5 else None
+        )
+        pool = self.make_pool(rv_dir, clock=clock, sleep=clock.sleep)
+        out = pool.prompt("hrtest-agy")
+        self.assertEqual((out["state"], out["reason"]), ("prompt_stalled", "no activity"))
+        self.assertEqual(len(self.herdr.calls_named("agent_prompt")), 1)
+        self.assertEqual(clock.t, 10.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2481,6 +2481,38 @@ class SessionTest(unittest.TestCase):
             logs,
         )
 
+    def test_start_single_tab_agent_active_before_state_with_seq_tick_stays_stalled_without_retry(self):
+        run_dir = self.root / "agy-session-active-seq-tick"
+        run_dir.mkdir(mode=0o700)
+        status = RunStatus.create(run_dir, run_id="dl0161", repo=str(self.root))
+        herdr = FakeHerdr()
+        name = "dl0161-agy"
+        herdr.screens[name] = "Antigravity CLI 1.6.0\nuser@example.com · Pro\n/repo\n>\n"
+        herdr.prompt_errors[name] = ("agent_prompt_stalled", "no activity")
+        write_agy_state(
+            run_dir, name,
+            {"agent_state": "working", "context_window": 1000000, "seq": 4, "pending_input": 0},
+        )
+        clock = FakeClock(
+            on_sleep=lambda t: write_agy_state(
+                run_dir, name,
+                {"agent_state": "working", "context_window": 1000000, "seq": 5, "pending_input": 0},
+            ) if t == 0.5 else None
+        )
+        spec = {"name": name, "profile": "agy", "kind": "agy", "args": [], "env_keys": []}
+        logs: list[str] = []
+
+        with self.assertRaises(SessionError) as ctx:
+            start_single_tab_agent(
+                herdr=herdr, status=status, run_dir=run_dir, workspace_id="w1", workdir=self.root,
+                spec=spec, tab_label="dl: agy", env={}, prompt_text="Read handoff.md",
+                role_label="delegate", log=logs.append, on_tab_created=lambda t, p, tid: None,
+                clock=clock, sleep=clock.sleep,
+            )
+        self.assertIn("agent_prompt_stalled", str(ctx.exception))
+        self.assertEqual(len(herdr.calls_named("agent_prompt")), 1)
+        self.assertIn(f"{name}: agy sensor was already active before stalled prompt; not retrying", logs)
+
 
 if __name__ == "__main__":
     unittest.main()

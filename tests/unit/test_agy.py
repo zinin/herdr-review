@@ -762,6 +762,57 @@ class ConfirmPromptTest(unittest.TestCase):
                 self.assertEqual(clock.t, 1.0)
                 self.assertTrue(all(s > 0 for s in clock.sleeps))
 
+    def test_confirm_prompt_prior_active_before_state_requires_new_signal_on_herdr_stall(self):
+        before = {"agent_state": "working", "seq": 4, "pending_input": 0}
+
+        with self.subTest(case="herdr_stall_mere_seq_tick_stays_stalled"):
+            tick = {"agent_state": "working", "seq": 5, "pending_input": 0}
+            self.write_state(tick)
+            clock = FakeClock()
+            res = agy.confirm_prompt(
+                self.run_dir, self.agent, herdr_ok=False, before_state=before, clock=clock, sleep=clock.sleep,
+            )
+            self.assertEqual(res, agy.PromptCheck("stalled", tick))
+            self.assertEqual(clock.t, 10.0)
+
+        with self.subTest(case="herdr_stall_pending_input_increase_is_working"):
+            queued = {"agent_state": "working", "seq": 5, "pending_input": 1}
+            self.write_state(queued)
+            clock = FakeClock()
+            res = agy.confirm_prompt(
+                self.run_dir, self.agent, herdr_ok=False, before_state=before, clock=clock, sleep=clock.sleep,
+            )
+            self.assertEqual(res, agy.PromptCheck("working", queued))
+            self.assertEqual(clock.t, 0.0)
+
+        with self.subTest(case="herdr_stall_working_to_idle_to_working_is_working"):
+            idle = {"agent_state": "idle", "seq": 5, "pending_input": 0}
+            new_turn = {"agent_state": "working", "seq": 6, "pending_input": 0}
+            self.write_state(before)
+
+            def step(t: float) -> None:
+                if t == 0.5:
+                    self.write_state(idle)
+                elif t == 1.0:
+                    self.write_state(new_turn)
+
+            clock = FakeClock(on_sleep=step)
+            res = agy.confirm_prompt(
+                self.run_dir, self.agent, herdr_ok=False, before_state=before, clock=clock, sleep=clock.sleep,
+            )
+            self.assertEqual(res, agy.PromptCheck("working", new_turn))
+            self.assertEqual(clock.t, 1.0)
+
+        with self.subTest(case="herdr_ok_working_seq_tick_still_returns_working"):
+            tick = {"agent_state": "working", "seq": 5, "pending_input": 0}
+            self.write_state(tick)
+            clock = FakeClock()
+            res = agy.confirm_prompt(
+                self.run_dir, self.agent, herdr_ok=True, before_state=before, clock=clock, sleep=clock.sleep,
+            )
+            self.assertEqual(res, agy.PromptCheck("working", tick))
+            self.assertEqual(clock.t, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -359,10 +359,22 @@ def _same_snapshot(state: dict | None, before_state: dict | None) -> bool:
     return state == before_state
 
 
+def _is_active_work_state(state: dict | None) -> bool:
+    if not isinstance(state, dict):
+        return False
+    agent_state = state.get("agent_state")
+    return (
+        isinstance(agent_state, str)
+        and agent_state not in ("", "idle", "error")
+        and agent_state not in STARTUP_STATES
+    )
+
+
 def prompt_status(
     state: dict | None,
     *,
     before_state: dict | None = None,
+    allow_active_state: bool = True,
 ) -> Literal["missing", "confirm", "working", "error", "idle"]:
     """Classify <state> after submitting a prompt, filtering stale pre-prompt snapshots and startup-only states."""
     if not isinstance(state, dict):
@@ -371,16 +383,14 @@ def prompt_status(
         return "idle"
     if confirms(state):
         return "confirm"
-    agent_state = state.get("agent_state")
     if (
-        (isinstance(agent_state, str) and agent_state not in ("", "idle", "error")
-         and agent_state not in STARTUP_STATES)
+        (allow_active_state and _is_active_work_state(state))
         or _count_field(state, "pending_input") > _count_field(before_state, "pending_input")
         or _count_field(state, "tasks") > _count_field(before_state, "tasks")
         or _count_field(state, "subagents") > _count_field(before_state, "subagents")
     ):
         return "working"
-    if agent_state == "error":
+    if state.get("agent_state") == "error":
         return "error"
     return "idle"
 
@@ -402,6 +412,7 @@ def confirm_prompt(
         timeout_sec = PROMPT_CONFIRM_SEC if herdr_ok else PROMPT_STALL_GRACE_SEC
     deadline = clock() + max(0.0, timeout_sec)
     prior_error = isinstance(before_state, dict) and before_state.get("agent_state") == "error"
+    prior_active = (not herdr_ok) and _is_active_work_state(before_state)
 
     while True:
         state = read_state(run_dir, agent)
@@ -412,7 +423,14 @@ def confirm_prompt(
             and state.get("agent_state") != "error"
         ):
             prior_error = False
-        st = prompt_status(state, before_state=before_state)
+        if (
+            prior_active
+            and isinstance(state, dict)
+            and not _same_snapshot(state, before_state)
+            and not _is_active_work_state(state)
+        ):
+            prior_active = False
+        st = prompt_status(state, before_state=before_state, allow_active_state=not prior_active)
         if st in ("working", "confirm"):
             return PromptCheck(st, state)
         if st == "error" and not prior_error:

@@ -917,18 +917,23 @@ def _prompt_once_single_tab(
     is_retry: bool = False,
     orig_before_state: dict | None = None,
     orig_prior_error: bool = False,
+    orig_prior_active: bool = False,
     orig_had_sensor: bool = False,
     stalled_result: HerdrResult | None = None,
-) -> tuple[HerdrResult, dict | None, dict | None, bool, bool]:
+) -> tuple[HerdrResult, dict | None, dict | None, bool, bool, bool]:
     before_state = agy.read_state(run_dir, spec["name"]) if spec["kind"] == "agy" else None
     if spec["kind"] == "agy":
         if is_retry:
             if agy.confirms(before_state):
                 _refuse_into_dialog(spec, role_label, tab_id, run_dir, retry=True, state=before_state)
-            st = agy.prompt_status(before_state, before_state=orig_before_state)
+            st = agy.prompt_status(
+                before_state,
+                before_state=orig_before_state,
+                allow_active_state=not orig_prior_active,
+            )
             if st == "working":
                 log(f"{spec['name']}: agy sensor reports new work before retry; not sending a second prompt")
-                return HerdrResult(True, 0), before_state, None, False, orig_had_sensor
+                return HerdrResult(True, 0), before_state, None, False, orig_had_sensor, False
             if st == "confirm":
                 _refuse_into_dialog(spec, role_label, tab_id, run_dir, retry=True, state=before_state)
             if st == "error" and not orig_prior_error:
@@ -939,6 +944,7 @@ def _prompt_once_single_tab(
                     None,
                     False,
                     orig_had_sensor,
+                    False,
                 )
             if st == "missing" and (orig_before_state is not None or orig_had_sensor):
                 log(f"{spec['name']}: agy state file disappeared before retry; not sending a second prompt")
@@ -954,6 +960,7 @@ def _prompt_once_single_tab(
                     None,
                     False,
                     orig_had_sensor,
+                    False,
                 )
         elif agy.confirms(before_state):
             _refuse_into_dialog(spec, role_label, tab_id, run_dir, retry=is_retry, state=before_state)
@@ -963,6 +970,7 @@ def _prompt_once_single_tab(
     prior_error = isinstance(before_state, dict) and before_state.get("agent_state") == "error"
     had_sensor = before_state is not None
     r = herdr.agent_prompt(spec["name"], prompt_text, until="working", timeout_ms=timeout_ms)
+    prior_active = (not r.ok) and agy._is_active_work_state(before_state)
     if spec["kind"] == "agy" and (r.ok or r.error_code in ("agent_prompt_stalled", "timeout")):
         if before_state is not None or agy.read_state(run_dir, spec["name"]) is not None:
             had_sensor = True
@@ -983,6 +991,13 @@ def _prompt_once_single_tab(
                 and check.state.get("agent_state") != "error"
             ):
                 prior_error = False
+            if (
+                prior_active
+                and isinstance(check.state, dict)
+                and not agy._same_snapshot(check.state, before_state)
+                and not agy._is_active_work_state(check.state)
+            ):
+                prior_active = False
             if r.ok:
                 if check.outcome == "fallback":
                     log(
@@ -1011,7 +1026,7 @@ def _prompt_once_single_tab(
                 elif check.outcome == "error":
                     log(f"{spec['name']}: agy entered error state after prompt")
                     r = HerdrResult(False, 1, error_code="agy_error", message="agy entered error state after prompt")
-    return r, before_state, confirm_state, prior_error, had_sensor
+    return r, before_state, confirm_state, prior_error, had_sensor, prior_active
 
 
 def start_single_tab_agent(
@@ -1118,7 +1133,7 @@ def start_single_tab_agent(
 
         before_screen = outcome.screen if outcome is not None else None
         _refuse_into_dialog(spec, role_label, tab_id, run_dir)
-        r, before_state, confirm_state, prior_error, had_sensor = _prompt_once_single_tab(
+        r, before_state, confirm_state, prior_error, had_sensor, prior_active = _prompt_once_single_tab(
             herdr=herdr,
             run_dir=run_dir,
             spec=spec,
@@ -1137,7 +1152,7 @@ def start_single_tab_agent(
             retry_needed = True
 
             def recheck_agy_before_retry() -> bool:
-                nonlocal r, prior_error
+                nonlocal r, prior_error, prior_active
                 if spec["kind"] != "agy":
                     return False
                 state = agy.read_state(run_dir, spec["name"])
@@ -1148,9 +1163,20 @@ def start_single_tab_agent(
                     and state.get("agent_state") != "error"
                 ):
                     prior_error = False
+                if (
+                    prior_active
+                    and isinstance(state, dict)
+                    and not agy._same_snapshot(state, before_state)
+                    and not agy._is_active_work_state(state)
+                ):
+                    prior_active = False
                 if agy.confirms(state):
                     _refuse_into_dialog(spec, role_label, tab_id, run_dir, retry=True, state=state)
-                st = agy.prompt_status(state, before_state=before_state)
+                st = agy.prompt_status(
+                    state,
+                    before_state=before_state,
+                    allow_active_state=not prior_active,
+                )
                 if st == "working":
                     log(f"{spec['name']}: agy sensor reports new work before retry; not sending a second prompt")
                     r = HerdrResult(True, 0)
@@ -1167,6 +1193,9 @@ def start_single_tab_agent(
                 return False
 
             if recheck_agy_before_retry():
+                retry_needed = False
+            elif spec["kind"] == "agy" and agy._is_active_work_state(before_state):
+                log(f"{spec['name']}: agy sensor was already active before stalled prompt; not retrying")
                 retry_needed = False
             else:
                 again = mcp_check(herdr, spec["name"], kind=spec["kind"])
@@ -1210,7 +1239,7 @@ def start_single_tab_agent(
                             f"Run directory: {run_dir}"
                         )
             if retry_needed:
-                r, _, retry_confirm_state, _, _ = _prompt_once_single_tab(
+                r, _, retry_confirm_state, _, _, _ = _prompt_once_single_tab(
                     herdr=herdr,
                     run_dir=run_dir,
                     spec=spec,
@@ -1225,6 +1254,7 @@ def start_single_tab_agent(
                     is_retry=True,
                     orig_before_state=before_state,
                     orig_prior_error=prior_error,
+                    orig_prior_active=prior_active,
                     orig_had_sensor=had_sensor,
                     stalled_result=r,
                 )
