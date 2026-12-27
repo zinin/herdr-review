@@ -794,6 +794,69 @@ class AgyPromptTest(RunnerBase):
         a = self.r.status.agent(self.n)
         self.assertEqual((a["state"], int(a.get("collect_retries", 0))), ("blocked", 0))
 
+    def test_prompt_retry_and_revival_hold_when_confirm_appears_during_before_screen_read(self):
+        # 1) Non-terminal prompt(..., retry=True): dialog opens during before_screen capture
+        a = self.r.status.agent(self.n)
+        a["prompted"] = False
+        self.r.status.set_agent_state(self.n, "idle")
+        write_agy_state(self.run_dir, self.n, agent_state="idle", context_window=1000000, seq=3)
+        before = self.prompts()
+        orig_read = self.herdr.agent_read
+
+        def read_opens_confirm(agent, source="visible", lines=60):
+            out = orig_read(agent, source=source, lines=lines)
+            if agent == self.n:
+                write_agy_state(self.run_dir, self.n, agent_state="tool_use", confirm=True, context_window=1000000, seq=4)
+            return out
+
+        self.herdr.agent_read = read_opens_confirm
+        try:
+            out = self.r.prompt(self.n, retry=True)
+        finally:
+            self.herdr.agent_read = orig_read
+        self.assertEqual((out["state"], out.get("held"), self.prompts()), ("blocked", "agy waits for a confirmation", before))
+        disk = self.r.status.agent(self.n)
+        self.assertEqual(int(disk.get("retries", 0)), 0)
+        self.assertFalse(disk["prompted"])
+
+        # 2) Terminal revival: state stays failed and returns held without spending retries or sending prompt
+        self.r.fail(self.n, "stuck")
+        write_agy_state(self.run_dir, self.n, agent_state="idle", context_window=1000000, seq=5)
+        before_rev = self.prompts()
+        self.herdr.agent_read = read_opens_confirm
+        try:
+            out_rev = self.r.prompt(self.n, retry=True)
+        finally:
+            self.herdr.agent_read = orig_read
+        self.assertEqual((out_rev["state"], out_rev.get("held"), self.prompts()),
+                         ("failed", "agy waits for a confirmation", before_rev))
+        self.assertEqual(int(self.r.status.agent(self.n).get("retries", 0)), 0)
+
+    def test_collect_retry_holds_without_consuming_quota_when_confirm_appears_during_before_screen_read(self):
+        self.r.status.set_agent_state(self.n, "done")
+        self.herdr.agent_status[self.n] = ["done"]
+        write_agy_state(self.run_dir, self.n, agent_state="idle", context_window=1000000, seq=3)
+        before = self.prompts()
+        orig_read = self.herdr.agent_read
+
+        def read_opens_confirm(agent, source="visible", lines=60):
+            out = orig_read(agent, source=source, lines=lines)
+            if agent == self.n:
+                write_agy_state(self.run_dir, self.n, agent_state="tool_use", confirm=True, context_window=1000000, seq=4)
+            return out
+
+        self.herdr.agent_read = read_opens_confirm
+        try:
+            out = self.r.collect()
+        finally:
+            self.herdr.agent_read = orig_read
+        self.assertIn(self.n, out["pending"])
+        self.assertEqual(out["failed"], {})
+        self.assertEqual(self.prompts(), before)
+        a = self.r.status.agent(self.n)
+        self.assertEqual((a["state"], a["reason"], int(a.get("collect_retries", 0))),
+                         ("blocked", "agy waits for a confirmation", 0))
+
     def test_collect_neither_reprompts_nor_fails_a_busy_agy_reviewer(self):
         self.r.status.set_agent_state(self.n, "idle")
         self.r.status.agent(self.n)["collect_retries"] = 1     # a second miss would fail it

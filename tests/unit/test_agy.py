@@ -473,6 +473,43 @@ class WaitForStateTest(unittest.TestCase):
                 self.assertEqual(clock.t, 1.0)
                 self.assertTrue(all(s > 0 for s in clock.sleeps))
 
+    def test_is_settled_ready_handles_unhashable_agent_state(self):
+        self.assertTrue(agy.is_settled_ready({"agent_state": [], "context_window": 1000000}))
+        self.assertTrue(agy.is_settled_ready({"agent_state": {}, "context_window": 1000000}))
+        self.assertFalse(agy.is_settled_ready({"agent_state": ["authenticating"], "context_window": 0}))
+
+    def test_wait_for_state_ignores_latched_settle_deadline_after_file_disappears(self):
+        unsettled = {"agent_state": "idle", "context_window": 0, "seq": 1}
+        settled = {"agent_state": "idle", "context_window": 1000000, "seq": 2}
+
+        with self.subTest(case="disappears_and_never_reappears"):
+            def step(t: float) -> None:
+                if t == 1.0:
+                    self.write_state(unsettled)
+                elif t == 5.0:
+                    agy.state_path(self.run_dir, self.agent).unlink(missing_ok=True)
+
+            clock = FakeClock(on_sleep=step)
+            res = agy.wait_for_state(self.run_dir, self.agent, clock=clock, sleep=clock.sleep)
+            self.assertEqual(res, agy.ReadyResult("timeout", None))
+            self.assertEqual(clock.t, 30.0)
+
+        with self.subTest(case="disappears_then_reappears_settled_after_settle_deadline"):
+            agy.state_path(self.run_dir, self.agent).unlink(missing_ok=True)
+
+            def step_reappear(t: float) -> None:
+                if t == 1.0:
+                    self.write_state(unsettled)
+                elif t == 5.0:
+                    agy.state_path(self.run_dir, self.agent).unlink(missing_ok=True)
+                elif t == 15.0:
+                    self.write_state(settled)
+
+            clock = FakeClock(on_sleep=step_reappear)
+            res = agy.wait_for_state(self.run_dir, self.agent, clock=clock, sleep=clock.sleep)
+            self.assertEqual(res, agy.ReadyResult("ready", settled))
+            self.assertEqual(clock.t, 15.0)
+
 
 class ConfirmPromptTest(unittest.TestCase):
     def setUp(self):
@@ -620,6 +657,24 @@ class ConfirmPromptTest(unittest.TestCase):
             )
             self.assertEqual(res, agy.PromptCheck("stalled", bumped_error))
             self.assertEqual(clock.t, 15.0)
+
+        with self.subTest(case="error_to_idle_to_fresh_error"):
+            idle = {"agent_state": "idle", "seq": 6}
+            fresh_error = {"agent_state": "error", "seq": 7}
+            self.write_state(before)
+
+            def step_fresh_error(t: float) -> None:
+                if t == 0.5:
+                    self.write_state(idle)
+                elif t == 1.0:
+                    self.write_state(fresh_error)
+
+            clock = FakeClock(on_sleep=step_fresh_error)
+            res = agy.confirm_prompt(
+                self.run_dir, self.agent, herdr_ok=True, before_state=before, clock=clock, sleep=clock.sleep,
+            )
+            self.assertEqual(res, agy.PromptCheck("error", fresh_error))
+            self.assertEqual(clock.t, 1.0)
 
     def test_confirm_prompt_stalls_after_15s_when_sensor_stays_idle_on_herdr_ok(self):
         idle = {"agent_state": "idle", "seq": 1}

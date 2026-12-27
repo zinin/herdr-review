@@ -275,6 +275,56 @@ class StartReviewersTest(RunnerBase):
         self.assertEqual((disk["state"], disk["reason"]), ("failed", "stopped by orchestrator"))
         self.assertEqual(self.herdr.calls_named("agent_prompt"), [])
 
+    def test_agy_reviewer_preserves_concurrent_run_fail_during_confirm_prompt(self):
+        for case, turns_working in (("sensor_turns_working", True), ("sensor_stays_idle", False)):
+            with self.subTest(case=case):
+                run_dir = make_run(self.root / f"agy-fail-confirm-{case}", self.repo, reviewers=("agy",))
+                herdr = FakeHerdr()
+                herdr.tab_labels["w1:t1"] = "rv-hrtest: orch"
+                herdr.screens["hrtest-agy"] = "Antigravity CLI 1.6.0\nuser@example.com · Pro\n/repo\n>\n"
+                write_agy_state(run_dir, "hrtest-agy", agent_state="idle", context_window=1000000, seq=1)
+
+                def on_sleep(t: float) -> None:
+                    if t == 1.0:
+                        other_clock = FakeClock()
+                        other = Runner(run_dir, herdr=herdr, poll_sec=0, clock=other_clock, sleep=other_clock.sleep)
+                        other.fail("hrtest-agy", "stopped by orchestrator")
+                    elif turns_working and t == 2.0:
+                        write_agy_state(run_dir, "hrtest-agy", agent_state="working", context_window=1000000, seq=2)
+
+                clock = FakeClock(on_sleep=on_sleep)
+                r = Runner(run_dir, herdr=herdr, poll_sec=0, clock=clock, sleep=clock.sleep)
+                out = r.start_reviewers()
+                a = out["agents"]["hrtest-agy"]
+                self.assertEqual((a["state"], a["reason"]), ("failed", "stopped by orchestrator"))
+                disk = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))["agents"]["hrtest-agy"]
+                self.assertEqual((disk["state"], disk["reason"]), ("failed", "stopped by orchestrator"))
+                self.assertEqual(len(herdr.calls_named("agent_prompt")), 1)
+
+    def test_agy_start_logs_unsettled_state_after_settle_cap(self):
+        run_dir = make_run(self.root / "agy-unsettled-log", self.repo, reviewers=("agy",))
+        herdr = FakeHerdr()
+        herdr.tab_labels["w1:t1"] = "rv-hrtest: orch"
+        herdr.screens["hrtest-agy"] = "Antigravity CLI 1.6.0\nuser@example.com · Pro\n/repo\n>\n"
+        write_agy_state(run_dir, "hrtest-agy", agent_state="idle", context_window=0, seq=1)
+        orig_prompt = herdr.agent_prompt
+
+        def prompt_working(agent, text, until=None, timeout_ms=None):
+            write_agy_state(run_dir, "hrtest-agy", agent_state="working", context_window=1000000, seq=2)
+            return orig_prompt(agent, text, until=until, timeout_ms=timeout_ms)
+
+        herdr.agent_prompt = prompt_working
+        clock = FakeClock()
+        r = Runner(run_dir, herdr=herdr, poll_sec=0, clock=clock, sleep=clock.sleep)
+        out = r.start_reviewers()
+        self.assertEqual(out["agents"]["hrtest-agy"]["state"], "working")
+        self.assertEqual(clock.t, 10.0)
+        log_text = (run_dir / "runner.log").read_text(encoding="utf-8")
+        self.assertIn(
+            "hrtest-agy: agy state did not settle within 10s (agent_state='idle', context_window=0); proceeding",
+            log_text,
+        )
+
     def test_agy_sequential_reviewers_cap_timeout_to_10s_after_first_missing_sensor(self):
         raw = {
             **RAW,
@@ -845,6 +895,92 @@ class PromptFailFixerTest(RunnerBase):
         self.assertIn(("tab_rename", tab, "rv-hrtest: fixer ⏳"), self.herdr.calls)
         self.r._set_state("hrtest-fixer", "done")
         self.assertIn(("tab_rename", tab, "rv-hrtest: fixer ✓"), self.herdr.calls)
+
+    def test_fixer_stalled_prompt_does_not_get_checkmark_on_idle_for_first_or_second_task(self):
+        self.r.start_fixer()
+        tab = self.r.status.agent("hrtest-fixer")["tab"]
+        task1 = self.run_dir / "fix-auto.md"
+        task1.write_text("fix 1\n", encoding="utf-8")
+        task2 = self.run_dir / "fix-1.md"
+        task2.write_text("fix 2\n", encoding="utf-8")
+
+        # Task 1: prompt stalls -> wait observes idle -> NO checkmark
+        self.herdr.prompt_errors["hrtest-fixer"] = ("agent_prompt_stalled", "no activity")
+        out1 = self.r.prompt("hrtest-fixer", file=str(task1))
+        self.assertEqual(out1["state"], "prompt_stalled")
+        self.assertFalse(self.r.status.agent("hrtest-fixer")["prompt_confirmed"])
+        self.assertEqual(self.herdr.tab_labels[tab], "rv-hrtest: fixer ⏳")
+
+        self.herdr.agent_status["hrtest-fixer"] = ["idle"]
+        self.r.wait(agent="hrtest-fixer", checkin_sec=0)
+        self.assertEqual(self.r.status.agent("hrtest-fixer")["state"], "idle")
+        self.assertFalse(self.r.status.agent("hrtest-fixer")["prompt_confirmed"])
+        self.assertEqual(self.herdr.tab_labels[tab], "rv-hrtest: fixer")
+
+        # Once wait observes working after a stall, prompt_confirmed becomes True -> done gets checkmark
+        self.herdr.agent_status["hrtest-fixer"] = ["working"]
+        self.r.wait(agent="hrtest-fixer", checkin_sec=0)
+        self.assertTrue(self.r.status.agent("hrtest-fixer")["prompt_confirmed"])
+        self.assertEqual(self.herdr.tab_labels[tab], "rv-hrtest: fixer ⏳")
+
+        self.herdr.agent_status["hrtest-fixer"] = ["done"]
+        self.r.wait(agent="hrtest-fixer", checkin_sec=0)
+        self.assertEqual(self.herdr.tab_labels[tab], "rv-hrtest: fixer ✓")
+
+        # Task 2 (prompted is already True): prompt stalls -> wait observes idle -> NO checkmark
+        self.herdr.prompt_errors["hrtest-fixer"] = ("agent_prompt_stalled", "no activity")
+        out2 = self.r.prompt("hrtest-fixer", file=str(task2))
+        self.assertEqual(out2["state"], "prompt_stalled")
+        self.assertFalse(self.r.status.agent("hrtest-fixer")["prompt_confirmed"])
+        self.assertEqual(self.herdr.tab_labels[tab], "rv-hrtest: fixer ⏳")
+
+        self.herdr.agent_status["hrtest-fixer"] = ["idle"]
+        self.r.wait(agent="hrtest-fixer", checkin_sec=0)
+        self.assertEqual(self.r.status.agent("hrtest-fixer")["state"], "idle")
+        self.assertFalse(self.r.status.agent("hrtest-fixer")["prompt_confirmed"])
+        self.assertEqual(self.herdr.tab_labels[tab], "rv-hrtest: fixer")
+
+        # Retry succeeds -> done gets checkmark
+        self.herdr.prompt_errors.pop("hrtest-fixer", None)
+        out2_retry = self.r.prompt("hrtest-fixer", file=str(task2), retry=True)
+        self.assertEqual(out2_retry["state"], "working")
+        self.assertTrue(self.r.status.agent("hrtest-fixer")["prompt_confirmed"])
+        self.herdr.agent_status["hrtest-fixer"] = ["done"]
+        self.r.wait(agent="hrtest-fixer", checkin_sec=0)
+        self.assertEqual(self.herdr.tab_labels[tab], "rv-hrtest: fixer ✓")
+
+        # Backward compatibility when legacy status.json omits prompt_confirmed
+        self.r.status.agent("hrtest-fixer").pop("prompt_confirmed", None)
+        self.assertEqual(self.r._label("hrtest-fixer", "done"), "rv-hrtest: fixer ✓")
+
+        # Confirm dialog observed on an agy fixer after stall also flips prompt_confirmed to True
+        agy_dir = make_run(self.root / "agy-fixer-confirm-label", self.repo, reviewers=("codex",), fixer="agy")
+        herdr_agy = FakeHerdr()
+        herdr_agy.tab_labels["w1:t1"] = "rv-hrtest: orch"
+        write_agy_state(agy_dir, "hrtest-fixer", agent_state="idle", context_window=1000000, seq=1)
+        herdr_agy.screens["hrtest-fixer"] = "Antigravity CLI 1.6.0\nuser@example.com · Pro\n/repo\n>\n"
+        clock_agy = FakeClock()
+        ra = Runner(agy_dir, herdr=herdr_agy, poll_sec=0, clock=clock_agy, sleep=clock_agy.sleep)
+        ra.start_reviewers()
+        ra.start_fixer()
+        fx_tab = ra.status.agent("hrtest-fixer")["tab"]
+        fx_task = agy_dir / "fix-auto.md"
+        fx_task.write_text("fix\n", encoding="utf-8")
+        # Both initial prompt and in-place retry stay idle -> prompt_stalled, prompt_confirmed=False
+        ra.prompt("hrtest-fixer", file=str(fx_task))
+        self.assertEqual(ra.status.agent("hrtest-fixer")["state"], "prompt_stalled")
+        self.assertFalse(ra.status.agent("hrtest-fixer")["prompt_confirmed"])
+        # Wait observes confirm dialog -> blocked, prompt_confirmed flips True
+        write_agy_state(agy_dir, "hrtest-fixer", agent_state="tool_use", confirm=True, context_window=1000000, seq=2)
+        herdr_agy.agent_status["hrtest-fixer"] = ["done"]
+        ra.wait(agent="hrtest-fixer", checkin_sec=0)
+        self.assertEqual(ra.status.agent("hrtest-fixer")["state"], "blocked")
+        self.assertTrue(ra.status.agent("hrtest-fixer")["prompt_confirmed"])
+        # Dialog answered and fixer settles -> checkmark appears
+        write_agy_state(agy_dir, "hrtest-fixer", agent_state="idle", context_window=1000000, seq=3)
+        herdr_agy.agent_status["hrtest-fixer"] = ["done"]
+        ra.wait(agent="hrtest-fixer", checkin_sec=0)
+        self.assertEqual(herdr_agy.tab_labels[fx_tab], "rv-hrtest: fixer ✓")
 
     def test_reviewer_in_done_stays_unmarked_until_collect(self):
         tab = self.r.status.agent("hrtest-codex")["tab"]

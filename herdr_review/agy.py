@@ -265,16 +265,20 @@ def busy_line(state: dict) -> str | None:
     return None
 
 
-def _is_settled_ready(state: dict) -> bool:
+def is_settled_ready(state: dict) -> bool:
     """Whether <state> indicates agy finished initial startup and is ready for dialog inspection / prompting."""
     if confirms(state):
         return True
-    if state.get("agent_state") in STARTUP_STATES:
+    agent_state = state.get("agent_state")
+    if isinstance(agent_state, str) and agent_state in STARTUP_STATES:
         return False
     cw = state.get("context_window")
     if isinstance(cw, int) and not isinstance(cw, bool) and cw == 0:
         return False
     return True
+
+
+_is_settled_ready = is_settled_ready
 
 
 def _seq(state: dict | None) -> int | None:
@@ -312,12 +316,12 @@ def wait_for_state(
 
     state = read_state(run_dir, agent)
     if state is not None:
-        if _is_settled_ready(state):
+        if is_settled_ready(state):
             return ReadyResult("ready", state)
         settle_deadline = min(deadline, clock() + max(0.0, settle_sec))
 
     while True:
-        active_deadline = settle_deadline if settle_deadline is not None else deadline
+        active_deadline = settle_deadline if (state is not None and settle_deadline is not None) else deadline
         if clock() >= active_deadline:
             return ReadyResult("ready", state) if state is not None else ReadyResult("timeout", None)
 
@@ -327,12 +331,12 @@ def wait_for_state(
             next_liveness = clock() + liveness_sec
             state = read_state(run_dir, agent)
             if state is not None:
-                if _is_settled_ready(state):
+                if is_settled_ready(state):
                     return ReadyResult("ready", state)
                 if settle_deadline is None:
                     settle_deadline = min(deadline, clock() + max(0.0, settle_sec))
 
-        active_deadline = settle_deadline if settle_deadline is not None else deadline
+        active_deadline = settle_deadline if (state is not None and settle_deadline is not None) else deadline
         remaining = active_deadline - clock()
         if remaining <= 0:
             return ReadyResult("ready", state) if state is not None else ReadyResult("timeout", None)
@@ -340,10 +344,19 @@ def wait_for_state(
         sleep(max(0.0, min(poll_sec, remaining)))
         state = read_state(run_dir, agent)
         if state is not None:
-            if _is_settled_ready(state):
+            if is_settled_ready(state):
                 return ReadyResult("ready", state)
             if settle_deadline is None:
                 settle_deadline = min(deadline, clock() + max(0.0, settle_sec))
+
+
+def _same_snapshot(state: dict | None, before_state: dict | None) -> bool:
+    if not isinstance(state, dict) or not isinstance(before_state, dict):
+        return False
+    cur_seq, prev_seq = _seq(state), _seq(before_state)
+    if cur_seq is not None and prev_seq is not None:
+        return cur_seq == prev_seq
+    return state == before_state
 
 
 def prompt_status(
@@ -354,13 +367,8 @@ def prompt_status(
     """Classify <state> after submitting a prompt, filtering stale pre-prompt snapshots and startup-only states."""
     if not isinstance(state, dict):
         return "missing"
-    if isinstance(before_state, dict):
-        cur_seq, prev_seq = _seq(state), _seq(before_state)
-        if cur_seq is not None and prev_seq is not None:
-            if cur_seq == prev_seq:
-                return "idle"
-        elif state == before_state:
-            return "idle"
+    if _same_snapshot(state, before_state):
+        return "idle"
     if confirms(state):
         return "confirm"
     agent_state = state.get("agent_state")
@@ -397,6 +405,13 @@ def confirm_prompt(
 
     while True:
         state = read_state(run_dir, agent)
+        if (
+            prior_error
+            and isinstance(state, dict)
+            and not _same_snapshot(state, before_state)
+            and state.get("agent_state") != "error"
+        ):
+            prior_error = False
         st = prompt_status(state, before_state=before_state)
         if st in ("working", "confirm"):
             return PromptCheck(st, state)

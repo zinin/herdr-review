@@ -1,6 +1,6 @@
 ## Phase 1 — start the reviewers
 
-Run `{RUNNER} run start-reviewers --run "{RUN_DIR}"`. The JSON lists every reviewer with its state:
+Run `{RUNNER} run start-reviewers --run "{RUN_DIR}"`. Starting several reviewers (especially `agy` with startup waits and retries) can take over a minute: when your shell tool stops a command after a timeout of its own, give this call a longer one. The JSON lists every reviewer with its state:
 
 - `working` — the review prompt was accepted. Nothing to do.
 - `failed` — it could not start; the reason and its last screen are in the JSON and in `status.json`. It is out of this run. A reviewer stopped at Claude Code's MCP approval dialog, at its dialog for a directory passed with `--add-dir` ("Adding a new directory"), or at agy's trust dialog or login screen lands here too, with that reason: the runner never answers any of those dialogs.

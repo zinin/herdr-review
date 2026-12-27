@@ -2062,6 +2062,425 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(clock.t, 0.05)
         self.assertEqual(len(herdr.calls_named("agent_prompt")), 1)
 
+    def test_start_single_tab_agent_refuses_when_confirm_appears_before_prompt_once_reads_state(self):
+        tui = "Antigravity CLI 1.6.0\nuser@example.com · Pro\n/repo\n>\n"
+
+        with self.subTest(case="initial_prompt"):
+            run_dir = self.root / "agy-prompt-once-confirm-init"
+            run_dir.mkdir(mode=0o700)
+            status = RunStatus.create(run_dir, run_id="dl0120", repo=str(self.root))
+            herdr = FakeHerdr()
+            name = "dl0120-agy"
+            herdr.screens[name] = tui
+            write_agy_state(run_dir, name, {"agent_state": "idle", "context_window": 1000000, "seq": 1})
+            real_read_state = agy.read_state
+            reads = {"n": 0}
+
+            def read_opens_confirm_on_prompt_once(rdir, agent):
+                reads["n"] += 1
+                # 1st: wait_for_state, 2nd: start_single_tab_agent _refuse_into_dialog, 3rd: _prompt_once_single_tab before_state
+                if reads["n"] == 3:
+                    write_agy_state(
+                        run_dir, name,
+                        {"agent_state": "tool_use", "confirm": True, "context_window": 1000000, "seq": 2},
+                    )
+                return real_read_state(rdir, agent)
+
+            spec = {"name": name, "profile": "agy", "kind": "agy", "args": [], "env_keys": []}
+            clock = FakeClock()
+            with mock.patch("herdr_review.session.agy.read_state", side_effect=read_opens_confirm_on_prompt_once):
+                with self.assertRaises(SessionError) as ctx:
+                    start_single_tab_agent(
+                        herdr=herdr, status=status, run_dir=run_dir, workspace_id="w1", workdir=self.root,
+                        spec=spec, tab_label="dl: agy", env={}, prompt_text="Read handoff.md",
+                        role_label="delegate", log=lambda _: None, on_tab_created=lambda t, p, tid: None,
+                        clock=clock, sleep=clock.sleep,
+                    )
+
+            self.assertIn("no prompt was sent", str(ctx.exception))
+            self.assertEqual(herdr.calls_named("agent_prompt"), [])
+
+        with self.subTest(case="retry_prompt"):
+            run_dir = self.root / "agy-prompt-once-confirm-retry"
+            run_dir.mkdir(mode=0o700)
+            status = RunStatus.create(run_dir, run_id="dl0121", repo=str(self.root))
+            herdr = FakeHerdr()
+            name = "dl0121-agy"
+            herdr.screens[name] = tui
+            herdr.prompt_errors[name] = ("agent_prompt_stalled", "no activity")
+            write_agy_state(run_dir, name, {"agent_state": "idle", "context_window": 1000000, "seq": 1})
+            real_read_state = agy.read_state
+            after_mcp = {"reads": 0}
+            orig_read = herdr.agent_read
+            agent_reads = {"n": 0}
+
+            def track_agent_read(agent, source="visible", lines=60):
+                agent_reads["n"] += 1
+                return orig_read(agent, source=source, lines=lines)
+
+            def read_opens_confirm_on_retry_send(rdir, agent):
+                # After the 2nd agent_read (pre-retry mcp_check), 1st read_state is post-mcp recheck, 2nd is retry _prompt_once
+                if agent_reads["n"] >= 2:
+                    after_mcp["reads"] += 1
+                    if after_mcp["reads"] == 2:
+                        write_agy_state(
+                            run_dir, name,
+                            {"agent_state": "tool_use", "confirm": True, "context_window": 1000000, "seq": 2},
+                        )
+                return real_read_state(rdir, agent)
+
+            herdr.agent_read = track_agent_read
+            spec = {"name": name, "profile": "agy", "kind": "agy", "args": [], "env_keys": []}
+            clock = FakeClock()
+            with mock.patch("herdr_review.session.agy.read_state", side_effect=read_opens_confirm_on_retry_send):
+                with self.assertRaises(SessionError) as ctx:
+                    start_single_tab_agent(
+                        herdr=herdr, status=status, run_dir=run_dir, workspace_id="w1", workdir=self.root,
+                        spec=spec, tab_label="dl: agy", env={}, prompt_text="Read handoff.md",
+                        role_label="delegate", log=lambda _: None, on_tab_created=lambda t, p, tid: None,
+                        clock=clock, sleep=clock.sleep,
+                    )
+
+            self.assertIn("no second prompt was sent", str(ctx.exception))
+            self.assertEqual(len(herdr.calls_named("agent_prompt")), 1)
+
+    def test_start_single_tab_agent_pre_retry_working_beats_refusal_and_unreadable_screen_and_skips_mcp(self):
+        tui = "Antigravity CLI 1.6.0\nuser@example.com · Pro\n/repo\n>\n"
+
+        with self.subTest(case="working_with_refusal_text_on_screen"):
+            run_dir = self.root / "agy-working-beats-refusal"
+            run_dir.mkdir(mode=0o700)
+            status = RunStatus.create(run_dir, run_id="dl0122", repo=str(self.root))
+            herdr = FakeHerdr()
+            name = "dl0122-agy"
+            herdr.screens[name] = tui
+            herdr.prompt_errors[name] = ("agent_prompt_stalled", "no activity")
+            write_agy_state(run_dir, name, {"agent_state": "idle", "context_window": 1000000, "seq": 1})
+            orig_read = herdr.agent_read
+            reads = {"n": 0}
+
+            def read_quotes_refusal_while_working(agent, source="visible", lines=60):
+                reads["n"] += 1
+                if reads["n"] == 2:
+                    write_agy_state(run_dir, name, {"agent_state": "working", "context_window": 1000000, "seq": 2})
+                    herdr.screens[name] = AGY_LOGIN_OAUTH
+                return orig_read(agent, source=source, lines=lines)
+
+            herdr.agent_read = read_quotes_refusal_while_working
+            spec = {"name": name, "profile": "agy", "kind": "agy", "args": [], "env_keys": []}
+            clock = FakeClock()
+            tab_id, pane_id = start_single_tab_agent(
+                herdr=herdr, status=status, run_dir=run_dir, workspace_id="w1", workdir=self.root,
+                spec=spec, tab_label="dl: agy", env={}, prompt_text="Read handoff.md",
+                role_label="delegate", log=lambda _: None, on_tab_created=lambda t, p, tid: None,
+                clock=clock, sleep=clock.sleep,
+            )
+            self.assertEqual((tab_id, pane_id), ("w1:t2", "w1:p2"))
+            self.assertEqual(len(herdr.calls_named("agent_prompt")), 1)
+
+        with self.subTest(case="working_with_unreadable_screen"):
+            run_dir = self.root / "agy-working-beats-unreadable"
+            run_dir.mkdir(mode=0o700)
+            status = RunStatus.create(run_dir, run_id="dl0123", repo=str(self.root))
+            herdr = FakeHerdr()
+            name = "dl0123-agy"
+            herdr.reads[name] = [tui, None, None]
+            herdr.prompt_errors[name] = ("agent_prompt_stalled", "no activity")
+            write_agy_state(run_dir, name, {"agent_state": "idle", "context_window": 1000000, "seq": 1})
+            orig_read = herdr.agent_read
+            reads = {"n": 0}
+
+            def read_fails_while_working(agent, source="visible", lines=60):
+                reads["n"] += 1
+                if reads["n"] == 2:
+                    write_agy_state(run_dir, name, {"agent_state": "working", "context_window": 1000000, "seq": 2})
+                return orig_read(agent, source=source, lines=lines)
+
+            herdr.agent_read = read_fails_while_working
+            spec = {"name": name, "profile": "agy", "kind": "agy", "args": [], "env_keys": []}
+            clock = FakeClock()
+            tab_id, pane_id = start_single_tab_agent(
+                herdr=herdr, status=status, run_dir=run_dir, workspace_id="w1", workdir=self.root,
+                spec=spec, tab_label="dl: agy", env={}, prompt_text="Read handoff.md",
+                role_label="delegate", log=lambda _: None, on_tab_created=lambda t, p, tid: None,
+                clock=clock, sleep=clock.sleep,
+            )
+            self.assertEqual((tab_id, pane_id), ("w1:t2", "w1:p2"))
+            self.assertEqual(len(herdr.calls_named("agent_prompt")), 1)
+
+        with self.subTest(case="working_before_mcp_check_skips_mcp_check"):
+            run_dir = self.root / "agy-working-skips-mcp"
+            run_dir.mkdir(mode=0o700)
+            status = RunStatus.create(run_dir, run_id="dl0124", repo=str(self.root))
+            herdr = FakeHerdr()
+            name = "dl0124-agy"
+            herdr.screens[name] = tui
+            herdr.prompt_errors[name] = ("agent_prompt_stalled", "no activity")
+            write_agy_state(run_dir, name, {"agent_state": "idle", "context_window": 1000000, "seq": 1})
+            real_confirm = agy.confirm_prompt
+
+            def confirm_then_working(*args, **kwargs):
+                res = real_confirm(*args, **kwargs)
+                write_agy_state(run_dir, name, {"agent_state": "working", "context_window": 1000000, "seq": 2})
+                return res
+
+            spec = {"name": name, "profile": "agy", "kind": "agy", "args": [], "env_keys": []}
+            clock = FakeClock()
+            with mock.patch("herdr_review.session.agy.confirm_prompt", side_effect=confirm_then_working):
+                tab_id, pane_id = start_single_tab_agent(
+                    herdr=herdr, status=status, run_dir=run_dir, workspace_id="w1", workdir=self.root,
+                    spec=spec, tab_label="dl: agy", env={}, prompt_text="Read handoff.md",
+                    role_label="delegate", log=lambda _: None, on_tab_created=lambda t, p, tid: None,
+                    clock=clock, sleep=clock.sleep,
+                )
+            self.assertEqual((tab_id, pane_id), ("w1:t2", "w1:p2"))
+            self.assertEqual(len(herdr.calls_named("agent_read")), 1)
+            self.assertEqual(len(herdr.calls_named("agent_prompt")), 1)
+
+    def test_start_single_tab_agent_retry_checks_fresh_sensor_against_original_before_state(self):
+        tui = "Antigravity CLI 1.6.0\nuser@example.com · Pro\n/repo\n>\n"
+        cases = (
+            ("working", {"agent_state": "idle", "seq": 1}, {"agent_state": "working", "seq": 2}, None),
+            ("tasks_increased", {"agent_state": "idle", "tasks": 1, "seq": 1}, {"agent_state": "idle", "tasks": 2, "seq": 2}, None),
+            ("error", {"agent_state": "idle", "seq": 1}, {"agent_state": "error", "seq": 2}, "agy entered error state after prompt"),
+        )
+        for idx, (label, before_st, retry_st, expected_err) in enumerate(cases):
+            with self.subTest(case=label):
+                run_dir = self.root / f"agy-retry-race-{label}"
+                run_dir.mkdir(mode=0o700)
+                status = RunStatus.create(run_dir, run_id=f"dl013{idx}", repo=str(self.root))
+                herdr = FakeHerdr()
+                name = f"dl013{idx}-agy"
+                herdr.screens[name] = tui
+                herdr.prompt_errors[name] = ("agent_prompt_stalled", "no activity")
+                write_agy_state(run_dir, name, {"context_window": 1000000, **before_st})
+                orig_read = herdr.agent_read
+                agent_reads = {"n": 0}
+                after_mcp = {"reads": 0}
+                real_read_state = agy.read_state
+
+                def track_agent_read(agent, source="visible", lines=60):
+                    agent_reads["n"] += 1
+                    return orig_read(agent, source=source, lines=lines)
+
+                def late_transition_read_state(rdir, agent):
+                    if agent_reads["n"] >= 2:
+                        after_mcp["reads"] += 1
+                        if after_mcp["reads"] == 2:
+                            write_agy_state(run_dir, name, {"context_window": 1000000, **retry_st})
+                    return real_read_state(rdir, agent)
+
+                herdr.agent_read = track_agent_read
+                spec = {"name": name, "profile": "agy", "kind": "agy", "args": [], "env_keys": []}
+                clock = FakeClock()
+                with mock.patch("herdr_review.session.agy.read_state", side_effect=late_transition_read_state):
+                    if expected_err is None:
+                        tab_id, pane_id = start_single_tab_agent(
+                            herdr=herdr, status=status, run_dir=run_dir, workspace_id="w1", workdir=self.root,
+                            spec=spec, tab_label="dl: agy", env={}, prompt_text="Read handoff.md",
+                            role_label="delegate", log=lambda _: None, on_tab_created=lambda t, p, tid: None,
+                            clock=clock, sleep=clock.sleep,
+                        )
+                        self.assertEqual((tab_id, pane_id), ("w1:t2", "w1:p2"))
+                    else:
+                        with self.assertRaises(SessionError) as ctx:
+                            start_single_tab_agent(
+                                herdr=herdr, status=status, run_dir=run_dir, workspace_id="w1", workdir=self.root,
+                                spec=spec, tab_label="dl: agy", env={}, prompt_text="Read handoff.md",
+                                role_label="delegate", log=lambda _: None, on_tab_created=lambda t, p, tid: None,
+                                clock=clock, sleep=clock.sleep,
+                            )
+                        self.assertIn(expected_err, str(ctx.exception))
+                self.assertEqual(len(herdr.calls_named("agent_prompt")), 1)
+
+    def test_start_single_tab_agent_skips_retry_when_sensor_file_disappears_but_keeps_soft_fallback(self):
+        tui = "Antigravity CLI 1.6.0\nuser@example.com · Pro\n/repo\n>\n"
+
+        with self.subTest(case="readable_sensor_disappears_before_retry"):
+            run_dir = self.root / "agy-disappear-before-retry"
+            run_dir.mkdir(mode=0o700)
+            status = RunStatus.create(run_dir, run_id="dl0140", repo=str(self.root))
+            herdr = FakeHerdr()
+            name = "dl0140-agy"
+            herdr.screens[name] = tui
+            herdr.prompt_errors[name] = ("agent_prompt_stalled", "no activity")
+            write_agy_state(run_dir, name, {"agent_state": "idle", "context_window": 1000000, "seq": 1})
+            orig_read = herdr.agent_read
+            reads = {"n": 0}
+
+            def read_unlinks_state(agent, source="visible", lines=60):
+                reads["n"] += 1
+                if reads["n"] == 2:
+                    agy.state_path(run_dir, name).unlink(missing_ok=True)
+                return orig_read(agent, source=source, lines=lines)
+
+            herdr.agent_read = read_unlinks_state
+            spec = {"name": name, "profile": "agy", "kind": "agy", "args": [], "env_keys": []}
+            clock = FakeClock()
+            logs: list[str] = []
+            with self.assertRaises(SessionError) as ctx:
+                start_single_tab_agent(
+                    herdr=herdr, status=status, run_dir=run_dir, workspace_id="w1", workdir=self.root,
+                    spec=spec, tab_label="dl: agy", env={}, prompt_text="Read handoff.md",
+                    role_label="delegate", log=logs.append, on_tab_created=lambda t, p, tid: None,
+                    clock=clock, sleep=clock.sleep,
+                )
+            self.assertIn("agent_prompt_stalled", str(ctx.exception))
+            self.assertEqual(len(herdr.calls_named("agent_prompt")), 1)
+            self.assertTrue(any("agy state file disappeared before retry" in line for line in logs), logs)
+
+        with self.subTest(case="soft_fallback_without_initial_sensor_still_retries"):
+            run_dir = self.root / "agy-soft-fallback-retry"
+            run_dir.mkdir(mode=0o700)
+            status = RunStatus.create(run_dir, run_id="dl0141", repo=str(self.root))
+            herdr = FakeHerdr()
+            name = "dl0141-agy"
+            herdr.screens[name] = tui
+            orig_prompt = herdr.agent_prompt
+            attempts = {"n": 0}
+
+            def prompt_stalls_then_ok(agent, text, until=None, timeout_ms=None):
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    herdr.prompt_errors[agent] = ("agent_prompt_stalled", "no activity")
+                else:
+                    herdr.prompt_errors.pop(agent, None)
+                return orig_prompt(agent, text, until=until, timeout_ms=timeout_ms)
+
+            herdr.agent_prompt = prompt_stalls_then_ok
+            spec = {"name": name, "profile": "agy", "kind": "agy", "args": [], "env_keys": []}
+            clock = FakeClock()
+            tab_id, pane_id = start_single_tab_agent(
+                herdr=herdr, status=status, run_dir=run_dir, workspace_id="w1", workdir=self.root,
+                spec=spec, tab_label="dl: agy", env={}, prompt_text="Read handoff.md",
+                role_label="delegate", log=lambda _: None, on_tab_created=lambda t, p, tid: None,
+                clock=clock, sleep=clock.sleep,
+            )
+            self.assertEqual((tab_id, pane_id), ("w1:t2", "w1:p2"))
+            self.assertEqual(len(herdr.calls_named("agent_prompt")), 2)
+
+    def test_start_single_tab_agent_logs_unsettled_state_after_settle_cap(self):
+        run_dir = self.root / "agy-unsettled-cap-log"
+        run_dir.mkdir(mode=0o700)
+        status = RunStatus.create(run_dir, run_id="dl0142", repo=str(self.root))
+        herdr = FakeHerdr()
+        name = "dl0142-agy"
+        herdr.screens[name] = "Antigravity CLI 1.6.0\nuser@example.com · Pro\n/repo\n>\n"
+        write_agy_state(run_dir, name, {"agent_state": "authenticating", "context_window": 0, "seq": 1})
+        orig_prompt = herdr.agent_prompt
+
+        def prompt_working(agent, text, until=None, timeout_ms=None):
+            write_agy_state(run_dir, name, {"agent_state": "working", "context_window": 1000000, "seq": 2})
+            return orig_prompt(agent, text, until=until, timeout_ms=timeout_ms)
+
+        herdr.agent_prompt = prompt_working
+        spec = {"name": name, "profile": "agy", "kind": "agy", "args": [], "env_keys": []}
+        clock = FakeClock()
+        logs: list[str] = []
+
+        tab_id, pane_id = start_single_tab_agent(
+            herdr=herdr, status=status, run_dir=run_dir, workspace_id="w1", workdir=self.root,
+            spec=spec, tab_label="dl: agy", env={}, prompt_text="Read handoff.md",
+            role_label="delegate", log=logs.append, on_tab_created=lambda t, p, tid: None,
+            clock=clock, sleep=clock.sleep,
+        )
+        self.assertEqual((tab_id, pane_id), ("w1:t2", "w1:p2"))
+        self.assertEqual(clock.t, 10.0)
+        self.assertIn(
+            f"{name}: agy state did not settle within 10s (agent_state='authenticating', context_window=0); proceeding",
+            logs,
+        )
+
+    def test_start_single_tab_agent_post_retry_refuse_into_dialog_does_not_mislabel_error_or_blocked(self):
+        tui = "Antigravity CLI 1.6.0\nuser@example.com · Pro\n/repo\n>\n"
+        for idx, (case, second_err, write_error_state, expected_code) in enumerate((
+            ("agy_error", None, True, "agy_error"),
+            ("agent_blocked", ("agent_blocked", "blocked by dialog"), False, "agent_blocked"),
+        )):
+            with self.subTest(case=case):
+                run_dir = self.root / f"agy-post-retry-{case}"
+                run_dir.mkdir(mode=0o700)
+                status = RunStatus.create(run_dir, run_id=f"dl015{idx}", repo=str(self.root))
+                herdr = FakeHerdr()
+                name = f"dl015{idx}-agy"
+                herdr.screens[name] = tui
+                write_agy_state(run_dir, name, {"agent_state": "idle", "context_window": 1000000, "seq": 1})
+                orig_prompt = herdr.agent_prompt
+                attempts = {"n": 0}
+
+                def prompt_hook(agent, text, until=None, timeout_ms=None):
+                    attempts["n"] += 1
+                    if attempts["n"] == 1:
+                        herdr.prompt_errors[agent] = ("agent_prompt_stalled", "no activity")
+                    else:
+                        if second_err is not None:
+                            herdr.prompt_errors[agent] = second_err
+                            # Even if confirm appears on disk alongside agent_blocked, it must not be mislabeled as retry stall.
+                            write_agy_state(
+                                run_dir, name,
+                                {"agent_state": "tool_use", "confirm": True, "context_window": 1000000, "seq": 2},
+                            )
+                        else:
+                            herdr.prompt_errors.pop(agent, None)
+                            if write_error_state:
+                                write_agy_state(run_dir, name, {"agent_state": "error", "context_window": 1000000, "seq": 2})
+                    return orig_prompt(agent, text, until=until, timeout_ms=timeout_ms)
+
+                herdr.agent_prompt = prompt_hook
+                real_confirm = agy.confirm_prompt
+
+                def confirm_then_confirm_disk(*args, **kwargs):
+                    res = real_confirm(*args, **kwargs)
+                    if res.outcome == "error":
+                        # Write confirm: True after agy_error so an unguarded _refuse_into_dialog would have mislabeled it.
+                        write_agy_state(
+                            run_dir, name,
+                            {"agent_state": "tool_use", "confirm": True, "context_window": 1000000, "seq": 3},
+                        )
+                    return res
+
+                spec = {"name": name, "profile": "agy", "kind": "agy", "args": [], "env_keys": []}
+                clock = FakeClock()
+                with mock.patch("herdr_review.session.agy.confirm_prompt", side_effect=confirm_then_confirm_disk):
+                    with self.assertRaises(SessionError) as ctx:
+                        start_single_tab_agent(
+                            herdr=herdr, status=status, run_dir=run_dir, workspace_id="w1", workdir=self.root,
+                            spec=spec, tab_label="dl: agy", env={}, prompt_text="Read handoff.md",
+                            role_label="delegate", log=lambda _: None, on_tab_created=lambda t, p, tid: None,
+                            clock=clock, sleep=clock.sleep,
+                        )
+                msg = str(ctx.exception)
+                self.assertIn(expected_code, msg)
+                self.assertNotIn("the retry prompt stalled and agy now waits for a confirmation", msg)
+                self.assertEqual(len(herdr.calls_named("agent_prompt")), 2)
+
+    def test_start_single_tab_agent_fallback_when_sensor_disappears_during_confirm_prompt(self):
+        run_dir = self.root / "agy-session-confirm-fallback"
+        run_dir.mkdir(mode=0o700)
+        status = RunStatus.create(run_dir, run_id="dl0160", repo=str(self.root))
+        herdr = FakeHerdr()
+        name = "dl0160-agy"
+        herdr.screens[name] = "Antigravity CLI 1.6.0\nuser@example.com · Pro\n/repo\n>\n"
+        write_agy_state(run_dir, name, {"agent_state": "idle", "context_window": 1000000, "seq": 1})
+        clock = FakeClock(
+            on_sleep=lambda t: agy.state_path(run_dir, name).unlink(missing_ok=True) if t == 1.0 else None
+        )
+        spec = {"name": name, "profile": "agy", "kind": "agy", "args": [], "env_keys": []}
+        logs: list[str] = []
+
+        tab_id, pane_id = start_single_tab_agent(
+            herdr=herdr, status=status, run_dir=run_dir, workspace_id="w1", workdir=self.root,
+            spec=spec, tab_label="dl: agy", env={}, prompt_text="Read handoff.md",
+            role_label="delegate", log=logs.append, on_tab_created=lambda t, p, tid: None,
+            clock=clock, sleep=clock.sleep,
+        )
+        self.assertEqual((tab_id, pane_id), ("w1:t2", "w1:p2"))
+        self.assertEqual(len(herdr.calls_named("agent_prompt")), 1)
+        self.assertIn(
+            f"{name}: agy state file disappeared during prompt confirmation; going by herdr's status alone",
+            logs,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

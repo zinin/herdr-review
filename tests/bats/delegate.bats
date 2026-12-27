@@ -171,7 +171,7 @@ EOF
   [ "$status" -eq 0 ]
   json_has "$output" 'd["state"]=="working" and "held" not in d'
   grep -q "^tab rename $TAB dl: feat$" "$FAKE_HERDR_LOG"
-  ! grep -q '⏳' "$FAKE_HERDR_LOG"
+  [ "$(grep -c '⏳' "$FAKE_HERDR_LOG")" -eq 0 ]
 
   # Mid-test agy_sensor.prompt list starts at index 0 after default {} prompts
   cat > "$FAKE_HERDR_SCENARIO" <<EOF

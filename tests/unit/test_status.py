@@ -614,6 +614,25 @@ class RunStatusTest(unittest.TestCase):
         self.assertEqual(s.transition_phase(("failed",), "aborted", allowed_phases=delegate_phases), "unknown")
         self.assertFalse((self.run_dir / "status.json").exists())
 
+    def test_stale_non_terminal_save_preserves_concurrent_terminal_transition_while_revival_works(self):
+        for terminal in ("failed", "gone", "collected"):
+            with self.subTest(terminal=terminal):
+                owner = RunStatus.create(self.run_dir)
+                owner.add_agent("hrtest-agy", role="reviewer", kind="agy", state="idle")
+                stale = RunStatus.load(self.run_dir)
+                self.assertTrue(owner.set_agent_state("hrtest-agy", terminal, reason=f"concurrent {terminal}"))
+                self.assertFalse(stale.set_agent_state("hrtest-agy", "working"))
+                disk = RunStatus.load(self.run_dir).agent("hrtest-agy")
+                self.assertEqual((disk["state"], disk["reason"]), (terminal, f"concurrent {terminal}"))
+                self.assertEqual(stale.agent("hrtest-agy")["state"], terminal)
+
+        # Intentional revival where baseline is already terminal still succeeds.
+        owner = RunStatus.create(self.run_dir)
+        owner.add_agent("hrtest-agy", role="reviewer", kind="agy", state="failed", reason="old fail")
+        reviver = RunStatus.load(self.run_dir)
+        self.assertTrue(reviver.set_agent_state("hrtest-agy", "working"))
+        self.assertEqual(RunStatus.load(self.run_dir).agent("hrtest-agy")["state"], "working")
+
     def test_now_iso_format(self):
         self.assertRegex(now_iso(), r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00$")
 
