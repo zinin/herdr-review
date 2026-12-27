@@ -2,6 +2,19 @@
 
 All notable changes to herdr-review will be documented here.
 
+## [0.12.1] - 2026-12-27
+
+### Fixed
+- **Antigravity CLI (`agy`) startup race, false `working` confirmations, and duplicate prompts** (`herdr_review/sensor.py`, `herdr_review/agy.py`, `herdr_review/session.py`, `herdr_review/pool.py`, `herdr_review/launch.py`, `herdr_review/delegate.py`, `herdr_review/status.py`, `herdr_review/cli.py`):
+  - The statusLine sensor (`herdr_review/sensor.py`) now records `context_window` (`context_window.context_window_size`) and a monotonic `last_work_seq` carried across subsequent `idle` writes and preserved even when an older working snapshot arrives out of order.
+  - Both single-tab launches (`launch`, `delegate`) and pool starts (`start-reviewers`, `start-fixer`) now wait via `agy.wait_for_state()` for `agy`'s sensor to report a settled TUI (`context_window > 0` and outside `authenticating`/`initializing`, up to 30 s initial / 10 s subsequent with a 10 s settle cap and 2 s `agent_get` liveness checks, falling back cleanly if the sensor file never appears) before `mcp_check()` and the initial prompt.
+  - Prompt delivery verifies acceptance via `agy.confirm_prompt()` (15 s confirmation window after `herdr` ok, 10 s stall grace after `agent_prompt_stalled`/timeout, stale-snapshot filtering, `last_work_seq` recognition for turns that finish back to `idle` before polling, and `prior_active`/`min_work_seq` guards so an active prior turn finishing never falsely confirms a stalled prompt).
+  - Refuses blind second prompts when `agy` already accepted, finished, entered a confirmation dialog or error state, lost its sensor state file, or changed screen materially; performs at most one safe in-place retry when `agy` stays truly idle on an unchanged screen (retrying baseline `agent_read` once and failing closed when unavailable).
+  - Scopes `agy` login/trust screen refusal in `AgentPool._send_agent_prompt()` to pre-prompt / missing-sensor / `context_window == 0` states so mid-session quoted dialog text never causes false failures.
+  - Tracks `prompt_confirmed` in `AgentPool` so a stalled fixer is not reported as delivered, preserves concurrent `run fail` decisions in `RunStatus._merged` and `AgentPool`, and preserves timeout exit codes (`rc=124`).
+  - `DelegateWorkflow.prompt()` reloads status, refuses `phase == "finished"`, and revives `aborted`/`failed` runs back to `delegated` when a prompt is accepted (clearing `abort_reason`/`finished_at`/`waiting_for_user` and refreshing `latest-delegate`).
+- Updated `tests/fake-herdr/herdr` (simulating `agy` sensor state with incrementing `seq`), `README.md`, `skills/delegate/SKILL.md`, `skills/review/SKILL.md`, and orchestrator/caller prompts (`prompts/orchestrator.md`, `prompts/supervise-reviewers.md`, `prompts/design-caller.md`).
+
 ## [0.12.0] - 2026-12-16
 
 ### Added
