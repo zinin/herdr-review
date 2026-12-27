@@ -23,6 +23,7 @@ from herdr_review.herdr import HerdrResult
 from herdr_review.kinds import OPENCODE_CONFIG_NAME, opencode_config
 from herdr_review.pool import RunnerError
 from herdr_review.session import project_slug
+from herdr_review.status import RunStatus
 from tests.unit.fakeherdr import FakeHerdr
 from tests.unit.test_agy import FakeClock
 
@@ -1361,6 +1362,134 @@ class DelegateTest(unittest.TestCase):
         self.assertEqual(after["phase"], "delegated")
         self.assertIsNone(after["abort_reason"])
         self.assertEqual(herdr.tab_labels["w1:t2"], "dl: demo")
+
+    def test_delegate_workflow_prompt_revival_updates_latest_handles_agy_confirm_failed_and_refuses_finished(self):
+        project_dir = self.runs_dir / project_slug(self.repo)
+        latest_link = project_dir / "latest-delegate"
+
+        # 1) Earlier delegate holds latest-delegate; reviving a newer aborted delegate updates latest-delegate.
+        earlier = launch_delegate(
+            DelegateOptions(profile="codex", mode="subagent", plan=str(self.plan)),
+            self.cfg, self.herdr, self.env, self.repo, self.runner, which=which_ok, run_id="dlrv10",
+        )
+        earlier_dir = Path(earlier["run_dir"])
+        self.assertEqual(os.readlink(latest_link), earlier_dir.name)
+
+        herdr_ab = FakeHerdr()
+        orig_ab_prompt = herdr_ab.agent_prompt
+
+        def always_stall(name, text, until=None, timeout_ms=None):
+            herdr_ab.calls.append(("agent_prompt", name, text, until, timeout_ms))
+            return HerdrResult(False, 1, error_code="agent_prompt_stalled", message="stalled")
+
+        herdr_ab.agent_prompt = always_stall
+        with self.assertRaises(DelegateError):
+            launch_delegate(
+                DelegateOptions(profile="codex", mode="subagent", plan=str(self.plan)),
+                self.cfg, herdr_ab, self.env, self.repo, self.runner, which=which_ok, run_id="dlrv11",
+            )
+        herdr_ab.agent_prompt = orig_ab_prompt
+        aborted_dir = [d for d in project_dir.iterdir() if not d.is_symlink() and d.name.endswith("-dlrv11")][0]
+        # Aborted launch did not replace latest-delegate.
+        self.assertEqual(os.readlink(latest_link), earlier_dir.name)
+
+        wf_ab = DelegateWorkflow(aborted_dir, herdr=herdr_ab, poll_sec=0, sleep=lambda _: None)
+        out_ab = wf_ab.prompt("dlrv11-codex")
+        self.assertEqual(out_ab["state"], "working")
+        self.assertEqual(json.loads((aborted_dir / "status.json").read_text(encoding="utf-8"))["phase"], "delegated")
+        self.assertEqual(os.readlink(latest_link), aborted_dir.name)
+
+        # 2) Reviving an aborted agy delegate whose prompt immediately enters blocked (AGY_CONFIRM_REASON, not held, prompted=True)
+        # transitions aborted -> delegated, updates latest-delegate, and close(force=False) refuses to close it.
+        herdr_agy = FakeHerdr()
+        herdr_agy.screens["dlrv12-agy-dl"] = "Antigravity CLI 1.6.0\nuser@example.com · Pro\n/repo\n>\n"
+        orig_agy_start = herdr_agy.agent_start
+        orig_agy_prompt = herdr_agy.agent_prompt
+
+        def start_writes_idle(name, kind, pane, args, timeout_ms=300000):
+            res = orig_agy_start(name, kind, pane, args, timeout_ms)
+            cand = [d for d in project_dir.iterdir() if not d.is_symlink() and d.name.endswith("-dlrv12")]
+            if cand:
+                sp = agy.state_path(cand[0], name)
+                sp.parent.mkdir(parents=True, exist_ok=True)
+                sp.write_text(json.dumps({"agent_state": "idle", "context_window": 1000000, "seq": 1}), encoding="utf-8")
+            return res
+
+        herdr_agy.agent_start = start_writes_idle
+        herdr_agy.agent_prompt = lambda name, text, until=None, timeout_ms=None: (
+            herdr_agy.calls.append(("agent_prompt", name, text, until, timeout_ms))
+            or HerdrResult(False, 1, error_code="agent_prompt_stalled", message="stalled")
+        )
+        agy_clock = FakeClock()
+        with self.assertRaises(DelegateError):
+            launch_delegate(
+                DelegateOptions(profile="agy-dl", mode="subagent", plan=str(self.plan)),
+                self.cfg, herdr_agy, self.env, self.repo, self.runner, which=which_ok, run_id="dlrv12",
+                clock=agy_clock, sleep=agy_clock.sleep,
+            )
+        agy_dir = [d for d in project_dir.iterdir() if not d.is_symlink() and d.name.endswith("-dlrv12")][0]
+        self.assertEqual(json.loads((agy_dir / "status.json").read_text(encoding="utf-8"))["phase"], "aborted")
+        self.assertEqual(os.readlink(latest_link), aborted_dir.name)
+
+        def prompt_opens_confirm(name, text, until=None, timeout_ms=None):
+            sp = agy.state_path(agy_dir, name)
+            sp.write_text(
+                json.dumps({"agent_state": "tool_use", "confirm": True, "context_window": 1000000, "seq": 2}),
+                encoding="utf-8",
+            )
+            return orig_agy_prompt(name, text, until=until, timeout_ms=timeout_ms)
+
+        herdr_agy.agent_prompt = prompt_opens_confirm
+        wf_agy_clock = FakeClock()
+        wf_agy = DelegateWorkflow(agy_dir, herdr=herdr_agy, poll_sec=0, clock=wf_agy_clock, sleep=wf_agy_clock.sleep)
+        out_agy = wf_agy.prompt("dlrv12-agy-dl")
+        self.assertEqual((out_agy["state"], out_agy["reason"]), ("blocked", "agy waits for a confirmation"))
+        self.assertNotIn("held", out_agy)
+        agy_disk = json.loads((agy_dir / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(agy_disk["phase"], "delegated")
+        self.assertIsNone(agy_disk["abort_reason"])
+        self.assertTrue(agy_disk["agents"]["dlrv12-agy-dl"]["prompted"])
+        self.assertEqual(os.readlink(latest_link), agy_dir.name)
+        with self.assertRaises(RunnerError) as close_ctx:
+            wf_agy.close(force=False, environ=self.env)
+        self.assertIn("phase delegated", str(close_ctx.exception))
+
+        # 3) Reviving a failed delegate transitions failed -> delegated, clears finished_at & abort_reason,
+        # updates latest-delegate, and allows subsequent finish().
+        herdr_fail = FakeHerdr()
+        res_fail = launch_delegate(
+            DelegateOptions(profile="codex", mode="subagent", plan=str(self.plan)),
+            self.cfg, herdr_fail, self.env, self.repo, self.runner, which=which_ok, run_id="dlrv13",
+        )
+        fail_dir = Path(res_fail["run_dir"])
+        wf_fail = DelegateWorkflow(fail_dir, herdr=herdr_fail, poll_sec=0, sleep=lambda _: None)
+        wf_fail.fail("dlrv13-codex", "missing tool")
+        # Point latest-delegate back to earlier_dir and seed an abort_reason to confirm both get updated/cleared.
+        latest_link.unlink()
+        latest_link.symlink_to(earlier_dir.name)
+        st_fail = RunStatus.load(fail_dir)
+        st_fail.set("abort_reason", "stale abort")
+        st_fail.save()
+        self.assertIsNotNone(json.loads((fail_dir / "status.json").read_text(encoding="utf-8"))["finished_at"])
+
+        out_fail_rev = wf_fail.prompt("dlrv13-codex")
+        self.assertEqual(out_fail_rev["state"], "working")
+        rev_disk = json.loads((fail_dir / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(rev_disk["phase"], "delegated")
+        self.assertIsNone(rev_disk["finished_at"])
+        self.assertIsNone(rev_disk["abort_reason"])
+        self.assertFalse(rev_disk["waiting_for_user"])
+        self.assertEqual(os.readlink(latest_link), fail_dir.name)
+
+        fin = wf_fail.finish()
+        self.assertEqual(fin["phase"], "finished")
+
+        # 4) Calling prompt() on a finished delegate raises RunnerError without calling herdr.agent_prompt.
+        prompts_before = len(herdr_fail.calls_named("agent_prompt"))
+        with self.assertRaises(RunnerError) as fin_ctx:
+            wf_fail.prompt("dlrv13-codex")
+        self.assertIn("already finished", str(fin_ctx.exception))
+        self.assertEqual(len(herdr_fail.calls_named("agent_prompt")), prompts_before)
 
 
 if __name__ == "__main__":

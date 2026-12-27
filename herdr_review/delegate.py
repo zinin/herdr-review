@@ -14,7 +14,7 @@ from . import PROMPTS_DIR, __version__, agy, gitutil
 from .config import LAUNCH_ENV_PREFIX, Config
 from .herdr import Herdr
 from .kinds import left_out_add_dirs, startup_env
-from .pool import AgentPool, RunnerError
+from .pool import AGY_CONFIRM_REASON, AgentPool, RunnerError
 from .render import render_file, runner_cmd
 from .scope import kind_rules
 from .session import (
@@ -584,14 +584,29 @@ class DelegateWorkflow(AgentPool):
         return out
 
     def prompt(self, name: str, file: str | None = None, retry: bool = False) -> dict:
+        self._reload()
+        if self.status.data.get("phase") == "finished":
+            raise RunnerError(f"delegate run {self.run_id} is already finished; launch a new delegation instead")
         out = super().prompt(name, file=file, retry=retry)
-        if not out.get("held") and out.get("state") == "working" and self.status.data.get("phase") == "aborted":
-            self.status.transition_phase(
-                ("aborted",),
+        accepted = not out.get("held") and (
+            out.get("state") == "working"
+            or (
+                out.get("state") == "blocked"
+                and out.get("reason") == AGY_CONFIRM_REASON
+                and bool(self.status.agent(name).get("prompted"))
+            )
+        )
+        if accepted:
+            found = self.status.transition_phase(
+                ("aborted", "failed"),
                 "delegated",
                 allowed_phases=self.spec.phases,
-                fields={"abort_reason": None},
+                fields={"abort_reason": None, "finished_at": None, "waiting_for_user": False},
             )
+            if found is None:
+                warn = update_latest_link(self.run_dir.parent, self.run_dir, "delegate")
+                if warn:
+                    self.log(warn)
         return out
 
     def start_reviewers(self) -> dict:
