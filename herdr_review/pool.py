@@ -15,6 +15,7 @@ from . import PROMPTS_DIR, agy, exclusive, gitutil
 from .config import ConfigError, is_secretish, launch_environ, load_config
 from .dialogs import (
     MCP_UNCHECKED,
+    REFUSALS,
     SCREEN_LINES,
     codex_session_ready,
     codex_update_complete,
@@ -22,6 +23,7 @@ from .dialogs import (
     codex_update_started,
     grok_background,
     mcp_check,
+    recognize,
     resolve_startup_dialog,
     screen_changed_materially,
 )
@@ -805,6 +807,19 @@ class AgentPool:
             return self._set_state(name, "idle", generation=generation)
         return self._set_state(name, "blocked-start", reason=blocked, generation=generation)
 
+    def _agy_screen_refusal_allowed(self, name: str, state: dict | None) -> bool:
+        """Whether agy login/trust phrase detection on visible screen may fail <name>.
+
+        Allowed before the first prompt, without a sensor state file, or while context_window is 0;
+        once a session is active (prompted with context_window > 0), visible text may quote dialog phrases.
+        """
+        if not self.status.agent(name).get("prompted"):
+            return True
+        if state is None:
+            return True
+        cw = state.get("context_window")
+        return isinstance(cw, int) and not isinstance(cw, bool) and cw == 0
+
     def _send_agent_prompt(
         self,
         name: str,
@@ -862,6 +877,11 @@ class AgentPool:
             if agy.confirms(latest_state):
                 self.log(f"{name}: {AGY_CONFIRM_REASON}; nothing sent")
                 return HerdrResult(False, 1, error_code="agy_held", message=AGY_CONFIRM_REASON)
+            if before_screen is not None and self._agy_screen_refusal_allowed(name, latest_state):
+                found = recognize(before_screen, kind="agy")
+                if found is not None and found[0] in REFUSALS:
+                    self.log(f"{name}: startup dialog refused before prompt: {REFUSALS[found[0]]}")
+                    return HerdrResult(False, 1, error_code="agy_refusal_before_prompt", message=REFUSALS[found[0]])
             before_state = latest_state
             can_retry_state = allow_agy_retry and (
                 before_state is None or agy.prompt_status(before_state) in ("idle", "error")
@@ -952,9 +972,11 @@ class AgentPool:
             if resolved is not None:
                 return resolved
             if again.refusal:
-                self.log(f"{name}: startup dialog refused after stalled prompt: {again.refusal}")
-                return HerdrResult(False, 1, error_code="agy_refusal", message=again.refusal)
-            if not again.resolved:
+                if self._agy_screen_refusal_allowed(name, self._agy_state(name)):
+                    self.log(f"{name}: startup dialog refused after stalled prompt: {again.refusal}")
+                    return HerdrResult(False, 1, error_code="agy_refusal", message=again.refusal)
+                self.log(f"{name}: dialog phrase seen on screen after stalled prompt mid-session; not retrying")
+            elif not again.resolved:
                 self.log(f"{name}: screen could not be read after stalled prompt; not retrying")
             elif (
                 before_screen is not None
@@ -1056,6 +1078,9 @@ class AgentPool:
         elif code == "agy_held":
             if a["state"] not in TERMINAL_STATES and a["state"] not in ("blocked", "blocked-start"):
                 self._set_state(name, "blocked", reason=AGY_CONFIRM_REASON, generation=generation)
+        elif code == "agy_refusal_before_prompt":
+            if self._set_state(name, "failed", reason=r.message, last_screen=self._last_screen(name), generation=generation):
+                self._stop_queue_holder(agent=name)
         elif code in ("agy_error", "agy_refusal"):
             a["prompted"] = True
             if self._set_state(name, "failed", reason=r.message, last_screen=self._last_screen(name), generation=generation):
@@ -1567,7 +1592,7 @@ class AgentPool:
                 r,
                 generation=generation,
                 revive_terminal=revive_terminal,
-                spend_retry=retry and r.error_code != "agy_held",
+                spend_retry=retry and r.error_code not in ("agy_held", "agy_refusal_before_prompt"),
             )
             if r.error_code == "agy_held":
                 return {"name": name, **self._summary(name), "held": AGY_CONFIRM_REASON}
@@ -1748,7 +1773,7 @@ class AgentPool:
                             n,
                             r,
                             generation=generation,
-                            spend_collect_retry=r.error_code != "agy_held",
+                            spend_collect_retry=r.error_code not in ("agy_held", "agy_refusal_before_prompt"),
                         )
                     if self.status.agent(n)["state"] in TERMINAL_STATES:
                         failed[n] = self.status.agent(n).get("reason") or self.status.agent(n)["state"]

@@ -6,10 +6,12 @@ from pathlib import Path
 from unittest import mock
 
 from herdr_review import PACKAGE_ROOT, gitutil
+from herdr_review.dialogs import AGY_LOGIN_REFUSAL, AGY_TRUST_REFUSAL
 from herdr_review.herdr import HerdrResult
 from herdr_review.runner import DRIFT_NOTHING_NEW_OR_GONE, Runner, retry_text
 from tests.unit.fakeherdr import FakeHerdr
 from tests.unit.test_agy import FakeClock
+from tests.unit.test_dialogs import AGY_LOGIN_METHOD, AGY_TRUST_SCREEN
 from tests.unit.test_runner_start import RunnerBase, git, make_run, write_agy_state
 from tests.unit.test_runner_wait import LiveWrappers, register_wrapper
 
@@ -856,6 +858,107 @@ class AgyPromptTest(RunnerBase):
         a = self.r.status.agent(self.n)
         self.assertEqual((a["state"], a["reason"], int(a.get("collect_retries", 0))),
                          ("blocked", "agy waits for a confirmation", 0))
+
+    def test_fixer_login_or_trust_screen_before_first_prompt_is_refused_without_sending(self):
+        tui = "Antigravity CLI 1.6.0\nuser@example.com · Pro\n/repo\n>\n"
+        for label, dialog_screen, expected_refusal in (
+            ("login", AGY_LOGIN_METHOD, AGY_LOGIN_REFUSAL),
+            ("trust", AGY_TRUST_SCREEN, AGY_TRUST_REFUSAL),
+        ):
+            with self.subTest(dialog=label):
+                run_dir = make_run(self.root / f"fixer-before-{label}", self.repo, reviewers=("codex",), fixer="agy")
+                herdr = FakeHerdr()
+                herdr.tab_labels["w1:t1"] = "rv-hrtest: orch"
+                herdr.screens["hrtest-fixer"] = tui
+                write_agy_state(run_dir, "hrtest-fixer", agent_state="idle", context_window=1000000, seq=1)
+                clock = FakeClock()
+                r = Runner(run_dir, herdr=herdr, poll_sec=0, clock=clock, sleep=clock.sleep)
+                r.start_reviewers()
+                fx = r.start_fixer()
+                self.assertEqual(fx["state"], "idle")
+
+                # Login or trust dialog appears between start-fixer and the first run prompt --file.
+                herdr.screens["hrtest-fixer"] = dialog_screen
+                herdr.pane_screens["w1:p3"] = dialog_screen
+                task = run_dir / "fix-auto.md"
+                task.write_text("fix\n", encoding="utf-8")
+                out = r.prompt("hrtest-fixer", file=str(task), retry=True)
+                self.assertEqual((out["state"], out["reason"]), ("failed", expected_refusal))
+                self.assertNotIn("held", out)
+                self.assertEqual([c for c in herdr.calls_named("agent_prompt") if c[1] == "hrtest-fixer"], [])
+                disk = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))["agents"]["hrtest-fixer"]
+                self.assertFalse(disk["prompted"])
+                self.assertEqual(disk["retries"], 0)
+                self.assertEqual(disk["last_screen"], dialog_screen)
+                log_text = (run_dir / "runner.log").read_text(encoding="utf-8")
+                self.assertIn(f"hrtest-fixer: startup dialog refused before prompt: {expected_refusal}", log_text)
+
+    def test_mid_session_quoted_dialog_phrases_are_not_refused_and_stall_without_failing(self):
+        for label, quoted_screen in (
+            ("quoted_login", f"Reviewing dialogs.py:\n{AGY_LOGIN_METHOD}\n>\n"),
+            ("quoted_trust", f"Reviewing dialogs.py:\n{AGY_TRUST_SCREEN}\n>\n"),
+        ):
+            with self.subTest(case=label):
+                # Reviewer is already prompted with context_window=1000000 (setUp).
+                self.r.status.set_agent_state(self.n, "idle")
+                write_agy_state(self.run_dir, self.n, agent_state="idle", context_window=1000000, seq=10)
+                self.herdr.screens[self.n] = quoted_screen
+                before = self.prompts()
+
+                # 1) Mid-session prompt succeeds when sensor turns working (not refused before prompt).
+                orig_prompt = self.herdr.agent_prompt
+
+                def prompt_working(name, text, until=None, timeout_ms=None):
+                    if name == self.n:
+                        write_agy_state(self.run_dir, self.n, agent_state="working", context_window=1000000, seq=11)
+                    return orig_prompt(name, text, until=until, timeout_ms=timeout_ms)
+
+                self.herdr.agent_prompt = prompt_working
+                try:
+                    out_ok = self.r.prompt(self.n)
+                finally:
+                    self.herdr.agent_prompt = orig_prompt
+                self.assertEqual(out_ok["state"], "working")
+                self.assertEqual(self.prompts(), before + 1)
+
+                # 2) Mid-session stall with quoted phrase on screen stays prompt_stalled without retrying or failing.
+                self.r.status.set_agent_state(self.n, "idle")
+                write_agy_state(self.run_dir, self.n, agent_state="idle", context_window=1000000, seq=12)
+                self.herdr.prompt_errors[self.n] = ("agent_prompt_stalled", "no activity")
+                before_stall = self.prompts()
+                out_stall = self.r.prompt(self.n)
+                self.assertEqual(out_stall["state"], "prompt_stalled")
+                self.assertEqual(self.prompts(), before_stall + 1)
+                log_text = (self.run_dir / "runner.log").read_text(encoding="utf-8")
+                self.assertIn(
+                    f"{self.n}: dialog phrase seen on screen after stalled prompt mid-session; not retrying",
+                    log_text,
+                )
+                self.assertNotIn("screen could not be read after stalled prompt", log_text)
+
+    def test_mid_session_zero_context_window_with_login_screen_is_refused_without_spending_quotas(self):
+        # 1) prompt(..., retry=True) refuses without sending or spending retries when context_window == 0.
+        self.r.status.set_agent_state(self.n, "idle")
+        write_agy_state(self.run_dir, self.n, agent_state="idle", context_window=0, seq=20)
+        self.herdr.screens[self.n] = AGY_LOGIN_METHOD
+        self.herdr.pane_screens["w1:p2"] = AGY_LOGIN_METHOD
+        before = self.prompts()
+        out = self.r.prompt(self.n, retry=True)
+        self.assertEqual((out["state"], out["reason"]), ("failed", AGY_LOGIN_REFUSAL))
+        self.assertNotIn("held", out)
+        self.assertEqual(self.prompts(), before)
+        self.assertEqual(int(self.r.status.agent(self.n).get("retries", 0)), 0)
+
+        # 2) collect() retry also refuses without sending or consuming collect_retries when context_window == 0.
+        self.r.status.set_agent_state(self.n, "done")
+        self.herdr.agent_status[self.n] = ["done"]
+        write_agy_state(self.run_dir, self.n, agent_state="idle", context_window=0, seq=21)
+        before_collect = self.prompts()
+        collected = self.r.collect()
+        self.assertEqual(collected["failed"], {self.n: AGY_LOGIN_REFUSAL})
+        self.assertEqual(collected["pending"], [])
+        self.assertEqual(self.prompts(), before_collect)
+        self.assertEqual(int(self.r.status.agent(self.n).get("collect_retries", 0)), 0)
 
     def test_collect_neither_reprompts_nor_fails_a_busy_agy_reviewer(self):
         self.r.status.set_agent_state(self.n, "idle")
