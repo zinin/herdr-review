@@ -36,8 +36,12 @@ class SensorTest(unittest.TestCase):
         data = self.stored()
         self.assertEqual(
             set(data),
-            {"agent_state", "confirm", "tasks", "pending_input", "subagents", "context_window", "at", "seq"},
+            {
+                "agent_state", "confirm", "tasks", "pending_input", "subagents",
+                "context_window", "at", "seq", "last_work_seq",
+            },
         )
+        self.assertEqual(data["last_work_seq"], data["seq"])
         self.assertEqual(
             {k: data[k] for k in IDLE},
             {"agent_state": "tool_use", "confirm": True, "tasks": 2, "pending_input": 1, "subagents": 1,
@@ -71,7 +75,40 @@ class SensorTest(unittest.TestCase):
     def test_an_older_run_never_overwrites_a_newer_state(self):
         sensor.write_state(self.state, IDLE, seq=200)
         sensor.write_state(self.state, {**IDLE, "agent_state": "working"}, seq=100)
-        self.assertEqual(self.stored()["agent_state"], "idle")
+        data = self.stored()
+        self.assertEqual(data["agent_state"], "idle")
+        self.assertEqual(data["seq"], 200)
+        self.assertEqual(data["last_work_seq"], 100)
+
+    def test_last_work_seq_is_recorded_carried_and_preserved_out_of_order(self):
+        # Startup and idle writes do not record last_work_seq.
+        sensor.write_state(self.state, {**IDLE, "agent_state": "initializing"}, seq=10)
+        self.assertNotIn("last_work_seq", self.stored())
+        sensor.write_state(self.state, {**IDLE, "context_window": 1000000}, seq=20)
+        self.assertNotIn("last_work_seq", self.stored())
+
+        # Active work records last_work_seq and subsequent idle carries it forward.
+        sensor.write_state(self.state, {**IDLE, "agent_state": "thinking", "context_window": 1000000}, seq=30)
+        self.assertEqual(self.stored()["last_work_seq"], 30)
+        sensor.write_state(self.state, {**IDLE, "context_window": 1000000}, seq=40)
+        data = self.stored()
+        self.assertEqual((data["agent_state"], data["seq"], data["last_work_seq"]), ("idle", 40, 30))
+
+        # Out-of-order late working snapshot updates last_work_seq without reverting newer idle state.
+        sensor.write_state(self.state, {**IDLE, "context_window": 1000000}, seq=60)
+        sensor.write_state(self.state, {**IDLE, "agent_state": "streaming", "context_window": 1000000}, seq=50)
+        data = self.stored()
+        self.assertEqual((data["agent_state"], data["seq"], data["last_work_seq"]), ("idle", 60, 50))
+
+        # An even older working snapshot never lowers last_work_seq.
+        sensor.write_state(self.state, {**IDLE, "agent_state": "working", "context_window": 1000000}, seq=35)
+        self.assertEqual(self.stored()["last_work_seq"], 50)
+
+        # Legacy working file without last_work_seq still carries its seq forward on the next idle write.
+        self.state.write_text(json.dumps({**IDLE, "agent_state": "working", "seq": 70}))
+        sensor.write_state(self.state, {**IDLE, "context_window": 1000000}, seq=80)
+        data = self.stored()
+        self.assertEqual((data["agent_state"], data["seq"], data["last_work_seq"]), ("idle", 80, 70))
 
     def test_the_chained_status_line_gets_the_payload_and_only_its_first_line_shows(self):
         self.assertEqual(self.run_sensor(PAYLOAD, "--chain", "cat")[1], json.dumps(PAYLOAD) + "\n")

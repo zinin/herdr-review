@@ -2513,6 +2513,45 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(len(herdr.calls_named("agent_prompt")), 1)
         self.assertIn(f"{name}: agy sensor was already active before stalled prompt; not retrying", logs)
 
+    def test_start_single_tab_agent_accepts_fast_turn_that_returned_to_idle_before_confirm(self):
+        from herdr_review import sensor
+
+        run_dir = self.root / "agy-session-fast-turn"
+        run_dir.mkdir(mode=0o700)
+        status = RunStatus.create(run_dir, run_id="dl0162", repo=str(self.root))
+        herdr = FakeHerdr()
+        name = "dl0162-agy"
+        herdr.screens[name] = "Antigravity CLI 1.6.0\nuser@example.com · Pro\n/repo\n>\n"
+        state_file = agy.state_path(run_dir, name)
+        idle_doc = {"agent_state": "idle", "confirm": False, "tasks": 0, "pending_input": 0,
+                    "subagents": 0, "context_window": 1000000}
+        sensor.write_state(state_file, idle_doc, seq=10)
+
+        orig_prompt = herdr.agent_prompt
+
+        def fast_turn_prompt(agent_name, text, **kw):
+            sensor.write_state(state_file, {**idle_doc, "agent_state": "thinking"}, seq=11)
+            sensor.write_state(state_file, idle_doc, seq=12)
+            herdr.screens[name] = (
+                "Antigravity CLI 1.6.0\nuser@example.com · Pro\n/repo\n"
+                "Completed quick turn.\nDone.\nMore output.\n>\n"
+            )
+            return orig_prompt(agent_name, text, **kw)
+
+        herdr.agent_prompt = fast_turn_prompt
+        spec = {"name": name, "profile": "agy", "kind": "agy", "args": [], "env_keys": []}
+        clock = FakeClock()
+
+        tab_id, pane_id = start_single_tab_agent(
+            herdr=herdr, status=status, run_dir=run_dir, workspace_id="w1", workdir=self.root,
+            spec=spec, tab_label="dl: agy", env={}, prompt_text="Read handoff.md",
+            role_label="delegate", log=lambda _: None, on_tab_created=lambda t, p, tid: None,
+            clock=clock, sleep=clock.sleep,
+        )
+        self.assertEqual((tab_id, pane_id), ("w1:t2", "w1:p2"))
+        self.assertEqual(len(herdr.calls_named("agent_prompt")), 1)
+        self.assertEqual(clock.t, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

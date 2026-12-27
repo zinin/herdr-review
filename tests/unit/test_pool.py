@@ -1071,6 +1071,57 @@ class AgentPoolTest(unittest.TestCase):
         self.assertEqual(len(self.herdr.calls_named("agent_prompt")), 1)
         self.assertEqual(clock.t, 10.0)
 
+    def test_send_agent_prompt_accepts_fast_turn_and_preserves_followup_retry(self):
+        from herdr_review import sensor
+
+        rv_dir = make_pool_run(self.root / "agy_fast_turn", self.repo, run_kind="review", reviewers=("agy",))
+        self.herdr.tab_labels["w1:t1"] = "rv-hrtest: orch"
+        st = RunStatus.load(rv_dir)
+        st.add_agent("hrtest-agy", role="reviewer", profile="agy", kind="agy", state="idle", tab="w1:t2", pane="w1:p2")
+        tui = "Antigravity CLI 1.6.0\nuser@example.com · Pro\n/repo\n>\n"
+        self.herdr.screens["hrtest-agy"] = tui
+        state_file = agy.state_path(rv_dir, "hrtest-agy")
+        idle_doc = {"agent_state": "idle", "confirm": False, "tasks": 0, "pending_input": 0,
+                    "subagents": 0, "context_window": 1000000}
+        sensor.write_state(state_file, idle_doc, seq=10)
+
+        # Turn 1 completes before confirm_prompt runs (working -> idle).
+        orig_prompt = self.herdr.agent_prompt
+
+        def turn1_prompt(agent_name, text, **kw):
+            sensor.write_state(state_file, {**idle_doc, "agent_state": "thinking"}, seq=11)
+            sensor.write_state(state_file, idle_doc, seq=12)
+            return orig_prompt(agent_name, text, **kw)
+
+        self.herdr.agent_prompt = turn1_prompt
+        clock1 = AgyFakeClock()
+        pool1 = self.make_pool(rv_dir, clock=clock1, sleep=clock1.sleep)
+        out1 = pool1.prompt("hrtest-agy")
+        self.assertEqual(out1["state"], "working")
+        self.assertEqual(len(self.herdr.calls_named("agent_prompt")), 1)
+        self.assertEqual(clock1.t, 0.0)
+
+        # Turn 2: before_state still carries last_work_seq=11 from turn 1, yet if turn 2 is dropped
+        # (herdr ok while sensor stays idle at seq=13), it must still stall and retry once.
+        calls = 0
+
+        def turn2_prompt(agent_name, text, **kw):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                sensor.write_state(state_file, idle_doc, seq=13)
+            else:
+                sensor.write_state(state_file, {**idle_doc, "agent_state": "thinking"}, seq=14)
+            return orig_prompt(agent_name, text, **kw)
+
+        self.herdr.agent_prompt = turn2_prompt
+        clock2 = AgyFakeClock()
+        pool2 = self.make_pool(rv_dir, clock=clock2, sleep=clock2.sleep)
+        out2 = pool2.prompt("hrtest-agy")
+        self.assertEqual(out2["state"], "working")
+        self.assertEqual(calls, 2)
+        self.assertEqual(clock2.t, agy.PROMPT_CONFIRM_SEC)
+
 
 if __name__ == "__main__":
     unittest.main()

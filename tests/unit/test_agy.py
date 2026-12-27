@@ -800,7 +800,7 @@ class ConfirmPromptTest(unittest.TestCase):
             res = agy.confirm_prompt(
                 self.run_dir, self.agent, herdr_ok=False, before_state=before, clock=clock, sleep=clock.sleep,
             )
-            self.assertEqual(res, agy.PromptCheck("working", new_turn))
+            self.assertEqual(res, agy.PromptCheck("working", new_turn, min_work_seq=5))
             self.assertEqual(clock.t, 1.0)
 
         with self.subTest(case="herdr_ok_working_seq_tick_still_returns_working"):
@@ -882,11 +882,14 @@ class ConfirmPromptTest(unittest.TestCase):
         )
         mid_idle = {"agent_state": "idle", "seq": 6, "pending_input": 0}
         after_idle = agy.check_before_retry(mid_idle, before_state=before_active, prior_active=True)
-        self.assertEqual(after_idle, agy.PreRetryCheck("idle", mid_idle, False, False))
+        self.assertEqual(after_idle, agy.PreRetryCheck("idle", mid_idle, False, False, min_work_seq=6))
         new_work = {"agent_state": "working", "seq": 7, "pending_input": 0}
         self.assertEqual(
-            agy.check_before_retry(new_work, before_state=before_active, prior_active=after_idle.prior_active),
-            agy.PreRetryCheck("working", new_work, False, False),
+            agy.check_before_retry(
+                new_work, before_state=before_active, prior_active=after_idle.prior_active,
+                min_work_seq=after_idle.min_work_seq,
+            ),
+            agy.PreRetryCheck("working", new_work, False, False, min_work_seq=6),
         )
 
         # missing depends on had_sensor
@@ -904,6 +907,91 @@ class ConfirmPromptTest(unittest.TestCase):
             agy.check_before_retry(dict(before_idle), before_state=before_idle, had_sensor=True),
             agy.PreRetryCheck("idle", before_idle, False, False),
         )
+
+    def test_sensor_non_work_states_match_agy_startup_states(self):
+        from herdr_review import sensor
+
+        self.assertEqual(sensor._NON_WORK_STATES, frozenset({"", "idle", "error"}) | agy.STARTUP_STATES)
+
+    def test_prompt_status_recognizes_completed_turn_via_last_work_seq(self):
+        before = {"agent_state": "idle", "seq": 100, "last_work_seq": 90}
+        # Completed turn: idle snapshot carrying last_work_seq > before.seq
+        completed = {"agent_state": "idle", "seq": 102, "last_work_seq": 101}
+        self.assertEqual(agy.prompt_status(completed, before_state=before), "working")
+        # Stale last_work_seq from earlier turn stays idle even on a newer idle refresh
+        refreshed_idle = {"agent_state": "idle", "seq": 105, "last_work_seq": 90}
+        self.assertEqual(agy.prompt_status(refreshed_idle, before_state=before), "idle")
+        # Standalone classification (before_state=None, min_work_seq=None) stays idle for follow-up retry eligibility
+        self.assertEqual(agy.prompt_status(completed), "idle")
+        # Error and confirm still take precedence over last_work_seq
+        errored = {"agent_state": "error", "seq": 102, "last_work_seq": 101}
+        self.assertEqual(agy.prompt_status(errored, before_state=before), "error")
+        confirming = {"agent_state": "idle", "confirm": True, "seq": 102, "last_work_seq": 101}
+        self.assertEqual(agy.prompt_status(confirming, before_state=before), "confirm")
+        # Startup state never counts as completed work
+        startup = {"agent_state": "initializing", "seq": 102, "last_work_seq": 101}
+        self.assertEqual(agy.prompt_status(startup, before_state=before), "idle")
+
+    def test_confirm_prompt_accepts_fast_turn_finished_before_poll(self):
+        before = {"agent_state": "idle", "seq": 100}
+        completed = {"agent_state": "idle", "seq": 102, "last_work_seq": 101}
+
+        for herdr_ok in (True, False):
+            with self.subTest(herdr_ok=herdr_ok):
+                self.write_state(completed)
+                clock = FakeClock()
+                res = agy.confirm_prompt(
+                    self.run_dir, self.agent, herdr_ok=herdr_ok, before_state=before,
+                    clock=clock, sleep=clock.sleep,
+                )
+                self.assertEqual(res, agy.PromptCheck("working", completed))
+                self.assertEqual(clock.t, 0.0)
+
+        with self.subTest(case="no_before_state_sensor_appears_after_fast_turn"):
+            self.write_state({"agent_state": "idle", "seq": 2, "last_work_seq": 1})
+            clock = FakeClock()
+            res = agy.confirm_prompt(
+                self.run_dir, self.agent, herdr_ok=True, before_state=None, clock=clock, sleep=clock.sleep,
+            )
+            self.assertEqual(res.outcome, "working")
+            self.assertEqual(clock.t, 0.0)
+
+        with self.subTest(case="error_to_work_to_error_between_polls_clears_prior_error"):
+            before_err = {"agent_state": "error", "seq": 5}
+            new_err = {"agent_state": "error", "seq": 7, "last_work_seq": 6}
+            self.write_state(new_err)
+            clock = FakeClock()
+            res = agy.confirm_prompt(
+                self.run_dir, self.agent, herdr_ok=True, before_state=before_err, clock=clock, sleep=clock.sleep,
+            )
+            self.assertEqual(res, agy.PromptCheck("error", new_err))
+            self.assertEqual(clock.t, 0.0)
+
+        with self.subTest(case="prior_active_old_turn_finishing_does_not_falsely_confirm_stall"):
+            before_active = {"agent_state": "working", "seq": 4, "last_work_seq": 4}
+            old_finished = {"agent_state": "idle", "seq": 6, "last_work_seq": 5}
+            self.write_state(old_finished)
+            clock = FakeClock()
+            res = agy.confirm_prompt(
+                self.run_dir, self.agent, herdr_ok=False, before_state=before_active,
+                clock=clock, sleep=clock.sleep,
+            )
+            self.assertEqual(res, agy.PromptCheck("stalled", old_finished, min_work_seq=6))
+            self.assertEqual(clock.t, 10.0)
+            # Passing min_work_seq to check_before_retry also refuses the finished old turn, but accepts a new turn
+            self.assertEqual(
+                agy.check_before_retry(
+                    old_finished, before_state=before_active, prior_active=False, min_work_seq=res.min_work_seq,
+                ).outcome,
+                "idle",
+            )
+            new_finished = {"agent_state": "idle", "seq": 8, "last_work_seq": 7}
+            self.assertEqual(
+                agy.check_before_retry(
+                    new_finished, before_state=before_active, prior_active=False, min_work_seq=res.min_work_seq,
+                ).outcome,
+                "working",
+            )
 
 
 if __name__ == "__main__":

@@ -913,8 +913,9 @@ def _prompt_once_single_tab(
     orig_prior_error: bool = False,
     orig_prior_active: bool = False,
     orig_had_sensor: bool = False,
+    orig_min_work_seq: int | None = None,
     stalled_result: HerdrResult | None = None,
-) -> tuple[HerdrResult, dict | None, dict | None, bool, bool, bool]:
+) -> tuple[HerdrResult, dict | None, dict | None, bool, bool, bool, int | None]:
     before_state = agy.read_state(run_dir, spec["name"]) if spec["kind"] == "agy" else None
     if spec["kind"] == "agy":
         if is_retry:
@@ -924,10 +925,11 @@ def _prompt_once_single_tab(
                 prior_error=orig_prior_error,
                 prior_active=orig_prior_active,
                 had_sensor=orig_before_state is not None or orig_had_sensor,
+                min_work_seq=orig_min_work_seq,
             )
             if pre.outcome == "working":
                 log(f"{spec['name']}: agy sensor reports new work before retry; not sending a second prompt")
-                return HerdrResult(True, 0), before_state, None, False, orig_had_sensor, False
+                return HerdrResult(True, 0), before_state, None, False, orig_had_sensor, False, pre.min_work_seq
             if pre.outcome == "confirm":
                 _refuse_into_dialog(spec, role_label, tab_id, run_dir, retry=True, state=pre.state)
             if pre.outcome == "error":
@@ -939,6 +941,7 @@ def _prompt_once_single_tab(
                     False,
                     orig_had_sensor,
                     False,
+                    pre.min_work_seq,
                 )
             if pre.outcome == "missing":
                 log(f"{spec['name']}: agy state file disappeared before retry; not sending a second prompt")
@@ -955,6 +958,7 @@ def _prompt_once_single_tab(
                     False,
                     orig_had_sensor,
                     False,
+                    pre.min_work_seq,
                 )
         elif agy.confirms(before_state):
             _refuse_into_dialog(spec, role_label, tab_id, run_dir, retry=is_retry, state=before_state)
@@ -963,6 +967,7 @@ def _prompt_once_single_tab(
     confirm_state: dict | None = None
     prior_error = isinstance(before_state, dict) and before_state.get("agent_state") == "error"
     had_sensor = before_state is not None
+    min_work_seq: int | None = None
     r = herdr.agent_prompt(spec["name"], prompt_text, until="working", timeout_ms=timeout_ms)
     prior_active = (not r.ok) and agy.is_active_work_state(before_state)
     if spec["kind"] == "agy" and (r.ok or r.error_code in ("agent_prompt_stalled", "timeout")):
@@ -978,6 +983,7 @@ def _prompt_once_single_tab(
                 clock=clock,
                 sleep=sleep,
             )
+            min_work_seq = check.min_work_seq
             if (
                 prior_error
                 and isinstance(check.state, dict)
@@ -987,9 +993,14 @@ def _prompt_once_single_tab(
                 prior_error = False
             if (
                 prior_active
-                and isinstance(check.state, dict)
-                and not agy.is_same_snapshot(check.state, before_state)
-                and not agy.is_active_work_state(check.state)
+                and (
+                    min_work_seq is not None
+                    or (
+                        isinstance(check.state, dict)
+                        and not agy.is_same_snapshot(check.state, before_state)
+                        and not agy.is_active_work_state(check.state)
+                    )
+                )
             ):
                 prior_active = False
             if r.ok:
@@ -1020,7 +1031,7 @@ def _prompt_once_single_tab(
                 elif check.outcome == "error":
                     log(f"{spec['name']}: {agy.AGY_ERROR_REASON}")
                     r = HerdrResult(False, 1, error_code="agy_error", message=agy.AGY_ERROR_REASON)
-    return r, before_state, confirm_state, prior_error, had_sensor, prior_active
+    return r, before_state, confirm_state, prior_error, had_sensor, prior_active, min_work_seq
 
 
 def start_single_tab_agent(
@@ -1127,7 +1138,7 @@ def start_single_tab_agent(
 
         before_screen = outcome.screen if outcome is not None else None
         _refuse_into_dialog(spec, role_label, tab_id, run_dir)
-        r, before_state, confirm_state, prior_error, had_sensor, prior_active = _prompt_once_single_tab(
+        r, before_state, confirm_state, prior_error, had_sensor, prior_active, min_work_seq = _prompt_once_single_tab(
             herdr=herdr,
             run_dir=run_dir,
             spec=spec,
@@ -1146,7 +1157,7 @@ def start_single_tab_agent(
             retry_needed = True
 
             def recheck_agy_before_retry() -> bool:
-                nonlocal r, prior_error, prior_active
+                nonlocal r, prior_error, prior_active, min_work_seq
                 if spec["kind"] != "agy":
                     return False
                 pre = agy.check_before_retry(
@@ -1155,8 +1166,9 @@ def start_single_tab_agent(
                     prior_error=prior_error,
                     prior_active=prior_active,
                     had_sensor=before_state is not None or had_sensor,
+                    min_work_seq=min_work_seq,
                 )
-                prior_error, prior_active = pre.prior_error, pre.prior_active
+                prior_error, prior_active, min_work_seq = pre.prior_error, pre.prior_active, pre.min_work_seq
                 if pre.outcome == "working":
                     log(f"{spec['name']}: agy sensor reports new work before retry; not sending a second prompt")
                     r = HerdrResult(True, 0)
@@ -1219,7 +1231,7 @@ def start_single_tab_agent(
                             f"Run directory: {run_dir}"
                         )
             if retry_needed:
-                r, _, retry_confirm_state, _, _, _ = _prompt_once_single_tab(
+                r, _, retry_confirm_state, _, _, _, _ = _prompt_once_single_tab(
                     herdr=herdr,
                     run_dir=run_dir,
                     spec=spec,
@@ -1236,6 +1248,7 @@ def start_single_tab_agent(
                     orig_prior_error=prior_error,
                     orig_prior_active=prior_active,
                     orig_had_sensor=had_sensor,
+                    orig_min_work_seq=min_work_seq,
                     stalled_result=r,
                 )
                 if not r.ok and spec["kind"] == "agy" and (

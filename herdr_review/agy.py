@@ -43,6 +43,7 @@ class ReadyResult:
 class PromptCheck:
     outcome: Literal["working", "confirm", "error", "stalled", "fallback"]
     state: dict | None = None
+    min_work_seq: int | None = None
 
 
 @dataclass(frozen=True)
@@ -51,6 +52,7 @@ class PreRetryCheck:
     state: dict | None
     prior_error: bool
     prior_active: bool
+    min_work_seq: int | None = None
 
 
 class AgyError(ValueError):
@@ -301,6 +303,58 @@ def _seq(state: dict | None) -> int | None:
     return val if isinstance(val, int) and not isinstance(val, bool) else None
 
 
+def _last_work_seq(state: dict | None) -> int | None:
+    if not isinstance(state, dict):
+        return None
+    val = state.get("last_work_seq")
+    return val if isinstance(val, int) and not isinstance(val, bool) else None
+
+
+def _has_new_work_seq(
+    state: dict | None,
+    before_state: dict | None,
+    *,
+    min_work_seq: int | None = None,
+) -> bool:
+    cur_work = _last_work_seq(state)
+    if cur_work is None:
+        return False
+    bounds: list[int] = []
+    if min_work_seq is not None:
+        bounds.append(min_work_seq)
+    if isinstance(before_state, dict):
+        prev_seq = _seq(before_state)
+        prev_work = _last_work_seq(before_state)
+        if prev_seq is not None:
+            bounds.append(prev_seq)
+        if prev_work is not None:
+            bounds.append(prev_work)
+    if not bounds:
+        return False
+    return cur_work > max(bounds)
+
+
+def _advance_prior_flags(
+    state: dict | None,
+    *,
+    before_state: dict | None,
+    prior_error: bool,
+    prior_active: bool,
+    min_work_seq: int | None,
+) -> tuple[bool, bool, int | None]:
+    if isinstance(state, dict) and not is_same_snapshot(state, before_state):
+        if prior_error and (
+            state.get("agent_state") != "error"
+            or _has_new_work_seq(state, before_state, min_work_seq=min_work_seq)
+        ):
+            prior_error = False
+        if prior_active and not is_active_work_state(state):
+            prior_active = False
+            seq_vals = [v for v in (min_work_seq, _seq(state), _last_work_seq(state)) if v is not None]
+            min_work_seq = max(seq_vals) if seq_vals else 0
+    return prior_error, prior_active, min_work_seq
+
+
 def _count_field(state: dict | None, key: str) -> int:
     if not isinstance(state, dict):
         return 0
@@ -400,6 +454,7 @@ def prompt_status(
     *,
     before_state: dict | None = None,
     allow_active_state: bool = True,
+    min_work_seq: int | None = None,
 ) -> Literal["missing", "confirm", "working", "error", "idle"]:
     """Classify <state> after submitting a prompt, filtering stale pre-prompt snapshots and startup-only states."""
     if not isinstance(state, dict):
@@ -417,6 +472,10 @@ def prompt_status(
         return "working"
     if state.get("agent_state") == "error":
         return "error"
+    agent_state = state.get("agent_state")
+    in_startup = isinstance(agent_state, str) and agent_state in STARTUP_STATES
+    if allow_active_state and not in_startup and _has_new_work_seq(state, before_state, min_work_seq=min_work_seq):
+        return "working"
     return "idle"
 
 
@@ -427,25 +486,25 @@ def check_before_retry(
     prior_error: bool = False,
     prior_active: bool = False,
     had_sensor: bool = False,
+    min_work_seq: int | None = None,
 ) -> PreRetryCheck:
-    """Classify <state> before retrying a stalled prompt, updating prior_error and prior_active."""
-    if (
-        prior_error
-        and isinstance(state, dict)
-        and not is_same_snapshot(state, before_state)
-        and state.get("agent_state") != "error"
-    ):
-        prior_error = False
-    if (
-        prior_active
-        and isinstance(state, dict)
-        and not is_same_snapshot(state, before_state)
-        and not is_active_work_state(state)
-    ):
-        prior_active = False
+    """Classify <state> before retrying a stalled prompt, updating prior_error, prior_active, and min_work_seq."""
+    prior_error, prior_active, min_work_seq = _advance_prior_flags(
+        state,
+        before_state=before_state,
+        prior_error=prior_error,
+        prior_active=prior_active,
+        min_work_seq=min_work_seq,
+    )
     if confirms(state):
-        return PreRetryCheck("confirm", state, prior_error, prior_active)
-    st = prompt_status(state, before_state=before_state, allow_active_state=not prior_active)
+        return PreRetryCheck("confirm", state, prior_error, prior_active, min_work_seq)
+    effective_min = 0 if (before_state is None and min_work_seq is None) else min_work_seq
+    st = prompt_status(
+        state,
+        before_state=before_state,
+        allow_active_state=not prior_active,
+        min_work_seq=effective_min,
+    )
     if st == "working":
         outcome: Literal["idle", "working", "confirm", "error", "missing"] = "working"
     elif st == "confirm":
@@ -456,7 +515,7 @@ def check_before_retry(
         outcome = "missing"
     else:
         outcome = "idle"
-    return PreRetryCheck(outcome, state, prior_error, prior_active)
+    return PreRetryCheck(outcome, state, prior_error, prior_active, min_work_seq)
 
 
 def confirm_prompt(
@@ -477,31 +536,31 @@ def confirm_prompt(
     deadline = clock() + max(0.0, timeout_sec)
     prior_error = isinstance(before_state, dict) and before_state.get("agent_state") == "error"
     prior_active = (not herdr_ok) and is_active_work_state(before_state)
+    min_work_seq: int | None = None
 
     while True:
         state = read_state(run_dir, agent)
-        if (
-            prior_error
-            and isinstance(state, dict)
-            and not is_same_snapshot(state, before_state)
-            and state.get("agent_state") != "error"
-        ):
-            prior_error = False
-        if (
-            prior_active
-            and isinstance(state, dict)
-            and not is_same_snapshot(state, before_state)
-            and not is_active_work_state(state)
-        ):
-            prior_active = False
-        st = prompt_status(state, before_state=before_state, allow_active_state=not prior_active)
+        prior_error, prior_active, min_work_seq = _advance_prior_flags(
+            state,
+            before_state=before_state,
+            prior_error=prior_error,
+            prior_active=prior_active,
+            min_work_seq=min_work_seq,
+        )
+        effective_min = 0 if (before_state is None and min_work_seq is None) else min_work_seq
+        st = prompt_status(
+            state,
+            before_state=before_state,
+            allow_active_state=not prior_active,
+            min_work_seq=effective_min,
+        )
         if st in ("working", "confirm"):
-            return PromptCheck(st, state)
+            return PromptCheck(st, state, min_work_seq)
         if st == "error" and not prior_error:
-            return PromptCheck("error", state)
+            return PromptCheck("error", state, min_work_seq)
         remaining = deadline - clock()
         if remaining <= 0:
             if st == "missing" and herdr_ok:
-                return PromptCheck("fallback", None)
-            return PromptCheck("stalled", state)
+                return PromptCheck("fallback", None, min_work_seq)
+            return PromptCheck("stalled", state, min_work_seq)
         sleep(max(0.0, min(poll_sec, remaining)))
