@@ -84,7 +84,7 @@ OBSERVE_ATTEMPTS = 3
 BUSY_GRACE_SEC = 30
 SCREEN_BUSY_LIMIT_SEC = 1800
 # The reason of an agy agent whose sensor says it waits for a confirmation: blocked, whatever herdr reports.
-AGY_CONFIRM_REASON = "agy waits for a confirmation"
+AGY_CONFIRM_REASON = agy.AGY_CONFIRM_REASON
 # The reason returned by live_agent_view when the recorded agent exited and another agent runs in its pane.
 ANOTHER_AGENT_REASON = "another agent runs in its pane"
 # herdr's statuses that do not show an agent at work: under them the runner looks for its background work.
@@ -695,10 +695,6 @@ class AgentPool:
     def _agy_poll_sec(self, default: float = agy.READY_POLL_SEC) -> float:
         return min(self.poll_sec, default) if self.poll_sec > 0 else default
 
-    def _agy_agent_alive(self, name: str) -> bool:
-        res = self.herdr.agent_get(name)
-        return not (not res.ok and res.error_code == "agent_not_found")
-
     def _start_agent(
         self,
         name: str,
@@ -725,7 +721,7 @@ class AgentPool:
                 ready = agy.wait_for_state(
                     self.run_dir,
                     name,
-                    check_alive=lambda: self._agy_agent_alive(name),
+                    check_alive=lambda: agy.agent_alive(self.herdr, name),
                     timeout_sec=agy_ready_timeout_sec,
                     poll_sec=self._agy_poll_sec(agy.READY_POLL_SEC),
                     clock=self.clock,
@@ -739,7 +735,7 @@ class AgentPool:
                     return self._set_state(
                         name,
                         "failed",
-                        reason="agent exited before its interface was ready",
+                        reason=agy.AGY_EXITED_REASON,
                         last_screen=self._pane_screen(pane),
                         generation=generation,
                     )
@@ -838,20 +834,22 @@ class AgentPool:
             return self.herdr.agent_prompt(name, text, until="working", timeout_ms=timeout_ms)
         if _is_agy_retry:
             latest_state = self._agy_state(name)
-            if agy.confirms(latest_state):
-                self.log(f"{name}: {AGY_CONFIRM_REASON} before retry; not sending a second prompt")
-                return HerdrResult(False, 1, error_code="agy_confirm", message=AGY_CONFIRM_REASON)
-            st = agy.prompt_status(latest_state, before_state=_retry_before_state)
-            if st == "working":
+            pre = agy.check_before_retry(
+                latest_state,
+                before_state=_retry_before_state,
+                prior_error=_retry_prior_error,
+                had_sensor=_retry_had_sensor,
+            )
+            if pre.outcome == "working":
                 self.log(f"{name}: agy sensor reports new work before retry; not sending a second prompt")
                 return HerdrResult(True, 0)
-            if st == "confirm":
+            if pre.outcome == "confirm":
                 self.log(f"{name}: {AGY_CONFIRM_REASON} before retry; not sending a second prompt")
                 return HerdrResult(False, 1, error_code="agy_confirm", message=AGY_CONFIRM_REASON)
-            if st == "error" and not _retry_prior_error:
+            if pre.outcome == "error":
                 self.log(f"{name}: agy entered error state before retry; not sending a second prompt")
-                return HerdrResult(False, 1, error_code="agy_error", message="agy entered error state after prompt")
-            if st == "missing" and _retry_had_sensor:
+                return HerdrResult(False, 1, error_code="agy_error", message=agy.AGY_ERROR_REASON)
+            if pre.outcome == "missing":
                 self.log(f"{name}: agy state file disappeared before retry; not sending a second prompt")
                 return _retry_stalled_result or HerdrResult(
                     False,
@@ -907,7 +905,7 @@ class AgentPool:
             if (
                 prior_error
                 and isinstance(check.state, dict)
-                and not agy._same_snapshot(check.state, before_state)
+                and not agy.is_same_snapshot(check.state, before_state)
                 and check.state.get("agent_state") != "error"
             ):
                 prior_error = False
@@ -924,43 +922,38 @@ class AgentPool:
                 self.log(f"{name}: {AGY_CONFIRM_REASON} after prompt")
                 r = HerdrResult(False, 1, error_code="agy_confirm", message=AGY_CONFIRM_REASON)
             elif check.outcome == "error":
-                self.log(f"{name}: agy entered error state after prompt")
-                r = HerdrResult(False, 1, error_code="agy_error", message="agy entered error state after prompt")
+                self.log(f"{name}: {agy.AGY_ERROR_REASON}")
+                r = HerdrResult(False, 1, error_code="agy_error", message=agy.AGY_ERROR_REASON)
             elif r.ok:
-                self.log(f"{name}: herdr reported working, but agy sensor stayed idle")
+                self.log(f"{name}: {agy.AGY_STALLED_IDLE_REASON}")
                 r = HerdrResult(
                     False,
                     1,
                     error_code="agent_prompt_stalled",
-                    message="herdr reported working, but agy sensor stayed idle",
+                    message=agy.AGY_STALLED_IDLE_REASON,
                 )
         had_sensor = before_state is not None or check_had_state
         can_retry = can_retry_state and had_sensor
         if can_retry and r.error_code in ("agent_prompt_stalled", "timeout"):
             def recheck_before_retry() -> HerdrResult | None:
                 nonlocal prior_error
-                current = self._agy_state(name)
-                if (
-                    prior_error
-                    and isinstance(current, dict)
-                    and not agy._same_snapshot(current, before_state)
-                    and current.get("agent_state") != "error"
-                ):
-                    prior_error = False
-                if agy.confirms(current):
-                    self.log(f"{name}: {AGY_CONFIRM_REASON} before retry; not sending a second prompt")
-                    return HerdrResult(False, 1, error_code="agy_confirm", message=AGY_CONFIRM_REASON)
-                st = agy.prompt_status(current, before_state=before_state)
-                if st == "working":
+                pre = agy.check_before_retry(
+                    self._agy_state(name),
+                    before_state=before_state,
+                    prior_error=prior_error,
+                    had_sensor=had_sensor,
+                )
+                prior_error = pre.prior_error
+                if pre.outcome == "working":
                     self.log(f"{name}: agy sensor reports new work before retry; not sending a second prompt")
                     return HerdrResult(True, 0)
-                if st == "confirm":
+                if pre.outcome == "confirm":
                     self.log(f"{name}: {AGY_CONFIRM_REASON} before retry; not sending a second prompt")
                     return HerdrResult(False, 1, error_code="agy_confirm", message=AGY_CONFIRM_REASON)
-                if st == "error" and not prior_error:
+                if pre.outcome == "error":
                     self.log(f"{name}: agy entered error state before retry; not sending a second prompt")
-                    return HerdrResult(False, 1, error_code="agy_error", message="agy entered error state after prompt")
-                if st == "missing" and had_sensor:
+                    return HerdrResult(False, 1, error_code="agy_error", message=agy.AGY_ERROR_REASON)
+                if pre.outcome == "missing":
                     self.log(f"{name}: agy state file disappeared before retry; not sending a second prompt")
                     return r
                 return None

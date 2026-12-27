@@ -813,6 +813,98 @@ class ConfirmPromptTest(unittest.TestCase):
             self.assertEqual(res, agy.PromptCheck("working", tick))
             self.assertEqual(clock.t, 0.0)
 
+    def test_agent_alive_treats_only_agent_not_found_as_exited(self):
+        from herdr_review.herdr import HerdrResult
+
+        class StubHerdr:
+            def __init__(self, result: HerdrResult):
+                self.result = result
+
+            def agent_get(self, name: str) -> HerdrResult:
+                return self.result
+
+        self.assertTrue(agy.agent_alive(StubHerdr(HerdrResult(True, 0, result={"agent": {}})), "a"))
+        self.assertFalse(agy.agent_alive(StubHerdr(HerdrResult(False, 1, error_code="agent_not_found", message="gone")), "a"))
+        self.assertTrue(agy.agent_alive(StubHerdr(HerdrResult(False, 1, error_code="herdr_failed", message="ipc busy")), "a"))
+        self.assertTrue(agy.agent_alive(StubHerdr(HerdrResult(False, 124, error_code="timeout", message="timed out")), "a"))
+
+    def test_check_before_retry_covers_all_outcomes_and_flag_clearing(self):
+        before_idle = {"agent_state": "idle", "seq": 1}
+
+        # confirm takes precedence even if seq matches before_state
+        confirm_same_seq = {"agent_state": "tool_use", "confirm": True, "seq": 1}
+        self.assertEqual(
+            agy.check_before_retry(confirm_same_seq, before_state=before_idle),
+            agy.PreRetryCheck("confirm", confirm_same_seq, False, False),
+        )
+
+        # fresh working -> working
+        working = {"agent_state": "working", "seq": 2}
+        self.assertEqual(
+            agy.check_before_retry(working, before_state=before_idle),
+            agy.PreRetryCheck("working", working, False, False),
+        )
+
+        # fresh error with prior_error=False -> error
+        err = {"agent_state": "error", "seq": 2}
+        self.assertEqual(
+            agy.check_before_retry(err, before_state=before_idle, prior_error=False),
+            agy.PreRetryCheck("error", err, False, False),
+        )
+
+        # carried-over error with prior_error=True stays idle, clears on fresh idle, then catches fresh error
+        before_err = {"agent_state": "error", "seq": 5}
+        carried = {"agent_state": "error", "seq": 6}
+        self.assertEqual(
+            agy.check_before_retry(carried, before_state=before_err, prior_error=True),
+            agy.PreRetryCheck("idle", carried, True, False),
+        )
+        cleared_idle = {"agent_state": "idle", "seq": 7}
+        after_clear = agy.check_before_retry(cleared_idle, before_state=before_err, prior_error=True)
+        self.assertEqual(after_clear, agy.PreRetryCheck("idle", cleared_idle, False, False))
+        fresh_err = {"agent_state": "error", "seq": 8}
+        self.assertEqual(
+            agy.check_before_retry(fresh_err, before_state=before_err, prior_error=after_clear.prior_error),
+            agy.PreRetryCheck("error", fresh_err, False, False),
+        )
+
+        # prior_active suppresses mere active seq tick, clears on fresh idle, then catches new working
+        before_active = {"agent_state": "working", "seq": 4, "pending_input": 0}
+        tick = {"agent_state": "working", "seq": 5, "pending_input": 0}
+        self.assertEqual(
+            agy.check_before_retry(tick, before_state=before_active, prior_active=True),
+            agy.PreRetryCheck("idle", tick, False, True),
+        )
+        queued = {"agent_state": "working", "seq": 5, "pending_input": 1}
+        self.assertEqual(
+            agy.check_before_retry(queued, before_state=before_active, prior_active=True),
+            agy.PreRetryCheck("working", queued, False, True),
+        )
+        mid_idle = {"agent_state": "idle", "seq": 6, "pending_input": 0}
+        after_idle = agy.check_before_retry(mid_idle, before_state=before_active, prior_active=True)
+        self.assertEqual(after_idle, agy.PreRetryCheck("idle", mid_idle, False, False))
+        new_work = {"agent_state": "working", "seq": 7, "pending_input": 0}
+        self.assertEqual(
+            agy.check_before_retry(new_work, before_state=before_active, prior_active=after_idle.prior_active),
+            agy.PreRetryCheck("working", new_work, False, False),
+        )
+
+        # missing depends on had_sensor
+        self.assertEqual(
+            agy.check_before_retry(None, before_state=before_idle, had_sensor=True),
+            agy.PreRetryCheck("missing", None, False, False),
+        )
+        self.assertEqual(
+            agy.check_before_retry(None, before_state=None, had_sensor=False),
+            agy.PreRetryCheck("idle", None, False, False),
+        )
+
+        # same idle snapshot -> idle
+        self.assertEqual(
+            agy.check_before_retry(dict(before_idle), before_state=before_idle, had_sensor=True),
+            agy.PreRetryCheck("idle", before_idle, False, False),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

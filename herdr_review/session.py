@@ -895,12 +895,6 @@ def _refuse_into_dialog(
     raise SessionError(f"{role_label} '{spec['profile']}': {what}\nRun directory: {run_dir}")
 
 
-def _agy_agent_alive(herdr: Herdr, name: str) -> bool:
-    """Whether herdr still tracks <name>: only an explicit agent_not_found counts as exited."""
-    res = herdr.agent_get(name)
-    return not (not res.ok and res.error_code == "agent_not_found")
-
-
 def _prompt_once_single_tab(
     *,
     herdr: Herdr,
@@ -924,29 +918,29 @@ def _prompt_once_single_tab(
     before_state = agy.read_state(run_dir, spec["name"]) if spec["kind"] == "agy" else None
     if spec["kind"] == "agy":
         if is_retry:
-            if agy.confirms(before_state):
-                _refuse_into_dialog(spec, role_label, tab_id, run_dir, retry=True, state=before_state)
-            st = agy.prompt_status(
+            pre = agy.check_before_retry(
                 before_state,
                 before_state=orig_before_state,
-                allow_active_state=not orig_prior_active,
+                prior_error=orig_prior_error,
+                prior_active=orig_prior_active,
+                had_sensor=orig_before_state is not None or orig_had_sensor,
             )
-            if st == "working":
+            if pre.outcome == "working":
                 log(f"{spec['name']}: agy sensor reports new work before retry; not sending a second prompt")
                 return HerdrResult(True, 0), before_state, None, False, orig_had_sensor, False
-            if st == "confirm":
-                _refuse_into_dialog(spec, role_label, tab_id, run_dir, retry=True, state=before_state)
-            if st == "error" and not orig_prior_error:
+            if pre.outcome == "confirm":
+                _refuse_into_dialog(spec, role_label, tab_id, run_dir, retry=True, state=pre.state)
+            if pre.outcome == "error":
                 log(f"{spec['name']}: agy entered error state before retry; not sending a second prompt")
                 return (
-                    HerdrResult(False, 1, error_code="agy_error", message="agy entered error state after prompt"),
+                    HerdrResult(False, 1, error_code="agy_error", message=agy.AGY_ERROR_REASON),
                     before_state,
                     None,
                     False,
                     orig_had_sensor,
                     False,
                 )
-            if st == "missing" and (orig_before_state is not None or orig_had_sensor):
+            if pre.outcome == "missing":
                 log(f"{spec['name']}: agy state file disappeared before retry; not sending a second prompt")
                 return (
                     stalled_result
@@ -970,7 +964,7 @@ def _prompt_once_single_tab(
     prior_error = isinstance(before_state, dict) and before_state.get("agent_state") == "error"
     had_sensor = before_state is not None
     r = herdr.agent_prompt(spec["name"], prompt_text, until="working", timeout_ms=timeout_ms)
-    prior_active = (not r.ok) and agy._is_active_work_state(before_state)
+    prior_active = (not r.ok) and agy.is_active_work_state(before_state)
     if spec["kind"] == "agy" and (r.ok or r.error_code in ("agent_prompt_stalled", "timeout")):
         if before_state is not None or agy.read_state(run_dir, spec["name"]) is not None:
             had_sensor = True
@@ -987,15 +981,15 @@ def _prompt_once_single_tab(
             if (
                 prior_error
                 and isinstance(check.state, dict)
-                and not agy._same_snapshot(check.state, before_state)
+                and not agy.is_same_snapshot(check.state, before_state)
                 and check.state.get("agent_state") != "error"
             ):
                 prior_error = False
             if (
                 prior_active
                 and isinstance(check.state, dict)
-                and not agy._same_snapshot(check.state, before_state)
-                and not agy._is_active_work_state(check.state)
+                and not agy.is_same_snapshot(check.state, before_state)
+                and not agy.is_active_work_state(check.state)
             ):
                 prior_active = False
             if r.ok:
@@ -1007,15 +1001,15 @@ def _prompt_once_single_tab(
                 elif check.outcome == "confirm":
                     log(f"{spec['name']}: {role_label} prompt accepted; agy waits for a confirmation in tab {tab_id}")
                 elif check.outcome == "error":
-                    log(f"{spec['name']}: agy entered error state after prompt")
-                    r = HerdrResult(False, 1, error_code="agy_error", message="agy entered error state after prompt")
+                    log(f"{spec['name']}: {agy.AGY_ERROR_REASON}")
+                    r = HerdrResult(False, 1, error_code="agy_error", message=agy.AGY_ERROR_REASON)
                 elif check.outcome == "stalled":
-                    log(f"{spec['name']}: herdr reported working, but agy sensor stayed idle")
+                    log(f"{spec['name']}: {agy.AGY_STALLED_IDLE_REASON}")
                     r = HerdrResult(
                         False,
                         1,
                         error_code="agent_prompt_stalled",
-                        message="herdr reported working, but agy sensor stayed idle",
+                        message=agy.AGY_STALLED_IDLE_REASON,
                     )
             else:
                 if check.outcome == "working":
@@ -1024,8 +1018,8 @@ def _prompt_once_single_tab(
                 elif check.outcome == "confirm":
                     confirm_state = check.state
                 elif check.outcome == "error":
-                    log(f"{spec['name']}: agy entered error state after prompt")
-                    r = HerdrResult(False, 1, error_code="agy_error", message="agy entered error state after prompt")
+                    log(f"{spec['name']}: {agy.AGY_ERROR_REASON}")
+                    r = HerdrResult(False, 1, error_code="agy_error", message=agy.AGY_ERROR_REASON)
     return r, before_state, confirm_state, prior_error, had_sensor, prior_active
 
 
@@ -1075,7 +1069,7 @@ def start_single_tab_agent(
                 ready = agy.wait_for_state(
                     run_dir,
                     spec["name"],
-                    check_alive=lambda: _agy_agent_alive(herdr, spec["name"]),
+                    check_alive=lambda: agy.agent_alive(herdr, spec["name"]),
                     poll_sec=agy.READY_POLL_SEC if agy_poll_sec is None else agy_poll_sec,
                     clock=clock,
                     sleep=sleep,
@@ -1083,7 +1077,7 @@ def start_single_tab_agent(
                 if ready.status == "exited":
                     screen = herdr.mask(herdr.pane_read(pane_id) or "")
                     raise SessionError(
-                        f"{role_label} '{profile}' failed to start: agent exited before its interface was ready\n"
+                        f"{role_label} '{profile}' failed to start: {agy.AGY_EXITED_REASON}\n"
                         f"Tab {tab_id} is left open for inspection. Last screen:\n{screen[-2000:]}\n"
                         f"Run directory: {run_dir}"
                     )
@@ -1155,46 +1149,32 @@ def start_single_tab_agent(
                 nonlocal r, prior_error, prior_active
                 if spec["kind"] != "agy":
                     return False
-                state = agy.read_state(run_dir, spec["name"])
-                if (
-                    prior_error
-                    and isinstance(state, dict)
-                    and not agy._same_snapshot(state, before_state)
-                    and state.get("agent_state") != "error"
-                ):
-                    prior_error = False
-                if (
-                    prior_active
-                    and isinstance(state, dict)
-                    and not agy._same_snapshot(state, before_state)
-                    and not agy._is_active_work_state(state)
-                ):
-                    prior_active = False
-                if agy.confirms(state):
-                    _refuse_into_dialog(spec, role_label, tab_id, run_dir, retry=True, state=state)
-                st = agy.prompt_status(
-                    state,
+                pre = agy.check_before_retry(
+                    agy.read_state(run_dir, spec["name"]),
                     before_state=before_state,
-                    allow_active_state=not prior_active,
+                    prior_error=prior_error,
+                    prior_active=prior_active,
+                    had_sensor=before_state is not None or had_sensor,
                 )
-                if st == "working":
+                prior_error, prior_active = pre.prior_error, pre.prior_active
+                if pre.outcome == "working":
                     log(f"{spec['name']}: agy sensor reports new work before retry; not sending a second prompt")
                     r = HerdrResult(True, 0)
                     return True
-                if st == "confirm":
-                    _refuse_into_dialog(spec, role_label, tab_id, run_dir, retry=True, state=state)
-                if st == "error" and not prior_error:
+                if pre.outcome == "confirm":
+                    _refuse_into_dialog(spec, role_label, tab_id, run_dir, retry=True, state=pre.state)
+                if pre.outcome == "error":
                     log(f"{spec['name']}: agy entered error state before retry; not sending a second prompt")
-                    r = HerdrResult(False, 1, error_code="agy_error", message="agy entered error state after prompt")
+                    r = HerdrResult(False, 1, error_code="agy_error", message=agy.AGY_ERROR_REASON)
                     return True
-                if st == "missing" and (before_state is not None or had_sensor):
+                if pre.outcome == "missing":
                     log(f"{spec['name']}: agy state file disappeared before retry; not sending a second prompt")
                     return True
                 return False
 
             if recheck_agy_before_retry():
                 retry_needed = False
-            elif spec["kind"] == "agy" and agy._is_active_work_state(before_state):
+            elif spec["kind"] == "agy" and agy.is_active_work_state(before_state):
                 log(f"{spec['name']}: agy sensor was already active before stalled prompt; not retrying")
                 retry_needed = False
             else:

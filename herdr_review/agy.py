@@ -27,6 +27,11 @@ PROMPT_STALL_GRACE_SEC = 10.0
 PROMPT_POLL_SEC = 0.25
 STARTUP_STATES = frozenset({"authenticating", "initializing"})
 
+AGY_CONFIRM_REASON = "agy waits for a confirmation"
+AGY_ERROR_REASON = "agy entered error state after prompt"
+AGY_STALLED_IDLE_REASON = "herdr reported working, but agy sensor stayed idle"
+AGY_EXITED_REASON = "agent exited before its interface was ready"
+
 
 @dataclass(frozen=True)
 class ReadyResult:
@@ -38,6 +43,14 @@ class ReadyResult:
 class PromptCheck:
     outcome: Literal["working", "confirm", "error", "stalled", "fallback"]
     state: dict | None = None
+
+
+@dataclass(frozen=True)
+class PreRetryCheck:
+    outcome: Literal["idle", "working", "confirm", "error", "missing"]
+    state: dict | None
+    prior_error: bool
+    prior_active: bool
 
 
 class AgyError(ValueError):
@@ -350,7 +363,13 @@ def wait_for_state(
                 settle_deadline = min(deadline, clock() + max(0.0, settle_sec))
 
 
-def _same_snapshot(state: dict | None, before_state: dict | None) -> bool:
+def agent_alive(herdr, name: str) -> bool:
+    """Whether herdr still tracks <name>: only an explicit agent_not_found counts as exited."""
+    res = herdr.agent_get(name)
+    return not (not res.ok and res.error_code == "agent_not_found")
+
+
+def is_same_snapshot(state: dict | None, before_state: dict | None) -> bool:
     if not isinstance(state, dict) or not isinstance(before_state, dict):
         return False
     cur_seq, prev_seq = _seq(state), _seq(before_state)
@@ -359,7 +378,10 @@ def _same_snapshot(state: dict | None, before_state: dict | None) -> bool:
     return state == before_state
 
 
-def _is_active_work_state(state: dict | None) -> bool:
+_same_snapshot = is_same_snapshot
+
+
+def is_active_work_state(state: dict | None) -> bool:
     if not isinstance(state, dict):
         return False
     agent_state = state.get("agent_state")
@@ -368,6 +390,9 @@ def _is_active_work_state(state: dict | None) -> bool:
         and agent_state not in ("", "idle", "error")
         and agent_state not in STARTUP_STATES
     )
+
+
+_is_active_work_state = is_active_work_state
 
 
 def prompt_status(
@@ -379,12 +404,12 @@ def prompt_status(
     """Classify <state> after submitting a prompt, filtering stale pre-prompt snapshots and startup-only states."""
     if not isinstance(state, dict):
         return "missing"
-    if _same_snapshot(state, before_state):
+    if is_same_snapshot(state, before_state):
         return "idle"
     if confirms(state):
         return "confirm"
     if (
-        (allow_active_state and _is_active_work_state(state))
+        (allow_active_state and is_active_work_state(state))
         or _count_field(state, "pending_input") > _count_field(before_state, "pending_input")
         or _count_field(state, "tasks") > _count_field(before_state, "tasks")
         or _count_field(state, "subagents") > _count_field(before_state, "subagents")
@@ -393,6 +418,45 @@ def prompt_status(
     if state.get("agent_state") == "error":
         return "error"
     return "idle"
+
+
+def check_before_retry(
+    state: dict | None,
+    *,
+    before_state: dict | None = None,
+    prior_error: bool = False,
+    prior_active: bool = False,
+    had_sensor: bool = False,
+) -> PreRetryCheck:
+    """Classify <state> before retrying a stalled prompt, updating prior_error and prior_active."""
+    if (
+        prior_error
+        and isinstance(state, dict)
+        and not is_same_snapshot(state, before_state)
+        and state.get("agent_state") != "error"
+    ):
+        prior_error = False
+    if (
+        prior_active
+        and isinstance(state, dict)
+        and not is_same_snapshot(state, before_state)
+        and not is_active_work_state(state)
+    ):
+        prior_active = False
+    if confirms(state):
+        return PreRetryCheck("confirm", state, prior_error, prior_active)
+    st = prompt_status(state, before_state=before_state, allow_active_state=not prior_active)
+    if st == "working":
+        outcome: Literal["idle", "working", "confirm", "error", "missing"] = "working"
+    elif st == "confirm":
+        outcome = "confirm"
+    elif st == "error" and not prior_error:
+        outcome = "error"
+    elif st == "missing" and had_sensor:
+        outcome = "missing"
+    else:
+        outcome = "idle"
+    return PreRetryCheck(outcome, state, prior_error, prior_active)
 
 
 def confirm_prompt(
@@ -412,22 +476,22 @@ def confirm_prompt(
         timeout_sec = PROMPT_CONFIRM_SEC if herdr_ok else PROMPT_STALL_GRACE_SEC
     deadline = clock() + max(0.0, timeout_sec)
     prior_error = isinstance(before_state, dict) and before_state.get("agent_state") == "error"
-    prior_active = (not herdr_ok) and _is_active_work_state(before_state)
+    prior_active = (not herdr_ok) and is_active_work_state(before_state)
 
     while True:
         state = read_state(run_dir, agent)
         if (
             prior_error
             and isinstance(state, dict)
-            and not _same_snapshot(state, before_state)
+            and not is_same_snapshot(state, before_state)
             and state.get("agent_state") != "error"
         ):
             prior_error = False
         if (
             prior_active
             and isinstance(state, dict)
-            and not _same_snapshot(state, before_state)
-            and not _is_active_work_state(state)
+            and not is_same_snapshot(state, before_state)
+            and not is_active_work_state(state)
         ):
             prior_active = False
         st = prompt_status(state, before_state=before_state, allow_active_state=not prior_active)
