@@ -10,9 +10,10 @@ from pathlib import Path
 from herdr_review import RUNNER_PATH, sensor
 
 PAYLOAD = {"agent_state": "tool_use", "tool_confirmation_pending": True, "task_count": 2, "pending_input_count": 1,
-           "subagents": [{"status": "running"}, {"status": "done"}], "email": "someone@example.com",
-           "plan_tier": "Pro", "quota": {"gemini-5h": {"remaining_fraction": 0.1}}}
-IDLE = {"agent_state": "idle", "confirm": False, "tasks": 0, "pending_input": 0, "subagents": 0}
+           "subagents": [{"status": "running"}, {"status": "done"}],
+           "context_window": {"context_window_size": 1000000, "used_percentage": 5},
+           "email": "someone@example.com", "plan_tier": "Pro", "quota": {"gemini-5h": {"remaining_fraction": 0.1}}}
+IDLE = {"agent_state": "idle", "confirm": False, "tasks": 0, "pending_input": 0, "subagents": 0, "context_window": 0}
 
 
 class SensorTest(unittest.TestCase):
@@ -33,10 +34,22 @@ class SensorTest(unittest.TestCase):
     def test_only_the_state_fields_are_stored(self):
         self.assertEqual(self.run_sensor(PAYLOAD), (0, ""))
         data = self.stored()
-        self.assertEqual(set(data), {"agent_state", "confirm", "tasks", "pending_input", "subagents", "at", "seq"})
-        self.assertEqual({k: data[k] for k in IDLE},
-                         {"agent_state": "tool_use", "confirm": True, "tasks": 2, "pending_input": 1, "subagents": 1})
-        self.assertNotIn("someone@example.com", self.state.read_text())
+        self.assertEqual(
+            set(data),
+            {
+                "agent_state", "confirm", "tasks", "pending_input", "subagents",
+                "context_window", "at", "seq", "last_work_seq",
+            },
+        )
+        self.assertEqual(data["last_work_seq"], data["seq"])
+        self.assertEqual(
+            {k: data[k] for k in IDLE},
+            {"agent_state": "tool_use", "confirm": True, "tasks": 2, "pending_input": 1, "subagents": 1,
+             "context_window": 1000000},
+        )
+        raw = self.state.read_text()
+        for excluded in ("used_percentage", "someone@example.com", "plan_tier", "quota"):
+            self.assertNotIn(excluded, raw)
         self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(self.state.parent.stat().st_mode), 0o700)
 
@@ -44,7 +57,13 @@ class SensorTest(unittest.TestCase):
         self.run_sensor({"agent_state": 5, "tool_confirmation_pending": "yes", "task_count": "3",
                          "pending_input_count": -1, "subagents": {"status": "running"}})
         data = self.stored()
-        self.assertEqual([data[k] for k in IDLE], [None, False, 0, 0, 0])
+        self.assertEqual([data[k] for k in IDLE], [None, False, 0, 0, 0, 0])
+
+        for bad_cw in ({"context_window_size": -5}, {"context_window_size": True}, "bad"):
+            with self.subTest(context_window=bad_cw):
+                self.state.unlink(missing_ok=True)
+                self.run_sensor({"agent_state": "idle", "context_window": bad_cw})
+                self.assertEqual(self.stored()["context_window"], 0)
 
     def test_input_that_is_not_a_json_object_changes_nothing(self):
         self.run_sensor(PAYLOAD)
@@ -56,7 +75,40 @@ class SensorTest(unittest.TestCase):
     def test_an_older_run_never_overwrites_a_newer_state(self):
         sensor.write_state(self.state, IDLE, seq=200)
         sensor.write_state(self.state, {**IDLE, "agent_state": "working"}, seq=100)
-        self.assertEqual(self.stored()["agent_state"], "idle")
+        data = self.stored()
+        self.assertEqual(data["agent_state"], "idle")
+        self.assertEqual(data["seq"], 200)
+        self.assertEqual(data["last_work_seq"], 100)
+
+    def test_last_work_seq_is_recorded_carried_and_preserved_out_of_order(self):
+        # Startup and idle writes do not record last_work_seq.
+        sensor.write_state(self.state, {**IDLE, "agent_state": "initializing"}, seq=10)
+        self.assertNotIn("last_work_seq", self.stored())
+        sensor.write_state(self.state, {**IDLE, "context_window": 1000000}, seq=20)
+        self.assertNotIn("last_work_seq", self.stored())
+
+        # Active work records last_work_seq and subsequent idle carries it forward.
+        sensor.write_state(self.state, {**IDLE, "agent_state": "thinking", "context_window": 1000000}, seq=30)
+        self.assertEqual(self.stored()["last_work_seq"], 30)
+        sensor.write_state(self.state, {**IDLE, "context_window": 1000000}, seq=40)
+        data = self.stored()
+        self.assertEqual((data["agent_state"], data["seq"], data["last_work_seq"]), ("idle", 40, 30))
+
+        # Out-of-order late working snapshot updates last_work_seq without reverting newer idle state.
+        sensor.write_state(self.state, {**IDLE, "context_window": 1000000}, seq=60)
+        sensor.write_state(self.state, {**IDLE, "agent_state": "streaming", "context_window": 1000000}, seq=50)
+        data = self.stored()
+        self.assertEqual((data["agent_state"], data["seq"], data["last_work_seq"]), ("idle", 60, 50))
+
+        # An even older working snapshot never lowers last_work_seq.
+        sensor.write_state(self.state, {**IDLE, "agent_state": "working", "context_window": 1000000}, seq=35)
+        self.assertEqual(self.stored()["last_work_seq"], 50)
+
+        # Legacy working file without last_work_seq still carries its seq forward on the next idle write.
+        self.state.write_text(json.dumps({**IDLE, "agent_state": "working", "seq": 70}))
+        sensor.write_state(self.state, {**IDLE, "context_window": 1000000}, seq=80)
+        data = self.stored()
+        self.assertEqual((data["agent_state"], data["seq"], data["last_work_seq"]), ("idle", 80, 70))
 
     def test_the_chained_status_line_gets_the_payload_and_only_its_first_line_shows(self):
         self.assertEqual(self.run_sensor(PAYLOAD, "--chain", "cat")[1], json.dumps(PAYLOAD) + "\n")

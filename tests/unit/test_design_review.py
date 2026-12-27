@@ -19,6 +19,7 @@ from herdr_review.herdr import HerdrResult
 from herdr_review.kinds import OPENCODE_CONFIG_NAME, opencode_config
 from herdr_review.pool import RunnerError
 from tests.unit.fakeherdr import FakeHerdr
+from tests.unit.test_agy import FakeClock
 
 RAW = {
     "profiles": {
@@ -750,6 +751,52 @@ class DesignReviewTest(unittest.TestCase):
             herdr2.calls_named("notification_show")[-1],
             ("notification_show", "herdr-review: дизайн-ревью готово", "auth-retry: отзывов 0", "done"),
         )
+
+    def test_agy_design_reviewer_waits_for_sensor_and_verifies_prompt(self):
+        raw = {
+            "profiles": {
+                **RAW["profiles"],
+                "agy-rv": {"kind": "agy", "args": ["--mode", "auto"]},
+            },
+            "presets": {"default": {"reviewers": ["agy-rv"], "orchestrator": "claude-opus", "fixer": "codex"}},
+            "settings": {"checkin_sec": 7},
+        }
+        cfg = parse_config(raw, {})
+        cfg.settings.runs_dir = self.root / "runs"
+        design = self.repo / "design.md"
+        design.write_text("# Design\n", encoding="utf-8")
+        herdr = FakeHerdr()
+
+        res = prepare_design_review(
+            DesignReviewOptions(design=str(design), reviewers=["agy-rv"]),
+            cfg, herdr, {**ENV, "HOME": str(self.root)}, self.repo, self.runner, which=which_ok, run_id="drag01",
+        )
+        run_dir = Path(res["run_dir"])
+        agent = "drag01-agy-rv"
+        state_file = agy.state_path(run_dir, agent)
+        herdr.screens[agent] = "Antigravity CLI 1.6.0\nuser@example.com · Pro\n/repo\n>\n"
+        orig_prompt = herdr.agent_prompt
+        attempts = {"n": 0}
+
+        def on_sleep(t: float) -> None:
+            if t == 1.0:
+                state_file.write_text(json.dumps({"agent_state": "idle", "context_window": 1000000, "seq": 1}), encoding="utf-8")
+
+        def prompt_false_then_working(name, text, until=None, timeout_ms=None):
+            if name == agent:
+                attempts["n"] += 1
+                if attempts["n"] == 2:
+                    state_file.write_text(json.dumps({"agent_state": "working", "context_window": 1000000, "seq": 2}), encoding="utf-8")
+            return orig_prompt(name, text, until=until, timeout_ms=timeout_ms)
+
+        herdr.agent_prompt = prompt_false_then_working
+        clock = FakeClock(on_sleep=on_sleep)
+        with mock.patch("herdr_review.pool.load_config", return_value=cfg):
+            wf = DesignReviewWorkflow(run_dir, herdr=herdr, poll_sec=0, clock=clock, sleep=clock.sleep)
+            started = wf.start_reviewers()
+        self.assertEqual(started["agents"][agent]["state"], "working")
+        self.assertEqual(len(herdr.calls_named("agent_prompt")), 2)
+        self.assertEqual(clock.t, 16.0)
 
 
 if __name__ == "__main__":

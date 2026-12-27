@@ -1,18 +1,23 @@
+import io
 import json
 import os
 import stat
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+from herdr_review import agy
+from herdr_review.cli import build_parser, cmd_launch
 from herdr_review.config import parse_config
 from herdr_review.dialogs import ADD_DIR_REFUSAL, AGY_LOGIN_REFUSAL, MCP_REFUSAL, MCP_UNCHECKED
 from herdr_review.kinds import opencode_config
 from herdr_review.herdr import Herdr
 from herdr_review.launch import LaunchError, LaunchOptions, _unfinished_runs, launch, new_run_id, project_slug, resolve_selection
 from tests.unit.fakeherdr import FakeHerdr
+from tests.unit.test_agy import FakeClock
 from tests.unit.test_dialogs import AGY_LOGIN_METHOD, CLAUDE_ADD_DIR, CLAUDE_IDLE, MCP_MANY, MCP_ONE
 from tests.unit.test_gitutil import write_bytes_name
 
@@ -742,11 +747,15 @@ class LaunchTest(unittest.TestCase):
         self.cfg = parse_config(raw, {})
         self.cfg.settings.runs_dir = self.root / "runs"
 
-    def launch_agy(self, run_id="hrtest"):
+    def launch_agy(self, run_id="hrtest", **kw):
         home = self.root / "home"
         home.mkdir(exist_ok=True)
+        if "clock" not in kw and "sleep" not in kw:
+            clock = FakeClock()
+            kw["clock"] = clock
+            kw["sleep"] = clock.sleep
         return launch(LaunchOptions(), self.cfg, self.herdr, {**ENV, "HOME": str(home)}, self.repo, self.runner,
-                      which=which_ok, run_id=run_id)
+                      which=which_ok, run_id=run_id, **kw)
 
     def test_agy_agents_get_session_settings_and_the_run_directory(self):
         self.use_agy(orchestrator="agy-orch", fixer="agy-orch")
@@ -917,6 +926,63 @@ class LaunchTest(unittest.TestCase):
         self.assertEqual(status_explicit["tab_title"], "auth retry")
         self.assertEqual(status_explicit["orchestrator"]["tab_label"], "rv auth retry: orch")
         self.assertEqual(status_explicit["orchestrator"]["terminal_id"], "term_fake_2")
+
+    def test_launch_forwards_clock_sleep_and_agy_poll_sec_for_agy_orchestrator(self):
+        self.use_agy(reviewers=("codex",), orchestrator="agy-orch", fixer="codex")
+        seen: dict = {}
+        orig_start = self.herdr.agent_start
+        orig_prompt = self.herdr.agent_prompt
+
+        def on_sleep(t: float) -> None:
+            if t == 0.1 and "dir" in seen:
+                (seen["dir"] / "hrpol1-orch.state.json").write_text(
+                    json.dumps({"agent_state": "idle", "context_window": 1000000, "seq": 1}),
+                    encoding="utf-8",
+                )
+
+        clock = FakeClock(on_sleep=on_sleep)
+
+        def start_hook(name, kind, pane, args, timeout_ms=300000):
+            seen["dir"] = Path(args[args.index("--settings") + 1]).parent
+            return orig_start(name, kind, pane, args, timeout_ms)
+
+        def prompt_hook(name, text, until=None, timeout_ms=None):
+            (seen["dir"] / f"{name}.state.json").write_text(
+                json.dumps({"agent_state": "working", "context_window": 1000000, "seq": 2}),
+                encoding="utf-8",
+            )
+            return orig_prompt(name, text, until=until, timeout_ms=timeout_ms)
+
+        self.herdr.agent_start = start_hook
+        self.herdr.agent_prompt = prompt_hook
+
+        res = self.launch_agy(run_id="hrpol1", clock=clock, sleep=clock.sleep, agy_poll_sec=0.05)
+        self.assertEqual(res["orchestrator"], "hrpol1-orch")
+        self.assertEqual(clock.sleeps, [0.05, 0.05])
+        self.assertEqual(clock.t, 0.1)
+        self.assertEqual(len(self.herdr.calls_named("agent_prompt")), 1)
+
+    def test_cmd_launch_wires_herdr_review_poll_sec_to_agy_poll_sec(self):
+        fake_res = {
+            "run_id": "hrpoll", "run_dir": "/r/hrpoll", "orchestrator": "hrpoll-orch",
+            "tab": "w1:t2", "pane": "w1:p2", "tab_title": "x", "tab_label": "rv x: orch",
+            "reviewers": ["codex"], "skipped": [], "base": "master", "merge_base": "0" * 40,
+            "scope": "commits", "uncommitted": [], "untracked": None, "autodecide": False, "layout": "tabs",
+            "warnings": [], "hints": {"focus": "f", "status": "s"},
+        }
+        args = build_parser().parse_args(["launch", "--json"])
+        for env_extra, expected in (
+            ({}, None),
+            ({"HERDR_REVIEW_POLL_SEC": "0.01"}, 0.01),
+            ({"HERDR_REVIEW_POLL_SEC": "5.0"}, agy.READY_POLL_SEC),
+        ):
+            with self.subTest(env=env_extra):
+                with mock.patch("herdr_review.cli.load_config", return_value=self.cfg), \
+                        mock.patch("herdr_review.cli.launch", return_value=fake_res) as mock_launch, \
+                        redirect_stdout(io.StringIO()):
+                    rc = cmd_launch(args, {**ENV, **env_extra})
+                self.assertEqual(rc, 0)
+                self.assertEqual(mock_launch.call_args.kwargs["agy_poll_sec"], expected)
 
 if __name__ == "__main__":
     unittest.main()

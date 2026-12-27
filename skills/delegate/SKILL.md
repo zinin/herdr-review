@@ -72,7 +72,7 @@ Use the host's question tool: `AskUserQuestion` (Claude Code), `ask_user_questio
 
 Include only the optional flags that apply (`--design`, `--context-file`, `--instructions` / `--instructions-file`, `--title`, `--focus`). For `--title "<title>"`, use `title=<text>` if given; otherwise derive a concise 1–3 word semantic title from the plan, design, or session context — short plain text free of quotes, backticks, `$`, `:`, and shell metacharacters (e.g. `tab-names`, `auth-retry`, or a short Russian phrase matching the session). If no clear topic is known, omit `--title` and let the runner derive one automatically.
 
-`delegate` typically takes 15–60 s while opening the tab and verifying the agent started working: if the shell tool moves it to the background (e.g. after 10 s in Antigravity), wait for its completion notification without polling, timers, or reporting early, then handle the exit code below.
+`delegate` typically takes 15–60 s while opening the tab and verifying the agent started working (an `agy` agent can take longer if it is slow to finish startup or needs a single retry): if the shell tool moves it to the background (e.g. after 10 s in Antigravity), wait for its completion notification without polling, timers, or reporting early, then handle the exit code below.
 
 **Exit 0 →** Show the summary as printed (run dir, agent name, tab and label `dl: <тема>`, profile, mode, skill, `herdr agent focus <name>`, `<runner> status --kind delegate`, `<runner> close --kind delegate`). If the output carries `warning:` lines (for example «a delegation is still running: …» for an earlier delegation in this workspace), show them to the user. Note that if the user finishes manually without the agent running `run finish` they can record completion with `<runner> run finish --run "<run_dir>"`, remind the user in Russian that they can continue directly in the delegated tab or stay here and run `/herdr-review:done` once the completion notification arrives to audit the result and close the tab safely, and end your turn immediately.
 
@@ -104,3 +104,11 @@ If you finish the delegated work manually in that tab without the agent running 
 ```bash
 <runner> run finish --run "<run_dir>"
 ```
+
+If a `delegated` agent sits idle and appears not to have started, inspect its tab first with `herdr agent read "<name>" --source visible --lines 60`. Only if the transcript is empty and the handoff never started (never if the agent already finished without running `run finish` or is waiting for your answer), re-send the handoff with:
+
+```bash
+<runner> run prompt "<name>" --run "<run_dir>"
+```
+
+Unlike raw `herdr agent prompt`, for an `agy` agent `run prompt` checks the sensor first and sends nothing while a readable sensor file reports a confirmation dialog.

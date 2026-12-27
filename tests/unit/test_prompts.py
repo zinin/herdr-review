@@ -206,6 +206,50 @@ class PromptTemplatesTest(unittest.TestCase):
         self.assertIn("«авто»", text)                 # the answer that flips the mode
         self.assertIn("initial autodecide", text)     # the run facts no longer claim to be current
 
+    def test_orchestrator_guides_reading_fixer_screen_on_prompt_stalled(self):
+        text = render_orchestrator(RUNNER="/opt/hr/bin/herdr-review", RUN_DIR="/run", FIXER_NAME="hr-fixer")
+        phase4 = text[text.index("## Phase 4"):text.index("## Phase 5")]
+        phase5 = text[text.index("## Phase 5"):text.index("## Phase 6")]
+        for name, section, task_file in (
+            ("Phase 4", phase4, "/run/fix-auto.md"),
+            ("Phase 5", phase5, "/run/fix-<i>.md"),
+        ):
+            with self.subTest(section=name):
+                self.assertIn('state: "prompt_stalled"', section)
+                self.assertIn("herdr agent read hr-fixer --source visible --lines 80", section)
+                self.assertIn("never treat `idle` immediately after `prompt_stalled` as a completed task", section)
+                self.assertIn(f'run prompt hr-fixer --file "{task_file}" --retry --run "/run"', section)
+                self.assertIn('run fail hr-fixer --reason "fixer prompt stalled" --run "/run"', section)
+                self.assertIn("proceed to `run wait` only if the screen shows it working or already finished", section)
+                self.assertLess(
+                    section.index("run prompt hr-fixer --file"),
+                    section.index("herdr agent read hr-fixer --source visible --lines 80"),
+                )
+                self.assertLess(
+                    section.index("herdr agent read hr-fixer --source visible --lines 80"),
+                    section.index("run wait --agent hr-fixer"),
+                )
+
+    def test_supervise_reviewers_and_design_caller_document_start_reviewers_timeout(self):
+        runner = "/opt/hr/bin/herdr-review"
+        run_dir = "/run"
+        sup = supervision_rules(runner, run_dir, 300)
+        self.assertIn("Starting several reviewers (especially `agy` with startup waits and retries) can take over a minute", sup)
+        self.assertIn("when your shell tool stops a command after a timeout of its own, give this call a longer one", sup)
+        caller = render_file(PROMPTS_DIR / "design-caller.md", {
+            "RUN_ID": "dr01",
+            "RUN_DIR": run_dir,
+            "RUNNER": runner,
+            "WORKDIR": "/repo",
+            "IS_GIT": "true",
+            "DOCS_BLOCK": "- design: `/repo/docs/design.md` (original)",
+            "REVIEWERS": "  - `dr01-codex` — profile `codex`",
+            "AUTODECIDE": "false",
+            "CHECKIN_SEC": 300,
+            "SUPERVISION_RULES": sup,
+        })
+        self.assertIn("`run start-reviewers` can exceed 1–2 minutes when starting several tabs or `agy` reviewers with startup waits and retries", caller)
+
     def test_orchestrator_persists_phase_5_decisions_to_decisions_md(self):
         text = render_orchestrator(RUN_DIR="/run")
         phase4 = text[text.index("## Phase 4"):text.index("## Phase 5")]

@@ -16,10 +16,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 CHAIN_TIMEOUT_SEC = 2.0
+_NON_WORK_STATES = frozenset({"", "idle", "error", "authenticating", "initializing"})
 
 
 def _count(value: object) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def _is_work_state(state: dict) -> bool:
+    if state.get("confirm") is True:
+        return True
+    agent_state = state.get("agent_state")
+    return isinstance(agent_state, str) and agent_state not in _NON_WORK_STATES
 
 
 def state_from_payload(text: str) -> dict | None:
@@ -33,6 +41,7 @@ def state_from_payload(text: str) -> dict | None:
         return None
     agent_state = data.get("agent_state")
     subagents = data.get("subagents")
+    cw = data.get("context_window")
     return {
         "agent_state": agent_state if isinstance(agent_state, str) else None,
         "confirm": data.get("tool_confirmation_pending") is True,
@@ -40,6 +49,7 @@ def state_from_payload(text: str) -> dict | None:
         "pending_input": _count(data.get("pending_input_count")),
         "subagents": sum(1 for s in subagents if isinstance(s, dict) and s.get("status") == "running")
         if isinstance(subagents, list) else 0,
+        "context_window": _count(cw.get("context_window_size")) if isinstance(cw, dict) else 0,
     }
 
 
@@ -55,28 +65,51 @@ def _started() -> int:
     return ticks << 32 | os.getpid()
 
 
-def _stored_seq(path: Path) -> int | None:
+def _stored_doc(path: Path) -> dict | None:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    seq = data.get("seq") if isinstance(data, dict) else None
-    return seq if isinstance(seq, int) else None
+    return data if isinstance(data, dict) else None
+
+
+def _int_field(doc: dict | None, key: str) -> int | None:
+    if not isinstance(doc, dict):
+        return None
+    val = doc.get(key)
+    return val if isinstance(val, int) and not isinstance(val, bool) else None
 
 
 def write_state(path: Path, state: dict, seq: int) -> None:
     """Write <state> to <path> atomically, readable by its owner only, unless a run of the sensor that started later
-    wrote it already: runs overlap, and <seq> is when this one started (_started). Only the file's own directory is
-    made: a run directory removed meanwhile stays removed."""
+    wrote it already: runs overlap, and <seq> is when this one started (_started). Carries forward `last_work_seq`
+    across subsequent idle writes and preserves late-arriving work evidence even when a newer idle write won the race.
+    Only the file's own directory is made: a run directory removed meanwhile stays removed."""
     path = Path(path)
     path.parent.mkdir(mode=0o700, exist_ok=True)
     lock = os.open(path.with_name(path.name + ".lock"), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        stored = _stored_seq(path)
-        if stored is not None and stored > seq:
-            return
-        document = {**state, "at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "seq": seq}
+        stored_doc = _stored_doc(path)
+        stored_seq = _int_field(stored_doc, "seq")
+        prev_work_seq = _int_field(stored_doc, "last_work_seq")
+        if prev_work_seq is None and stored_doc is not None and _is_work_state(stored_doc) and stored_seq is not None:
+            prev_work_seq = stored_seq
+        incoming_work_seq = seq if _is_work_state(state) else None
+        last_work_seq = prev_work_seq
+        if incoming_work_seq is not None and (last_work_seq is None or incoming_work_seq > last_work_seq):
+            last_work_seq = incoming_work_seq
+
+        if stored_seq is not None and stored_seq > seq:
+            if last_work_seq == prev_work_seq:
+                return
+            document = {**stored_doc, "last_work_seq": last_work_seq}
+        else:
+            document = {**state, "at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "seq": seq}
+            if last_work_seq is not None:
+                document["last_work_seq"] = last_work_seq
+            else:
+                document.pop("last_work_seq", None)
         tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
         try:
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600)

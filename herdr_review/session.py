@@ -866,18 +866,172 @@ def update_latest_link(project_dir: Path, run_dir: Path, run_kind: str) -> str |
     return None
 
 
-def _refuse_into_dialog(spec: dict, role_label: str, tab_id: str, run_dir: Path, retry: bool = False) -> None:
+def _refuse_into_dialog(
+    spec: dict,
+    role_label: str,
+    tab_id: str,
+    run_dir: Path,
+    retry: bool = False,
+    *,
+    after_retry: bool = False,
+    state: dict | None = None,
+) -> None:
     """herdr does not recognise agy's file dialog and would type the prompt into it: the sensor's state tells.
     Before the <retry> of a stalled prompt, the first one reached agy, which may be at work on it."""
-    if spec["kind"] != "agy" or not agy.confirms(agy.read_state(run_dir, spec["name"])):
+    if spec["kind"] != "agy":
         return
-    if retry:
+    current = agy.read_state(run_dir, spec["name"]) if state is None else state
+    if not agy.confirms(current):
+        return
+    if after_retry:
+        what = (f"the retry prompt stalled and agy now waits for a confirmation in tab {tab_id}. "
+                f"Check the tab, close it with `herdr-review close {run_dir}`, then launch again.")
+    elif retry:
         what = (f"the first prompt stalled and agy now waits for a confirmation in tab {tab_id}; no second prompt was "
                 f"sent. Check the tab, close it with `herdr-review close {run_dir}`, then launch again.")
     else:
         what = (f"it waits for a confirmation in tab {tab_id}; no prompt was sent. Check the tab, close it with "
                 f"`herdr-review close {run_dir}`, then launch again.")
     raise SessionError(f"{role_label} '{spec['profile']}': {what}\nRun directory: {run_dir}")
+
+
+def _prompt_once_single_tab(
+    *,
+    herdr: Herdr,
+    run_dir: Path,
+    spec: dict,
+    tab_id: str,
+    prompt_text: str,
+    role_label: str,
+    log: Callable[[str], None],
+    timeout_ms: int,
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
+    agy_poll_sec: float | None,
+    is_retry: bool = False,
+    orig_before_state: dict | None = None,
+    orig_prior_error: bool = False,
+    orig_prior_active: bool = False,
+    orig_had_sensor: bool = False,
+    orig_min_work_seq: int | None = None,
+    stalled_result: HerdrResult | None = None,
+) -> tuple[HerdrResult, dict | None, dict | None, bool, bool, bool, int | None]:
+    before_state = agy.read_state(run_dir, spec["name"]) if spec["kind"] == "agy" else None
+    if spec["kind"] == "agy":
+        if is_retry:
+            pre = agy.check_before_retry(
+                before_state,
+                before_state=orig_before_state,
+                prior_error=orig_prior_error,
+                prior_active=orig_prior_active,
+                had_sensor=orig_before_state is not None or orig_had_sensor,
+                min_work_seq=orig_min_work_seq,
+            )
+            if pre.outcome == "working":
+                log(f"{spec['name']}: agy sensor reports new work before retry; not sending a second prompt")
+                return HerdrResult(True, 0), before_state, None, False, orig_had_sensor, False, pre.min_work_seq
+            if pre.outcome == "confirm":
+                _refuse_into_dialog(spec, role_label, tab_id, run_dir, retry=True, state=pre.state)
+            if pre.outcome == "error":
+                log(f"{spec['name']}: agy entered error state before retry; not sending a second prompt")
+                return (
+                    HerdrResult(False, 1, error_code="agy_error", message=agy.AGY_ERROR_REASON),
+                    before_state,
+                    None,
+                    False,
+                    orig_had_sensor,
+                    False,
+                    pre.min_work_seq,
+                )
+            if pre.outcome == "missing":
+                log(f"{spec['name']}: agy state file disappeared before retry; not sending a second prompt")
+                return (
+                    stalled_result
+                    or HerdrResult(
+                        False,
+                        1,
+                        error_code="agent_prompt_stalled",
+                        message="agy state file disappeared before retry",
+                    ),
+                    before_state,
+                    None,
+                    False,
+                    orig_had_sensor,
+                    False,
+                    pre.min_work_seq,
+                )
+        elif agy.confirms(before_state):
+            _refuse_into_dialog(spec, role_label, tab_id, run_dir, retry=is_retry, state=before_state)
+    if is_retry:
+        log(f"{role_label} prompt stalled, retrying once")
+    confirm_state: dict | None = None
+    prior_error = isinstance(before_state, dict) and before_state.get("agent_state") == "error"
+    had_sensor = before_state is not None
+    min_work_seq: int | None = None
+    r = herdr.agent_prompt(spec["name"], prompt_text, until="working", timeout_ms=timeout_ms)
+    prior_active = (not r.ok) and agy.is_active_work_state(before_state)
+    if spec["kind"] == "agy" and (r.ok or r.error_code in ("agent_prompt_stalled", "timeout")):
+        if before_state is not None or agy.read_state(run_dir, spec["name"]) is not None:
+            had_sensor = True
+            check = agy.confirm_prompt(
+                run_dir,
+                spec["name"],
+                herdr_ok=r.ok,
+                before_state=before_state,
+                timeout_sec=0.0 if r.error_code == "timeout" else None,
+                poll_sec=agy.PROMPT_POLL_SEC if agy_poll_sec is None else agy_poll_sec,
+                clock=clock,
+                sleep=sleep,
+            )
+            min_work_seq = check.min_work_seq
+            if (
+                prior_error
+                and isinstance(check.state, dict)
+                and not agy.is_same_snapshot(check.state, before_state)
+                and check.state.get("agent_state") != "error"
+            ):
+                prior_error = False
+            if (
+                prior_active
+                and (
+                    min_work_seq is not None
+                    or (
+                        isinstance(check.state, dict)
+                        and not agy.is_same_snapshot(check.state, before_state)
+                        and not agy.is_active_work_state(check.state)
+                    )
+                )
+            ):
+                prior_active = False
+            if r.ok:
+                if check.outcome == "fallback":
+                    log(
+                        f"{spec['name']}: agy state file disappeared during prompt confirmation; "
+                        f"going by herdr's status alone"
+                    )
+                elif check.outcome == "confirm":
+                    log(f"{spec['name']}: {role_label} prompt accepted; agy waits for a confirmation in tab {tab_id}")
+                elif check.outcome == "error":
+                    log(f"{spec['name']}: {agy.AGY_ERROR_REASON}")
+                    r = HerdrResult(False, 1, error_code="agy_error", message=agy.AGY_ERROR_REASON)
+                elif check.outcome == "stalled":
+                    log(f"{spec['name']}: {agy.AGY_STALLED_IDLE_REASON}")
+                    r = HerdrResult(
+                        False,
+                        1,
+                        error_code="agent_prompt_stalled",
+                        message=agy.AGY_STALLED_IDLE_REASON,
+                    )
+            else:
+                if check.outcome == "working":
+                    log(f"{spec['name']}: herdr reported {r.error_code}, but agy sensor reports new work; not retrying")
+                    r = HerdrResult(True, 0)
+                elif check.outcome == "confirm":
+                    confirm_state = check.state
+                elif check.outcome == "error":
+                    log(f"{spec['name']}: {agy.AGY_ERROR_REASON}")
+                    r = HerdrResult(False, 1, error_code="agy_error", message=agy.AGY_ERROR_REASON)
+    return r, before_state, confirm_state, prior_error, had_sensor, prior_active, min_work_seq
 
 
 def start_single_tab_agent(
@@ -895,6 +1049,9 @@ def start_single_tab_agent(
     log: Callable[[str], None],
     on_tab_created: Callable[[str, str, str | None], None] | None = None,
     timeout_ms: int = 60000,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+    agy_poll_sec: float | None = None,
 ) -> tuple[str, str]:
     """Create one tab, start its agent with startup-dialog/Codex-update/agy guards, and send the initial prompt.
 
@@ -919,6 +1076,33 @@ def start_single_tab_agent(
         refusal = None
         outcome = None
         if r.ok:
+            if spec["kind"] == "agy":
+                ready = agy.wait_for_state(
+                    run_dir,
+                    spec["name"],
+                    check_alive=lambda: agy.agent_alive(herdr, spec["name"]),
+                    poll_sec=agy.READY_POLL_SEC if agy_poll_sec is None else agy_poll_sec,
+                    clock=clock,
+                    sleep=sleep,
+                )
+                if ready.status == "exited":
+                    screen = herdr.mask(herdr.pane_read(pane_id) or "")
+                    raise SessionError(
+                        f"{role_label} '{profile}' failed to start: {agy.AGY_EXITED_REASON}\n"
+                        f"Tab {tab_id} is left open for inspection. Last screen:\n{screen[-2000:]}\n"
+                        f"Run directory: {run_dir}"
+                    )
+                if ready.status == "timeout":
+                    log(
+                        f"{spec['name']}: no agy state file within {int(agy.READY_TIMEOUT_SEC)}s; "
+                        f"going by herdr's status alone"
+                    )
+                elif ready.status == "ready" and ready.state is not None and not agy.is_settled_ready(ready.state):
+                    log(
+                        f"{spec['name']}: agy state did not settle within {int(agy.READY_SETTLE_SEC)}s "
+                        f"(agent_state={ready.state.get('agent_state')!r}, "
+                        f"context_window={ready.state.get('context_window')!r}); proceeding"
+                    )
             # herdr 0.9.0 takes Claude Code's MCP dialog with several servers for an idle agent:
             # look before the prompt is typed into it. A screen herdr could not read stops the launch too.
             outcome = mcp_check(herdr, spec["name"], kind=spec["kind"])
@@ -945,7 +1129,7 @@ def start_single_tab_agent(
                 f"Run directory: {run_dir}"
             )
         if not r.ok:
-            screen = herdr.pane_read(pane_id) or ""
+            screen = herdr.mask(herdr.pane_read(pane_id) or "")
             raise SessionError(
                 f"{role_label} '{profile}' failed to start: {r.error_code}: {r.message}\n"
                 f"Tab {tab_id} is left open for inspection. Last screen:\n{screen[-2000:]}\n"
@@ -954,49 +1138,130 @@ def start_single_tab_agent(
 
         before_screen = outcome.screen if outcome is not None else None
         _refuse_into_dialog(spec, role_label, tab_id, run_dir)
-        r = herdr.agent_prompt(spec["name"], prompt_text, until="working", timeout_ms=timeout_ms)
+        r, before_state, confirm_state, prior_error, had_sensor, prior_active, min_work_seq = _prompt_once_single_tab(
+            herdr=herdr,
+            run_dir=run_dir,
+            spec=spec,
+            tab_id=tab_id,
+            prompt_text=prompt_text,
+            role_label=role_label,
+            log=log,
+            timeout_ms=timeout_ms,
+            clock=clock,
+            sleep=sleep,
+            agy_poll_sec=agy_poll_sec,
+        )
         if not r.ok and r.error_code in ("agent_prompt_stalled", "timeout"):
             log(f"{role_label} prompt stalled; checking screen before retry")
-            _refuse_into_dialog(spec, role_label, tab_id, run_dir, retry=True)
-            again = mcp_check(herdr, spec["name"], kind=spec["kind"])
-            if again.refusal:
-                raise SessionError(
-                    f"{role_label} '{profile}': the first prompt stalled and the screen now shows a dialog the "
-                    f"runner never answers: {again.refusal}; no second prompt was sent.\n"
-                    f"Tab {tab_id} is left open for inspection.\n"
-                    f"Run directory: {run_dir}"
+            _refuse_into_dialog(spec, role_label, tab_id, run_dir, retry=True, state=confirm_state)
+            retry_needed = True
+
+            def recheck_agy_before_retry() -> bool:
+                nonlocal r, prior_error, prior_active, min_work_seq
+                if spec["kind"] != "agy":
+                    return False
+                pre = agy.check_before_retry(
+                    agy.read_state(run_dir, spec["name"]),
+                    before_state=before_state,
+                    prior_error=prior_error,
+                    prior_active=prior_active,
+                    had_sensor=before_state is not None or had_sensor,
+                    min_work_seq=min_work_seq,
                 )
-            if not again.resolved:
-                raise SessionError(
-                    f"{role_label} '{profile}': the first prompt stalled and the screen could not be read to check "
-                    f"for a dialog; no second prompt was sent.\n"
-                    f"Tab {tab_id} is left open for inspection.\n"
-                    f"Run directory: {run_dir}"
+                prior_error, prior_active, min_work_seq = pre.prior_error, pre.prior_active, pre.min_work_seq
+                if pre.outcome == "working":
+                    log(f"{spec['name']}: agy sensor reports new work before retry; not sending a second prompt")
+                    r = HerdrResult(True, 0)
+                    return True
+                if pre.outcome == "confirm":
+                    _refuse_into_dialog(spec, role_label, tab_id, run_dir, retry=True, state=pre.state)
+                if pre.outcome == "error":
+                    log(f"{spec['name']}: agy entered error state before retry; not sending a second prompt")
+                    r = HerdrResult(False, 1, error_code="agy_error", message=agy.AGY_ERROR_REASON)
+                    return True
+                if pre.outcome == "missing":
+                    log(f"{spec['name']}: agy state file disappeared before retry; not sending a second prompt")
+                    return True
+                return False
+
+            if recheck_agy_before_retry():
+                retry_needed = False
+            elif spec["kind"] == "agy" and agy.is_active_work_state(before_state):
+                log(f"{spec['name']}: agy sensor was already active before stalled prompt; not retrying")
+                retry_needed = False
+            else:
+                again = mcp_check(herdr, spec["name"], kind=spec["kind"])
+                if recheck_agy_before_retry():
+                    retry_needed = False
+                else:
+                    if again.refusal:
+                        raise SessionError(
+                            f"{role_label} '{profile}': the first prompt stalled and the screen now shows a dialog the "
+                            f"runner never answers: {again.refusal}; no second prompt was sent.\n"
+                            f"Tab {tab_id} is left open for inspection.\n"
+                            f"Run directory: {run_dir}"
+                        )
+                    if not again.resolved:
+                        raise SessionError(
+                            f"{role_label} '{profile}': the first prompt stalled and the screen could not be read to check "
+                            f"for a dialog; no second prompt was sent.\n"
+                            f"Tab {tab_id} is left open for inspection.\n"
+                            f"Run directory: {run_dir}"
+                        )
+                    if spec["kind"] == "codex" and (again.codex_update or again.codex_updating):
+                        what = (
+                            "Codex is running or finished a startup update"
+                            if again.codex_updating
+                            else "Codex shows a startup update screen"
+                        )
+                        raise SessionError(
+                            f"{role_label} '{profile}': the first prompt stalled and {what}; "
+                            f"finish or wait for the update, close with `herdr-review close {run_dir}`, and launch again; "
+                            f"no second prompt was sent.\n"
+                            f"Tab {tab_id} is left open for inspection.\n"
+                            f"Run directory: {run_dir}"
+                        )
+                    if (before_screen is not None and again.screen is not None
+                            and screen_changed_materially(before_screen, again.screen)):
+                        raise SessionError(
+                            f"{role_label} '{profile}': the first prompt stalled and the screen changed unexpectedly "
+                            f"(the agent may already be working on the prompt, or an unknown dialog or menu may be open); "
+                            f"no second prompt was sent.\n"
+                            f"Tab {tab_id} is left open for inspection — check it before relaunching.\n"
+                            f"Run directory: {run_dir}"
+                        )
+            if retry_needed:
+                r, _, retry_confirm_state, _, _, _, _ = _prompt_once_single_tab(
+                    herdr=herdr,
+                    run_dir=run_dir,
+                    spec=spec,
+                    tab_id=tab_id,
+                    prompt_text=prompt_text,
+                    role_label=role_label,
+                    log=log,
+                    timeout_ms=timeout_ms,
+                    clock=clock,
+                    sleep=sleep,
+                    agy_poll_sec=agy_poll_sec,
+                    is_retry=True,
+                    orig_before_state=before_state,
+                    orig_prior_error=prior_error,
+                    orig_prior_active=prior_active,
+                    orig_had_sensor=had_sensor,
+                    orig_min_work_seq=min_work_seq,
+                    stalled_result=r,
                 )
-            if spec["kind"] == "codex" and (again.codex_update or again.codex_updating):
-                what = (
-                    "Codex is running or finished a startup update"
-                    if again.codex_updating
-                    else "Codex shows a startup update screen"
-                )
-                raise SessionError(
-                    f"{role_label} '{profile}': the first prompt stalled and {what}; "
-                    f"finish or wait for the update, close with `herdr-review close {run_dir}`, and launch again; "
-                    f"no second prompt was sent.\n"
-                    f"Tab {tab_id} is left open for inspection.\n"
-                    f"Run directory: {run_dir}"
-                )
-            if (before_screen is not None and again.screen is not None
-                    and screen_changed_materially(before_screen, again.screen)):
-                raise SessionError(
-                    f"{role_label} '{profile}': the first prompt stalled and the screen changed unexpectedly "
-                    f"(the agent may already be working on the prompt, or an unknown dialog or menu may be open); "
-                    f"no second prompt was sent.\n"
-                    f"Tab {tab_id} is left open for inspection — check it before relaunching.\n"
-                    f"Run directory: {run_dir}"
-                )
-            log(f"{role_label} prompt stalled, retrying once")
-            r = herdr.agent_prompt(spec["name"], prompt_text, until="working", timeout_ms=timeout_ms)
+                if not r.ok and spec["kind"] == "agy" and (
+                    retry_confirm_state is not None or r.error_code in ("agent_prompt_stalled", "timeout")
+                ):
+                    _refuse_into_dialog(
+                        spec,
+                        role_label,
+                        tab_id,
+                        run_dir,
+                        after_retry=True,
+                        state=retry_confirm_state,
+                    )
         if not r.ok and spec["kind"] == "agy":
             # agy may be at work on the prompt, or wait on a dialog herdr does not see, which a prompt sent by command
             # could approve: the message prints no such command.

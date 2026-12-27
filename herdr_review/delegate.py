@@ -14,7 +14,7 @@ from . import PROMPTS_DIR, __version__, agy, gitutil
 from .config import LAUNCH_ENV_PREFIX, Config
 from .herdr import Herdr
 from .kinds import left_out_add_dirs, startup_env
-from .pool import AgentPool, RunnerError
+from .pool import AGY_CONFIRM_REASON, AgentPool, RunnerError
 from .render import render_file, runner_cmd
 from .scope import kind_rules
 from .session import (
@@ -89,6 +89,9 @@ def launch_delegate(
     which: Callable[[str], str | None] = shutil.which,
     run_id: str | None = None,
     now: Callable[[], float] = time.time,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+    agy_poll_sec: float | None = None,
 ) -> dict:
     """Preflight, prepare handoff & interactive harness config, launch 1 delegated herdr tab, and return summary."""
     warnings = list(cfg.warnings)
@@ -368,6 +371,9 @@ def launch_delegate(
             log=log,
             on_tab_created=record_worker,
             timeout_ms=DELEGATE_PROMPT_TIMEOUT_MS,
+            clock=clock,
+            sleep=sleep,
+            agy_poll_sec=agy_poll_sec,
         )
     except SessionError as e:
         raise DelegateError(str(e)) from e
@@ -441,8 +447,11 @@ class DelegateWorkflow(AgentPool):
 
     def _label(self, name: str, state: str) -> str:
         a = self.status.agent(name)
-        if a.get("role") == "delegate" and state == "done":
-            return f"{self._base_label(name)} ✓"
+        if a.get("role") == "delegate":
+            if state in ("starting", "working", "prompt_stalled"):
+                return self._base_label(name)
+            if state == "done":
+                return f"{self._base_label(name)} ✓"
         return super()._label(name, state)
 
     def _relabel_worker(self, suffix: str, name: str | None = None) -> None:
@@ -572,6 +581,32 @@ class DelegateWorkflow(AgentPool):
             raise RunnerError("use run fail, not run phase failed")
         out = super().phase(name)
         self._relabel_worker("")
+        return out
+
+    def prompt(self, name: str, file: str | None = None, retry: bool = False) -> dict:
+        self._reload()
+        if self.status.data.get("phase") == "finished":
+            raise RunnerError(f"delegate run {self.run_id} is already finished; launch a new delegation instead")
+        out = super().prompt(name, file=file, retry=retry)
+        accepted = not out.get("held") and (
+            out.get("state") == "working"
+            or (
+                out.get("state") == "blocked"
+                and out.get("reason") == AGY_CONFIRM_REASON
+                and bool(self.status.agent(name).get("prompted"))
+            )
+        )
+        if accepted:
+            found = self.status.transition_phase(
+                ("aborted", "failed"),
+                "delegated",
+                allowed_phases=self.spec.phases,
+                fields={"abort_reason": None, "finished_at": None, "waiting_for_user": False},
+            )
+            if found is None:
+                warn = update_latest_link(self.run_dir.parent, self.run_dir, "delegate")
+                if warn:
+                    self.log(warn)
         return out
 
     def start_reviewers(self) -> dict:

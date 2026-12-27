@@ -158,9 +158,11 @@ class RunStatus:
                 previous = agents.get(name) or {}
                 token = self._dirty_generations.get(name, 0)
                 baseline = self._agent_snapshot.get(name) or {}
-                # Concurrent startup progress needs a fresh observation before lifecycle writes.
+                # Concurrent startup progress or terminal transitions need a fresh observation before lifecycle writes.
                 if (int(previous.get("codex_launch_generation", 0)) > token
-                        or self._codex_startup_changed(previous, baseline)):
+                        or self._codex_startup_changed(previous, baseline)
+                        or (previous.get("state") in TERMINAL_STATES
+                            and baseline.get("state") not in TERMINAL_STATES)):
                     entry = copy.deepcopy(previous)
                 elif name in mine:
                     entry = copy.deepcopy(mine[name])

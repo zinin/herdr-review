@@ -407,3 +407,29 @@ EOF
   [ "$status" -eq 0 ]
   json_has "$output" "d['agents']['$N']['state']=='blocked' and d['agents']['$N']['reason']=='agy waits for a confirmation'"
 }
+
+@test "run: an agy reviewer skips duplicate prompt when sensor reports working after stall" {
+  printf '#!/bin/sh\nexit 0\n' > "$TMP/bin/agy"; chmod +x "$TMP/bin/agy"
+  cat > "$XDG_CONFIG_HOME/herdr-review/config.yaml" <<EOF
+profiles:
+  claude-opus: {kind: claude, args: [--model, opus]}
+  agy-rv: {kind: agy, args: [--mode, auto]}
+presets:
+  default: {reviewers: [agy-rv], orchestrator: claude-opus, fixer: claude-opus}
+settings: {runs_dir: $TMP/runs, checkin_sec: 1}
+EOF
+  chmod 600 "$XDG_CONFIG_HOME/herdr-review/config.yaml"
+  run "$HR" launch --json
+  [ "$status" -eq 0 ]
+  RUN="$(run_dir_of)"; export HERDR_REVIEW_RUN="$RUN"
+  N="$(agent_name "$RUN" 0)"
+  cat > "$FAKE_HERDR_SCENARIO" <<EOF
+{"agent_prompt": {"$N": {"code": "agent_prompt_stalled", "message": "no activity"}},
+ "agy_sensor": {"$N": {"start": "idle", "prompt": "working"}}}
+EOF
+  run "$HR" run start-reviewers
+  [ "$status" -eq 0 ]
+  json_has "$output" "d['agents']['$N']['state']=='working'"
+  [ "$(grep -c "^agent prompt $N " "$FAKE_HERDR_LOG")" -eq 1 ]
+  grep -q "herdr reported agent_prompt_stalled, but agy sensor reports new work; not retrying" "$RUN/runner.log"
+}
