@@ -868,11 +868,12 @@ class AgentPool:
             prepare_retry = allow_agy_retry and (
                 before_state is None or agy.prompt_status(before_state) in ("idle", "error")
             )
-            before_screen = (
-                self.herdr.agent_read(name, source="visible", lines=SCREEN_LINES)
-                if prepare_retry
-                else None
-            )
+            if prepare_retry:
+                before_screen = self.herdr.agent_read(name, source="visible", lines=SCREEN_LINES)
+                if before_screen is None:
+                    before_screen = self.herdr.agent_read(name, source="visible", lines=SCREEN_LINES)
+            else:
+                before_screen = None
             latest_state = self._agy_state(name)
             if agy.confirms(latest_state):
                 self.log(f"{name}: {AGY_CONFIRM_REASON}; nothing sent")
@@ -978,9 +979,10 @@ class AgentPool:
                 self.log(f"{name}: dialog phrase seen on screen after stalled prompt mid-session; not retrying")
             elif not again.resolved:
                 self.log(f"{name}: screen could not be read after stalled prompt; not retrying")
+            elif before_screen is None:
+                self.log(f"{name}: pre-prompt screen was unavailable; not retrying")
             elif (
-                before_screen is not None
-                and again.screen is not None
+                again.screen is not None
                 and screen_changed_materially(before_screen, again.screen)
             ):
                 self.log(f"{name}: screen changed unexpectedly after stalled prompt; not retrying")
